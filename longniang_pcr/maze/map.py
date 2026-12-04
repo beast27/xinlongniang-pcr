@@ -1,0 +1,478 @@
+"""子流程：地图和走格子。读地图上的数、开局看两只首领、进新区域先看全图排路线、按路线点下一格、移动确认、撤退。
+
+寻路只有一种（route.best_route：整层得分期望最高的路）。勾了的重开选项是路线的硬条件，不满足才撤退重开。
+最终首领跟前：没勾「使用门票」就停下交给玩家；勾了看分数线，到了才打。撤退只走「撤退（无报酬）」。
+"""
+from __future__ import annotations
+
+from longniang_pcr.ui import console
+from longniang_pcr.maze import events
+from longniang_pcr.maze.survey import Survey
+from longniang_pcr.ops.layout import BOX
+from longniang_pcr.maze.route import KIND_NAMES, Need, Route, best_route, row_name, tile_values
+from longniang_pcr import paths
+from longniang_pcr.ops.runner import Halt, Seen
+from longniang_pcr.ops.stop import Stopped
+from longniang_pcr.maze.score import score_if_cleared
+from longniang_pcr.maze.state import CONFIRMED, INSIDE, Fight, LapResult
+from longniang_pcr.ops.vision.routes import EDGE_THR
+from longniang_pcr.ops.vision import tiles as TL
+from longniang_pcr.maze import status, team
+from longniang_pcr.maze.common import halt, tap_key, tap_wait
+from longniang_pcr.maze.loop import Ctx, Page
+
+STILL_WALKING = ("", "map", "dlg_move")     # 上一步还在这几个页面上 = 人物还在往格子上走，内容没弹出来
+ARRIVE_WAITS = 4            # 确认移动后最多等这么多轮，格子的内容还没弹出来就当这一格处理完了
+IDLE_LIMIT = 6              # 地图上连着这么多次没看到发光的格子就停
+GLOW_SEARCHES = 2           # 停之前拖地图去找发光的格子，最多找几回
+GLOW_RIGHT, GLOW_LEFT = 4, 6    # 找一回：先一列一列往右拖（看左边，人物一般在左边）几次，再一列一列往左拖几次
+ROW_SNAP = 12               # 发光格子的行高和看全图时记的差这么多以内，算同一行
+MARKS_WANTED = 2            # 「第一层没有双角色格就重开」：要踩到几个印记格
+EXTREMES_WANTED = 2         # 「第四层没有双极难就重开」：要踩到几个极难
+BATTLE_KINDS = ("normal", "extreme", "boss")
+MOVE_NAMES = {"normal": "战斗格子（普通）", "extreme": "战斗格子（极难）", "mark": "连结印记格子", "relic": "迷宫遗物格子",
+              "event": "事件格子", "shop": "商店格子", "boss": "首领格子"}
+
+
+# ---------------------------------------------------------------- 地图
+def on_map(ctx: Ctx, seen: Seen) -> LapResult | None:
+    s, r, t = ctx.state, ctx.r, ctx.state.tmp
+    if s.stage < CONFIRMED:
+        return _found_running_lap(ctx, seen)
+    if s.ended:                                  # 已经点了撤退 / 结算：等画面自己走
+        r.wait_leave(seen.page, 20.0)
+        return None
+    if s.rejoin and s.stage >= INSIDE:           # 换日 / 掉线 / 闪退以后走回来了：回到了原来那一局的地图上
+        s.rejoin, s.rejoin_taps = False, 0
+        if ctx.recovery is not None and ctx.recovery.recovering:
+            ctx.recovery.done("地图（原来那一局）")
+    if s.stage < INSIDE:                         # 开局三人的对话框弹出来之前，地图会先露一下
+        r.wait_leave(seen.page, 4.0)
+        return None
+    if t.arriving and ctx.came_from not in STILL_WALKING:
+        t.arriving = False                       # 这一格的内容已经弹出来处理过了（是从别的页面回到地图的），不用再等
+    if t.arriving and not _arrived(ctx, seen):
+        return None
+    view = ctx.eyes.map_view(seen.img)
+    rc = view.reachable
+    r.log.event("tiles", area=view.area, reachable=[[x.x, x.ly, x.label] for x in rc], total=len(view.tiles))
+    if view.area and view.area != s.area and rc:
+        s.enter_area(view.area)
+        console.progress(area=s.area)
+    if rc:                                       # 有发光的格子 = 这一格的内容处理完了，数字是稳定的
+        _read_hud(ctx, seen)
+        t.fresh_relics.clear()
+        if not s.retreat and status.needed(ctx):  # 遗物清单拿不准（接手的一局 / 和地图上的数对不上）：先照「现在的状况」重读
+            status.open_from_map(ctx, seen)
+            return None
+    if rc and t.scout_step < 2 and not s.retreat and _wants_scout(ctx) and _scout(ctx, seen):
+        return None
+    if rc and not s.retreat:                     # 区域 3、区域 5：趁道中空闲提前算这一层的首领（局面变了换新局面接着算）
+        team.pre_boss(ctx)
+    if rc and any(x.label == "boss" for x in rc) and s.area == 5 and not s.retreat and s.settled != "fight":
+        held = _final_gate(ctx, seen)
+        if held is not None:
+            return held
+    if s.area_map is None and rc and view.area and not s.retreat:
+        _survey(ctx, seen, rc)
+        ctx.keep_going()
+        return None
+    if s.retreat:
+        _retreat(ctx, seen, bool(rc))
+        return None
+    if not rc:                                   # 格子内容还没弹出来 / 镜头还在动：等一等
+        t.map_idle += 1
+        if t.map_idle > IDLE_LIMIT:
+            if t.glow_search < GLOW_SEARCHES:        # 多半是地图被拖走了（量拖动量时跟丢、或者有人拖过）：拖地图去找
+                t.glow_search += 1
+                if _find_glow(ctx, seen):
+                    t.map_idle = 0
+                    ctx.keep_going()
+                    return None
+            halt(ctx, seen, "map_no_glow", "地图上一直没看到发光（能走）的格子。如果地图被拖动过，请拖回人物所在的位置再试")
+        r.wait_leave(seen.page, 3.0)
+        ctx.keep_going()
+        return None
+    t.map_idle = 0
+    if t.pending_ly is not None and ctx.came_from not in STILL_WALKING and s.area_map is not None:
+        _implicit_step(ctx)
+    _maybe_pause(ctx, seen)
+    tile = _choose_tile(ctx, rc)
+    if tile is None:
+        return None
+    r.log.say(f"      能走的格子有 {len(rc)} 个（{'、'.join(x.row_name + ':' + KIND_NAMES.get(x.label, '？') for x in rc)}）"
+              + (f"；按路线走{tile.row_name}边，后面是 {s.route.text()}" if s.route and s.route.path else ""))
+    t.pending_ly, t.pending_kind = tile.ly, tile.label
+    tap_wait(ctx, seen, tile.tap_box, f"第 {len(s.moves) + 1} 格：{tile.row_name}边那格（{KIND_NAMES.get(tile.label, '？')}）", think=True)
+    return None
+
+
+def _find_glow(ctx: Ctx, seen: Seen) -> bool:
+    """地图上一直没看到发光（能走）的格子：多半是地图被拖走了。一列一列往右拖（看左边，人物一般在左边），
+    拖到头还没有就一列一列往左拖。看到发光的格子就停，返回 True（2026-12-04 真机：区域 2 看全图时量错了拖动量，人物被拖出画面）。"""
+    r = ctx.r
+    rng = r.human.rng
+    r.log.say("      地图上一直没看到发光的格子：可能地图被拖走了，一列一列拖着找。")
+    cur = seen
+    for dist in [-float(TL.COL_DX)] * GLOW_RIGHT + [float(TL.COL_DX)] * GLOW_LEFT:     # 正数 = 往左拖（看右边）
+        d = abs(dist)
+        sx = rng.uniform(max(d + 90.0, 760.0), 1190.0) if dist > 0 else rng.uniform(90.0, min(1190.0 - d, 520.0))
+        sy = rng.uniform(325.0, 480.0)
+        res = r.swipe(cur, (sx, sy), (sx - dist, sy + rng.uniform(-20.0, 20.0)), "拖动地图找发光（能走）的格子",
+                      duration=max(1.0, d / 400.0), hold_end=0.4)
+        if res in ("changed", "manual"):
+            return False
+        r.pause(0.8)
+        cur = r.look()
+        if cur.page != "map":
+            return False
+        if ctx.eyes.map_view(cur.img).reachable:
+            r.log.say("      发光的格子回到画面里了，接着走。")
+            r.log.event("glow_found", drags=ctx.state.tmp.glow_search)
+            return True
+    return False
+
+
+def _maybe_pause(ctx: Ctx, seen: Seen) -> None:
+    """测试用的「回到地图就停」（选项 pause，只在测试版起作用）：1、3 = 这次运行打完一场战斗以后、第一次回到地图就停；
+    2 = 一到地图就停。停在这里时这一格的内容都处理完了，下一格还没点，接着打（勾「接着打进行中的一局」）从这里继续。
+    3 另外在每场「战斗开始」之前等你回答（见 team._hold_before_start）。"""
+    want = int(getattr(ctx.opts, "pause", 0) or 0)
+    if not want or not paths.devmode():
+        return
+    fought = int(ctx.services.get("battles_this_run", 0))
+    if want in (1, 3) and fought < 1:
+        return
+    ctx.log.shot(seen.img, "pause_map", png=True)
+    raise Stopped(f"测试用的「回到地图就停」：{'这次打了 ' + str(fought) + ' 场，' if fought else ''}停在地图上，下一格还没点")
+
+
+def _found_running_lap(ctx: Ctx, seen: Seen) -> None:
+    """点了「出发」直接到了地图（或者游戏本来就停在地图上）：有一局正在进行中。勾了「接着打进行中的一局」才接手。"""
+    s = ctx.state
+    if not ctx.opts.resume and not s.rejoin:     # rejoin：自己这一局，确认过公会、还没选完开局三人就被换日 / 掉线打断了
+        raise Halt("游戏里有一局正在进行中。这一次没有勾「接着打进行中的一局」，所以不动它，停下")
+    s.stage, s.took_over, s.pass_unsure, s.mid_area = INSIDE, True, True, True
+    ctx.services.pop("pass_block", None)
+    ctx.log.shot(seen.img, "takeover", png=True)
+    if ctx.opts.resume:
+        s.history_unseen = True                  # 中途接手：前面打了几场看不到，到最终首领跟前不估分
+        ctx.log.say("      有一局正在进行中，这一次勾了「接着打进行中的一局」，从这里接手：前面走过的格子我没看到，区域按地图上的数字来，名单进了队伍编组再认。")
+    else:
+        ctx.log.say("      走回来以后点「出发」直接回到了原来那一局的地图（被打断时开局三人还没选完，选了谁我没看到）：照接手的一局处理，名单进了队伍编组再认。")
+    ctx.log.event("takeover", stage=s.stage)
+    ctx.keep_going()
+
+
+def _arrived(ctx: Ctx, seen: Seen) -> bool:
+    """确认移动后人物走过去的那一两秒里地图还露着：什么都不点，等这一格的内容弹出来。返回 True = 不等了。"""
+    t = ctx.state.tmp
+    t.arrive_wait += 1
+    if t.arrive_wait <= ARRIVE_WAITS:
+        ctx.r.wait_leave(seen.page, 3.0)
+        ctx.keep_going()
+        return False
+    ctx.log.say("      走到格子上以后一直没弹出内容，按「这一格已经处理完」继续。")
+    ctx.log.event("arrive_timeout", moves=len(ctx.state.moves))
+    t.arriving = False
+    return True
+
+
+def _read_hud(ctx: Ctx, seen: Seen) -> None:
+    """读地图上的四个数。角色、遗物、宝箱一局里只增不减：读到比上次小的不信。读完和名单、遗物两张清单对一次账。"""
+    s = ctx.state
+    old = dict(chars=s.hud.chars, relics=s.hud.relics, chests=s.hud.chests, coins=s.hud.coins)
+    new = dict(old)
+    for k, v in ctx.eyes.hud(seen.img).items():
+        if v is None or (k != "coins" and new[k] is not None and v < new[k]):
+            continue
+        new[k] = v
+    if new == old:
+        return
+    s.hud.chars, s.hud.relics, s.hud.chests, s.hud.coins = new["chars"], new["relics"], new["chests"], new["coins"]
+    ctx.log.event("hud", **new, moves=len(s.moves))
+    if not s.check_counts():
+        # 对不上：人数以地图上的数为准（认不出的人不上场，只影响按人数算的遗物）；遗物少记的那几件判断模块当作没有（偏保守）。
+        # 名单本身每场战斗编队时都会照「队伍编组」重读一遍。
+        if not s.took_over:
+            ctx.log.event("desync", roster=len(s.roster), unknown=s.unknown_joins, relics=len(s.relics), hud=new)
+        if s.hud.chars is not None and s.hud.chars >= len(s.roster):
+            s.unknown_joins = s.hud.chars - len(s.roster)
+
+
+# ---------------------------------------------------------------- 开局看首领
+def _wants_scout(ctx: Ctx) -> bool:
+    """要不要点进度条上的首领图标看首领：新开的一局在区域 1 第一步之前看；接手的一局没看过，在哪个区域接手都补看
+    （2026-12-02 真机：接手的一局走到首领跟前，页面上认不出是谁、开局又没看过，只能停下）。"""
+    s, t = ctx.state, ctx.state.tmp
+    if not s.took_over:
+        return s.area == 1 and not s.moves
+    if t.scout_step == 0 and s.area > 3:         # 区域 3 的首领已经过去了，只看最终首领
+        t.scout_step = 1
+    return not s.bosses[t.scout_step]
+
+
+def _scout(ctx: Ctx, seen: Seen) -> bool:
+    """刚到区域 1 的地图：点进度条上的首领图标看这一局的两只首领。返回 True = 这一步点了图标。"""
+    t = ctx.state.tmp
+    which = "区域 3 首领" if t.scout_step == 0 else "最终首领"
+    if t.scout_wait:                             # 上一下点了图标，结果还在地图上：没点开
+        t.scout_miss += 1
+        t.scout_wait = False
+    if not ctx.eyes.boss_icon(seen.img, t.scout_step) or t.scout_miss >= 2:
+        ctx.log.say(f"      进度条上没找到{which}的图标（或者点了两次都没打开）：这一局不看首领了，照常走。")
+        ctx.log.event("scout_skip", step=t.scout_step, miss=t.scout_miss)
+        t.scout_step = 2
+        return False
+    t.scout_wait = True
+    tap_key(ctx, seen, f"map.boss{t.scout_step + 1}", f"进度条上的首领图标（看这一局的{which}是谁）", timeout=4.0)
+    ctx.keep_going()
+    return True
+
+
+def on_monster(ctx: Ctx, seen: Seen) -> None:
+    """「魔物详情」：开局看首领时读一下名字，然后关掉。"""
+    s, t = ctx.state, ctx.state.tmp
+    if t.scout_wait and t.scout_step < 2:
+        got = ctx.eyes.monster(seen.img)
+        which = "区域 3 首领" if t.scout_step == 0 else "最终首领"
+        s.bosses[t.scout_step] = got["name"]
+        if got["name"]:
+            ctx.log.say(f"      这一局的{which}：{got['name']}。")
+        else:
+            ctx.log.shot(seen.img, "boss_unknown", png=True)
+            ctx.log.say(f"      这一局的{which}没认出来（读到的字：{got.get('text') or '没读出来'}），画面已存下来。")
+        ctx.log.event("scout", which=t.scout_step, name=got["name"], text=got.get("text", ""))
+        t.scout_wait, t.scout_miss = False, 0
+        t.scout_step += 1
+        if t.scout_step >= 2 and ctx.judge is not None:
+            ctx.judge.precompute(s, single=ctx.opts.boss3)
+    tap_key(ctx, seen, "monster.close", "关闭（魔物详情）")
+
+
+# ---------------------------------------------------------------- 路线
+def need_for(ctx: Ctx) -> Need:
+    """勾了的重开选项给现在这个区域的路线加的硬条件。接手的一局前面走过什么没看到，不加条件。"""
+    o, s = ctx.opts, ctx.state
+    if s.took_over:
+        return Need()
+    if s.area == 1 and o.marks1:
+        return Need(marks=max(0, MARKS_WANTED - s.area_moves.count("mark")))
+    if s.area == 2 and o.shop2:
+        return Need(no_shop=True)
+    if s.area == 4 and o.ex4:
+        return Need(extremes=max(0, EXTREMES_WANTED - s.area_moves.count("extreme")))
+    return Need()
+
+
+def _plan(ctx: Ctx, col: int, starts: list[int]) -> Route:
+    s = ctx.state
+    values = tile_values(ctx.cfg["maze"].get("route_values"), s.hud.coins, s.area)
+    return best_route(s.area_map, col, starts, EDGE_THR, values, need_for(ctx))
+
+
+def _accept(ctx: Ctx, route: Route) -> bool:
+    """路线能不能走。不能走：安排撤退（勾的重开选项不满足 → 重开；地图没看准、走不到尽头 → 不重开，停下）。"""
+    s = ctx.state
+    s.route = route
+    if route.ok:
+        if route.unsure:
+            ctx.log.say("      这张图上有没认出来的格子，分不清勾的重开选项满不满足：不为这个重开。")
+        return True
+    why = f"区域 {s.area}：{route.why}"
+    option = _reroll_label(ctx)
+    ctx.log.say(f"      {why}" + (f"（勾了「{option}」）" if option else "") + "：撤退" + ("重开。" if not route.dead_end else "。"))
+    ctx.log.event("restart", **events.restart(层=s.area, 列=s.col, 原因=route.why, 选项=option, 第几次重开=ctx.services.get("restarts", 0)))
+    s.want_retreat(why, restart=not route.dead_end)
+    return False
+
+
+def _reroll_label(ctx: Ctx) -> str:
+    key = {1: "marks1", 2: "shop2", 4: "ex4"}.get(ctx.state.area)
+    if key is None or not getattr(ctx.opts, key):
+        return ""
+    return next(sp["label"] for sp in type(ctx.opts).specs() if sp["key"] == key)
+
+
+def _survey(ctx: Ctx, seen: Seen, rc: list) -> None:
+    """进新区域：拖着把整张图看一遍，排路线。"""
+    s, r = ctx.state, ctx.r
+    sv = Survey(r, s.area, EDGE_THR, mid=s.mid_area)
+    m = sv.run(seen)
+    if m is None:                                # 拖的中途画面变了：回小循环重新看
+        return
+    s.area_map, s.mid_area = m, False
+    r.log.say(f"      区域 {s.area} 一共 {m.last} 列：")
+    for line in m.describe(EDGE_THR):
+        r.log.say("        " + line)
+    route = _plan(ctx, 1, sorted(x.ly for x in rc))
+    if _accept(ctx, route):
+        r.log.say(f"      路线：{route.text()}（{route.routes} 条走得通的路里得分期望最高的，约 {route.value:.0f} 分）")
+        r.log.event("plan", area=s.area, path=[[c, ly] for c, ly in route.path], value=route.value, routes=route.routes, kinds=route.kinds)
+
+
+def _implicit_step(ctx: Ctx) -> None:
+    """上一下点的那一格没弹「移动目标确认」就直接进了内容，现在处理完回到地图了：那一格算走过了。
+    接手进行中的一局时会这样——人物本来就站在那一格上、内容还没处理完（2026-12-02 真机：不记这一步，下一列就对不上，当成走不通撤退了）。"""
+    s, t, m = ctx.state, ctx.state.tmp, ctx.state.area_map
+    ly, t.pending_ly = t.pending_ly, None
+    known = sorted(m.rows.get(s.col + 1, {}))
+    row = min(known, key=lambda y: abs(y - ly), default=ly)
+    kind = (s.fight.kind if s.fight is not None else None) or m.kind(s.col + 1, row) or "unknown"
+    s.step_on(kind, row)
+    ctx.log.say("      刚才点的那一格没弹「移动目标确认」就进去了（人物本来就站在这一格上）：这一格算走过了。")
+    ctx.log.event("implicit_step", col=s.col, ly=row, tile=kind)
+
+
+def _choose_tile(ctx: Ctx, rc: list):
+    """按路线选下一格。返回 None = 路线不能走，已经安排撤退。"""
+    s, m = ctx.state, ctx.state.area_map
+    known = sorted(m.rows.get(s.col + 1, {}))
+
+    def row_of(tile) -> int:
+        near = min(known, key=lambda y: abs(y - tile.ly), default=tile.ly)
+        return near if abs(near - tile.ly) <= ROW_SNAP else tile.ly
+
+    by_row = {row_of(x): x for x in rc}
+    glow = sorted(by_row)
+    if s.col >= 1 and s.cur_ly is not None:
+        guess = m.nexts(s.col, s.cur_ly, EDGE_THR)
+        if guess != glow:
+            ctx.log.say(f"      注意：看全图时判断从这格能去 {'/'.join(row_name(y) for y in guess) or '（无）'}，"
+                        f"实际发光的是 {'/'.join(row_name(y) for y in glow)}，以实际为准。")
+            ctx.log.event("edge_mismatch", area=s.area, col=s.col, ly=s.cur_ly, guess=guess, glow=glow)
+    for ly, x in by_row.items():                 # 走到跟前看得更清楚：补上这一列的格子类型
+        m.set_tile(s.col + 1, ly, x.kind, True)
+    route = _plan(ctx, s.col + 1, glow)
+    if not _accept(ctx, route):
+        return None
+    want = route.row_for(s.col + 1)
+    return by_row[want] if want in by_row else min(rc, key=lambda x: abs(x.ly - want))
+
+
+# ---------------------------------------------------------------- 最终首领跟前、撤退
+def _final_score(ctx: Ctx) -> int | None:
+    """走到最终首领跟前时估一下分：把它打掉的话最终分数是多少（公式见 score.py，和 V1.14 一样）。"""
+    s = ctx.state
+    if s.final_score is not None:
+        return s.final_score
+    if s.history_unseen:                         # 中途接手的：接手以前打了几场普通战、几场极难看不到，估出来只会偏低，干脆不估（2026-12-04 你定的）
+        if not s.tmp.score_said:
+            s.tmp.score_said = True
+            ctx.log.say("      这一局是中途接手的：接手以前打了几场普通战、几场极难我没看到，不估分。")
+            ctx.log.event("final_score", score=None, why="history_unseen", chars=s.hud.chars, relics=s.hud.relics,
+                          normal_seen=s.moves.count("normal"), extreme_seen=s.moves.count("extreme"))
+        return None
+    c, rl = s.hud.chars, s.hud.relics
+    n, e = s.moves.count("normal"), s.moves.count("extreme")
+    if c is None or rl is None:
+        if not s.tmp.score_said:
+            s.tmp.score_said = True
+            ctx.log.say("      左下角的角色数 / 遗物数没读出来，这一趟算不了分数。")
+        return None
+    s.final_score = score_if_cleared(c, rl, n, e)
+    ctx.log.say(f"      现在：角色 {c}、遗物 {rl}，普通战 {n} 场、极难 {e} 场" + (f"，金币还剩 {s.hud.coins}" if s.hud.coins is not None else "")
+                + f"。把最终首领打掉的话，最终分数是 {s.final_score:,}。")
+    ctx.log.event("final_score", score=s.final_score, chars=c, relics=rl, normal=n, extreme=e, coins=s.hud.coins)
+    console.progress(score=f"{s.final_score:,}")
+    return s.final_score
+
+
+def _final_gate(ctx: Ctx, seen: Seen) -> LapResult | None:
+    """走到最终首领跟前。没勾「使用门票」：停在这里交给玩家。勾了：估分没到分数线 → 撤退重打（不用门票、不算一局）；到了 → 打。"""
+    s, o = ctx.state, ctx.opts
+    s.at_final = True
+    ctx.log.shot(seen.img, "before_final_boss", png=True)
+    score = _final_score(ctx)
+    if not o.spend and ctx.services.get("soak"):     # 只在开发时的连跑测试：走到这里就算成了，撤退（不用门票）再跑下一局
+        s.settled = "soak"
+        ctx.log.say("      连跑测试：走到最终首领跟前了" + (f"（把它打掉能得 {score:,} 分）" if score is not None else "") + "，这一局到此为止，撤退。")
+        ctx.log.event("settle", decision="soak", score=score, want=o.settle)
+        s.want_retreat("连跑测试：走到最终首领跟前，撤退（不用门票）", restart=False)
+        return None
+    if not o.spend:
+        s.settled = "hold"
+        ctx.log.event("settle", decision="hold", score=score, want=o.settle)
+        why = ("走到最终首领跟前了" + (f"（把它打掉能得 {score:,} 分）" if score is not None else "（中途接手的一局，不估分）" if s.history_unseen else "")
+               + "。这一次没有勾「使用门票」，所以停在这里：你自己打掉它就结算；不想要这一局就在地图上点「撤退（无报酬）」")
+        return LapResult(ok=True, at_final=True, hold=True, why=why, score=score)
+    if o.settle > 0 and score is None and s.history_unseen:
+        s.settled = "fight"
+        ctx.log.say(f"      这一局是中途接手的，不估分，也不按你定的 {o.settle:,} 分撤退：接着打最终首领。打完游戏会自动结算，用掉 1 张门票（这一次勾了「使用门票」）。")
+        ctx.log.event("settle", decision="fight", score=None, want=o.settle, why="history_unseen")
+        return None
+    if o.settle > 0 and (score is None or score < o.settle):
+        s.settled = "redo"
+        why = (f"估分 {score:,} 不到你定的 {o.settle:,}" if score is not None else f"分数没算出来，没法和你定的 {o.settle:,} 比") + "，不结算，撤退重打"
+        ctx.log.say(f"      {why}。")
+        ctx.log.event("settle", decision="redo", score=score, want=o.settle)
+        s.want_retreat(why, restart=True)
+        return None
+    s.settled = "fight"
+    ctx.log.say((f"      估分 {score:,}" + (f" 达到你定的 {o.settle:,}" if o.settle > 0 else "") if score is not None
+                 else "      中途接手的一局，不估分" if s.history_unseen else "      分数没算出来（你没定分数线）")
+                + "：打最终首领。打完游戏会自动结算，用掉 1 张门票（这一次勾了「使用门票」）。")
+    ctx.log.event("settle", decision="fight", score=score, want=o.settle)
+    return None
+
+
+def _retreat(ctx: Ctx, seen: Seen, ready: bool) -> None:
+    """决定撤退了：等这一格的内容处理完（有发光的格子），点地图上的「撤退（无报酬）」。"""
+    t = ctx.state.tmp
+    if ready or t.map_idle >= 2:
+        tap_key(ctx, seen, "map.retreat", f"撤退（无报酬）——{ctx.state.why}")
+        t.map_idle = 0
+    else:
+        t.map_idle += 1
+        ctx.r.wait_leave(seen.page, 3.0)
+        ctx.keep_going()
+
+
+def on_end(ctx: Ctx, seen: Seen) -> None:
+    """「结束确认」。首领战失败后三个按钮的那种只点「撤退（无报酬）」；普通的那种要看到「将返还迷宫通行证」才点确认。"""
+    s = ctx.state
+    marks = ctx.eyes.end_dialog(seen.img)
+    if marks["three"]:
+        if ctx.r.tap(seen, BOX["end3.retreat"], "撤退（无报酬）——不带报酬、退回通行证") != "changed":
+            s.ended = True
+    elif marks["refund"]:
+        if ctx.r.tap(seen, BOX["end.ok"], "确认（撤退，退回通行证）") != "changed":
+            s.ended = True
+    else:
+        halt(ctx, seen, "end_without_refund", "「结束确认」里没看到「将返还迷宫通行证」这行字，不点确认，停下")
+    ctx.r.wait_leave(seen.page)
+
+
+# ---------------------------------------------------------------- 移动确认
+def on_move(ctx: Ctx, seen: Seen) -> LapResult | None:
+    s, t = ctx.state, ctx.state.tmp
+    kind = ctx.eyes.move_kind(seen.img)
+    if kind is None:
+        halt(ctx, seen, "move_type_unreadable", "「移动目标确认」里写的格子类型没认出来，停下")
+    ctx.log.say(f"      这一格是：{MOVE_NAMES[kind]}")
+    ctx.log.event("move_type", tile=kind)
+    if kind == "boss" and s.area == 5 and s.settled != "fight":      # 地图上没认出下一格是首领、到了确认框才知道
+        held = _final_gate(ctx, seen) if not s.settled else None
+        if s.settled != "fight":
+            tap_key(ctx, seen, "move.cancel", "取消（这一次不打最终首领）")
+            return held
+    if ctx.r.tap(seen, BOX["move.ok"], f"确认（移动到{MOVE_NAMES[kind]}）") == "changed":
+        return None
+    s.step_on(kind, t.pending_ly)
+    prev = s.fight
+    s.fight = Fight(kind=kind) if kind in BATTLE_KINDS else None
+    if s.fight is not None and prev is not None and prev.result is False and prev.kind == kind:
+        s.fight.lost, s.fight.attempt = prev.lost, prev.attempt      # 上一次输了但败北被免除、又走回这一格：输过的队接着排除
+    if s.area_map is not None and s.cur_ly is not None and kind in BATTLE_KINDS:
+        s.area_map.set_tile(s.col, s.cur_ly, kind, True)
+    t.arriving, t.arrive_wait, t.pending_ly = True, 0, None
+    ctx.r.wait_leave(seen.page)
+    return None
+
+
+PAGES = {
+    "map": Page(on_map, same_limit=12),
+    "dlg_move": Page(on_move, stage=INSIDE),
+    "dlg_monster": Page(on_monster, stage=INSIDE),
+    "dlg_end": Page(on_end, stage=INSIDE),
+}

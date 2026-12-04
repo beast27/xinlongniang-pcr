@@ -1,0 +1,25 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>新龙娘pcr</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="stylesheet" id="css">
+</head><body>
+<header><img id="logo" alt="" onerror="this.style.display='none'"><div class="ttl"><b>新龙娘pcr</b> <small style="color:var(--ink2);font-size:10px">V__VERSION__</small></div><div id="cn" title="PCRCalculator 现在用的国服数据，更新到的时间"></div></header>
+<div id="status"><span id="dot"></span><span id="what">空闲</span><span id="doing">点「开始」</span>
+ <button id="bstop" class="stop" style="display:none" onclick="stop(false)">停止</button>
+ <button id="bforce" class="force" style="display:none" onclick="stop(true)">强制结束</button>
+ <button id="bdetail" onclick="detail()" title="看这一项一步一步干了什么；再点一下回来">输出 ▸</button></div>
+<div id="simline" onclick="simClick()" title="战斗模拟由 PCRCalculator 的模拟程序来算"><span id="simdot"></span><span id="simtxt">模拟：……</span></div>
+<div id="chips"></div>
+<div id="ask"><div id="askq"></div><div id="askrow"><span id="askbtns"></span>
+ <input id="inp" placeholder="在这里填你的回答，按回车" onkeydown="if(event.key==='Enter')send()"><button id="asksend" onclick="send()">确定</button></div></div>
+<main><div id="left"><div id="first" class="card" style="display:none"></div><div id="hero" class="card" style="display:none"></div><details id="simcard" class="card" style="display:none" ontoggle="if(this.open)loadSim()"><summary>模拟和账号<small id="simsum"></small><small>只在开发时有，正式版没有这一栏</small></summary><div id="simbody" class="note"></div></details><details id="stats" class="card"><summary>统计</summary><div id="statsbody" class="note"></div></details><details id="tests" class="card" style="display:none"><summary>测试<small>只在开发时有，正式版没有这一栏</small></summary><div id="testgrid" class="btns"></div></details><details id="more" class="card"><summary>其他</summary><div id="grid" class="btns"></div></details></div><div id="right"><div id="log"></div></div></main>
+<footer id="foot"><span id="qq" title="出了问题把 logs 文件夹里最近一局的记录发到这个 QQ 群里，再说一下当时在做什么、哪里不对">QQ群 __QQ__</span></footer>
+<div id="dlg" hidden><div id="dlgbox" role="dialog" aria-modal="true" aria-labelledby="dlgttl"><div id="dlgttl">新龙娘pcr</div><div id="dlgmsg"></div>
+ <div id="dlgbtn"><button id="dlgno" class="ghost" onclick="dlgClose(false)">取消</button><button id="dlgok" class="primary" onclick="dlgClose(true)">确定</button></div></div></div>
+<div class="hint">关掉这个窗口工具就退出（正在跑的功能会先停下）。</div>
+<script>
+(() => { const t = encodeURIComponent(new URLSearchParams(location.search).get('t') || '');
+  document.getElementById('css').href = '/style.css?t=' + t;
+  const s = document.createElement('script'); s.src = '/app.js?t=' + t; document.body.appendChild(s); })();
+</script>
+</body></html>
