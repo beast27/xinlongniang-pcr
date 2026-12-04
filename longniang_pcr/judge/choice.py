@@ -94,33 +94,41 @@ def targets_for(gd: Any, area: int, difficulty: int, boss: int | None, rng: Any,
 def find_bases(ctx: Ctx, quick: Budget | None, rng_seed: int = 0) -> None:
     """每个要看的关各找一支最好的单队。完整方法：组合不超过 300 就全打，否则一队搜索（少几轮）+ 一轮单人替换；
     快速判断：一队搜索，首领的时间权重是极难的 2 倍。基准队里按这一场每人打出的伤害记下「弱位」。"""
-    roster = list(ctx.sit.roster)
-    size = min(5, len(roster))
     total_w = sum(2.0 if t.info.boss else 1.0 for t in ctx.targets) or 1.0
     for i, t in enumerate(ctx.targets):
-        ev = ctx.ev(ctx.sit, t)
-        prior = ctx.prior(t.quest)
-        if quick is None:
-            if math.comb(len(roster), size) <= BASE_ALL:
-                sh = Shooter(ev, [t.quest], Budget())
-                sh.shoot(norm(c) for c in itertools.combinations(roster, size))
-            else:
-                sh = full_one(ev, [t.quest], roster, size, rng_seed=rng_seed + i, cores=1, patience=2, prior=prior)
-        else:
+        part = None
+        if quick is not None:
             w = (2.0 if t.info.boss else 1.0) / total_w
             left = sum((2.0 if x.info.boss else 1.0) for x in ctx.targets[i:]) / total_w
-            sh, _f = quick_one(ev, [t.quest], roster, size, quick.part(w / max(left, 1e-9)), prior, rng_seed=rng_seed + i, finals=0)
-        ranked = sh.ranked()
-        ctx.sims += ev.sims
-        if not ranked:
-            continue
+            part = quick.part(w / max(left, 1e-9))
+        find_base(ctx, i, part, rng_seed)
+
+
+def find_base(ctx: Ctx, i: int, quick: Budget | None, rng_seed: int = 0) -> None:
+    """第 i 个要看的关找基准队（find_bases 里的一关；道中提前算印记时一关一关找，被打断了能接着找）。quick = 这一关能用的时间。"""
+    roster = list(ctx.sit.roster)
+    size = min(5, len(roster))
+    t = ctx.targets[i]
+    ev = ctx.ev(ctx.sit, t)
+    prior = ctx.prior(t.quest)
+    if quick is None:
+        if math.comb(len(roster), size) <= BASE_ALL:
+            sh = Shooter(ev, [t.quest], Budget())
+            sh.shoot(norm(c) for c in itertools.combinations(roster, size))
+        else:
+            sh = full_one(ev, [t.quest], roster, size, rng_seed=rng_seed + i, cores=1, patience=2, prior=prior)
+    else:
+        sh, _f = quick_one(ev, [t.quest], roster, size, quick, prior, rng_seed=rng_seed + i, finals=0)
+    ranked = sh.ranked()
+    ctx.sims += ev.sims
+    if ranked:
         t.team, t.base = ranked[0]
         t.others = [tm for tm, _v in ranked[1:SWAP_TEAMS + 1]]
         t.top = ev.top.get(t.quest, 0.0)
         o = ev.memo.get((t.team, t.quest, S0[0]))
         if o is not None and o.ok and o.players and o.player_damage:
             dmg = dict(zip(o.players, o.player_damage))
-            t.weak = sorted(t.team, key=lambda u: (dmg.get(u, 0), u))
+            t.weak, t.weak_known = sorted(t.team, key=lambda u: (dmg.get(u, 0), u)), True
         else:
             t.weak, t.weak_known = list(t.team), False
         if ctx.seeds != S0 and quick is None:                # 完整方法：基准分也按 3 个种子
@@ -305,29 +313,109 @@ def mark_values(ctx: Ctx, specs: Sequence[MarkSpec], quick: Budget | None) -> li
     if quick is None:
         gains = person_gains(ctx, people, None)
     else:
-        lists = [sorted(s.pool, key=lambda u: -prior_gap(ctx, u, MARK_ORDER == "order")) for s in specs]
-        order: list[int] = []
-        for row in itertools.zip_longest(*lists):
-            for u in row:
-                if u is not None and u not in order:
-                    order.append(u)
-        gains = person_gains(ctx, people, quick, positions=1, order=order)
-        est: dict[int, dict[int, float]] = {}
-        for t in ctx.targets:
-            p = ctx.prior(t.quest)
-            low = min((p.get(x, -1.0) for x in t.team), default=-1.0)
-            gap = {u: max(0.0, p.get(u, -1.0) - low) for u in people}
-            num = sum(gap[u] * gains[u].get(t.quest, 0.0) for u in gains)
-            den = sum(gap[u] ** 2 for u in gains)
-            alpha = num / den if den > 0 else 0.0
-            cap = max((gains[u].get(t.quest, 0.0) for u in gains), default=0.0)
-            for u in people:
-                if u not in gains:
-                    est.setdefault(u, {})[t.quest] = min(cap, alpha * gap[u])
-        gains = {**est, **gains}
-    vals = [mark_value(ctx, s, gains) for s in specs]
-    out = []
-    for s, v in zip(specs, vals):
-        bonus = 1e-6 if s.pick == "select" else 0.0
-        out.append(round(v, 6) + bonus)
-    return out
+        gains = fill_gains(ctx, people, person_gains(ctx, people, quick, positions=1, order=mark_order(ctx, specs)))
+    return specs_values(ctx, specs, gains)
+
+
+def mark_order(ctx: Ctx, specs: Sequence[MarkSpec]) -> list[int]:
+    """快速判断先量谁：每个池按先验差从高到低排，几个池轮流各挑一个（同一个人只量一次）。"""
+    lists = [sorted(s.pool, key=lambda u: -prior_gap(ctx, u, MARK_ORDER == "order")) for s in specs]
+    order: list[int] = []
+    seen: set[int] = set()
+    for row in itertools.zip_longest(*lists):
+        for u in row:
+            if u is not None and u not in seen:
+                seen.add(u)
+                order.append(u)
+    return order
+
+
+def fill_gains(ctx: Ctx, people: Sequence[int], gains: dict[int, dict[int, float]]) -> dict[int, dict[int, float]]:
+    """没量到的人用「提升 ≈ α × 先验差」估（α 用这一关量到的人拟合，最多不超过量到的最大提升）。量到的照量的。"""
+    est: dict[int, dict[int, float]] = {}
+    for t in ctx.targets:
+        p = ctx.prior(t.quest)
+        low = min((p.get(x, -1.0) for x in t.team), default=-1.0)
+        gap = {u: max(0.0, p.get(u, -1.0) - low) for u in set(people) | set(gains)}
+        num = sum(gap[u] * gains[u].get(t.quest, 0.0) for u in gains)
+        den = sum(gap[u] ** 2 for u in gains)
+        alpha = num / den if den > 0 else 0.0
+        cap = max((gains[u].get(t.quest, 0.0) for u in gains), default=0.0)
+        for u in people:
+            if u not in gains:
+                est.setdefault(u, {})[t.quest] = min(cap, alpha * gap[u])
+    return {**est, **gains}
+
+
+def specs_values(ctx: Ctx, specs: Sequence[MarkSpec], gains: dict[int, dict[int, float]]) -> list[float]:
+    """按每人的提升合成每个印记的价值（mark_value）；并列时同一个池的选择印记排在随机印记前面。"""
+    return [round(mark_value(ctx, s, gains), 6) + (1e-6 if s.pick == "select" else 0.0) for s in specs]
+
+
+class MarkRun:
+    """道中提前算连结印记（2026-12-05 你要的）：几个印记一起量。量法和 mark_values 的快速判断一样——先每关找基准队，
+    再按 mark_order 一批一批把人换进基准队最弱的位置，没量到的按先验差估——只是拆成能停、能接着算的几段：
+    后台算到一半被当场要答的题打断，或者人已经走到印记页面了，都从停下的地方接着算，算过的不重算。"""
+
+    def __init__(self, ctx: Ctx, specs: Sequence[MarkSpec], rng_seed: int = 0, batch: int = 8):
+        self.ctx, self.specs, self.rng_seed, self.batch = ctx, list(specs), rng_seed, batch
+        self.people = sorted({u for s in self.specs for u in s.pool})
+        self.next_base = 0                         # 下一个要找基准队的关
+        self.order: list[int] | None = None        # 基准队都找好以后排：先量谁
+        self.pos = 0                               # order 里量到第几个
+        self.gains: dict[int, dict[int, float]] = {}
+        self.base_seconds = 0.0                    # 找基准队实际用了多久
+        self.seconds = 0.0                         # 一共实际算了多久（让开的时间不算）
+
+    @property
+    def bases_done(self) -> bool:
+        return self.next_base >= len(self.ctx.targets)
+
+    @property
+    def done(self) -> bool:
+        return self.bases_done and self.order is not None and self.pos >= len(self.order)
+
+    def focus(self, specs: Sequence[MarkSpec]) -> None:
+        """只剩这几个印记要比了（到了印记页面，给的是五个里的三个）：还没量的人里只量这几个池的，别的池不再量（按先验差估）。"""
+        keep = {u for s in specs for u in s.pool}
+        if self.order is not None:
+            self.order = self.order[:self.pos] + [u for u in self.order[self.pos:] if u in keep]
+
+    def step(self, interrupted: Callable[[], bool], base_seconds: float, total_seconds: float, deadline: float | None = None) -> None:
+        """接着算，直到算完、interrupted()（被打断：这一关 / 这一批下次接着算）、一共算够 total_seconds，或者到了 deadline。
+        base_seconds：找基准队一共用多久，按首领 2、极难 1 的比例分给每一关（和 find_bases 的快速判断一样）。"""
+        targets = self.ctx.targets
+        weights = [2.0 if t.info.boss else 1.0 for t in targets]
+
+        def out_of_time() -> bool:
+            return self.seconds >= total_seconds or (deadline is not None and time.time() >= deadline)
+
+        while not self.bases_done:
+            if interrupted() or out_of_time():
+                return
+            i = self.next_base
+            share = max(0.2, (base_seconds - self.base_seconds) * weights[i] / (sum(weights[i:]) or 1.0))
+            end = time.time() + share if deadline is None else min(time.time() + share, deadline)
+            t0 = time.time()
+            find_base(self.ctx, i, Budget(deadline=end, stop=interrupted), self.rng_seed)
+            spent = time.time() - t0
+            self.base_seconds += spent
+            self.seconds += spent
+            if interrupted():
+                return                             # 这一关下次重找（模拟过的有缓存，重找很快）
+            self.next_base += 1
+        if self.order is None:
+            self.order = mark_order(self.ctx, self.specs)
+        while self.pos < len(self.order):
+            if interrupted() or out_of_time():
+                return
+            chunk = self.order[self.pos:self.pos + self.batch]
+            t0 = time.time()
+            got = person_gains(self.ctx, chunk, Budget(stop=interrupted), positions=1, order=chunk, batch=self.batch)
+            self.seconds += time.time() - t0
+            self.gains.update(got)
+            self.pos += len(chunk)
+
+    def values(self, specs: Sequence[MarkSpec] | None = None) -> list[float]:
+        """每个印记现在值多少（量到的人照量的，没量到的按先验差估）。specs 不给 = 全部。"""
+        return specs_values(self.ctx, list(specs) if specs is not None else self.specs, fill_gains(self.ctx, self.people, self.gains))

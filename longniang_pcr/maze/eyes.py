@@ -44,6 +44,17 @@ RELIC_NAME_CUTOFF = 0.72                     # 读到的遗物名和名单里的
 STATUS_NAME_X = ((55, 140), (435, 520), (830, 915))
 STATUS_LIST_Y = (150, 600)               # 列表露出来的范围（上面是页签，下面是「关闭」）
 STATUS_NAME_H = 27                       # 名字那一行字高 29–34；图标上的星星读出来只有 17–24
+_CJK = re.compile(r"[\u4e00-\u9fff]")
+_NOT_IN_NAMES = re.compile(r"[0-9０-９★☆]")
+
+
+def could_be_relic_name(text: str) -> bool:
+    """遗物名单里的名字（国服 101 个）都是两个字以上的汉字，没有数字、没有星星（「灿然御缠阿诺拉·贝拉」带一个间隔号）。
+    读出来带星星、带数字、或者汉字不到两个的，是图标上的星星和图案连成的一块，不是名字：
+    「吉古古」「☆古古」（三颗星，真机 2026-12-02，字矮，按字高就筛掉了）、
+    「★★23」（流烈耳饰图标上的两颗星连着旁边的耳钩，真机 2026-12-05，框比名字那一行还高，字高筛不掉）。"""
+    t = re.sub(r"\s+", "", text or "")
+    return len(_CJK.findall(t)) >= 2 and not _NOT_IN_NAMES.search(t)
 EVENT_KEYS = ["ev_arena", "ev_lost", "ev_box", "ev_tablet", "ev_guild_office", "ev_venue", "ev_picnic", "ev_picnic2", "ev_slot2",
               "ev_janken", "ev_slot"]
 OFFICE_SIDES = ((190, 380, 60, 180), (190, 750, 60, 180))        # 公会管理协会：左右两边写职能的那一块（y、x、高、宽）
@@ -496,12 +507,13 @@ class Eyes:
         for text, (x, y, _w, h), score in items:
             if not (STATUS_LIST_Y[0] <= y and y + h <= STATUS_LIST_Y[1]) or not any(a <= x <= b for a, b in STATUS_NAME_X):
                 continue
-            t = re.sub(r"\s+", "", text or "")
+            raw = re.sub(r"\s+", "", text or "")
+            t = re.sub(r"[★☆]", "", raw)             # 星星和名字连在一起读出来的话，去掉星星还能对上
             if len(t) < 2 or t.startswith(("【", "（", "(")) or score < 0.5:
                 continue
             rid = self.relic_by_name(t)
-            if rid is None and h < STATUS_NAME_H:    # 图标左上角的星星会被读成「吉古古」「☆古古」之类的小字（真机 2026-12-02）：不是名字
-                continue
+            if rid is None and (h < STATUS_NAME_H or not could_be_relic_name(raw)):   # 图标上的星星和图案（见 could_be_relic_name）：不是名字
+                continue                              # 真有一件名字没读出来，件数就和地图上的对不上，照样停
             out.append((y, x, rid, t))
         out.sort(key=lambda r: (round(r[0] / 40.0), r[1]))
         return [(rid, t) for _y, _x, rid, t in out]

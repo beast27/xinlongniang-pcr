@@ -100,11 +100,25 @@ def on_map(ctx: Ctx, seen: Seen) -> LapResult | None:
     tile = _choose_tile(ctx, rc)
     if tile is None:
         return None
+    if _next_kind(ctx, tile) == "mark":          # 下一格是连结印记格子：后台先把五个属性的印记算好，到了直接选
+        team.pre_marks(ctx)
     r.log.say(f"      能走的格子有 {len(rc)} 个（{'、'.join(x.row_name + ':' + KIND_NAMES.get(x.label, '？') for x in rc)}）"
               + (f"；按路线走{tile.row_name}边，后面是 {s.route.text()}" if s.route and s.route.path else ""))
     t.pending_ly, t.pending_kind = tile.ly, tile.label
     tap_wait(ctx, seen, tile.tap_box, f"第 {len(s.moves) + 1} 格：{tile.row_name}边那格（{KIND_NAMES.get(tile.label, '？')}）", think=True)
     return None
+
+
+def _next_kind(ctx: Ctx, tile) -> str | None:
+    """要走的这一格是什么格子：发光格子的图标认得出就照它；认不出（只知道是「非战斗」）就照看全图时记下的。"""
+    if tile.kind:
+        return tile.kind
+    s, m = ctx.state, ctx.state.area_map
+    if m is None:
+        return None
+    known = sorted(m.rows.get(s.col + 1, {}))
+    near = min(known, key=lambda y: abs(y - tile.ly), default=None)
+    return m.kind(s.col + 1, near) if near is not None and abs(near - tile.ly) <= ROW_SNAP else None
 
 
 def _find_glow(ctx: Ctx, seen: Seen) -> bool:
@@ -456,6 +470,8 @@ def on_move(ctx: Ctx, seen: Seen) -> LapResult | None:
         if s.settled != "fight":
             tap_key(ctx, seen, "move.cancel", "取消（这一次不打最终首领）")
             return held
+    if kind == "mark":                           # 地图上没认准、到了确认框才知道是印记格：这时也来得及先算（局面没变就不重复算）
+        team.pre_marks(ctx)
     if ctx.r.tap(seen, BOX["move.ok"], f"确认（移动到{MOVE_NAMES[kind]}）") == "changed":
         return None
     s.step_on(kind, t.pending_ly)

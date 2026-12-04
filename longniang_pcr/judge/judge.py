@@ -54,6 +54,10 @@ PRE_CARRY = 8                   # 局面变了（来了人、拿了遗物、金�
 PRE_TRUST = 8.0                 # 打首领时提前算的局面就是现在这个、在这个局面上至少算了这么久：几队接力直接用它的方案，不再快速判断
 FULL_ONE = {"cores": 2, "patience": 3, "top_repl": 3, "repl_rounds": 2}    # 普通 / 极难的完整方法（文档「普通战斗和极难战斗」）
 BACKGROUND_STEPS = 40           # 一道题后台最多算这么多步
+# 道中提前算连结印记（2026-12-05 你要的）：下一格是连结印记格子时，后台把五个属性的随机印记 ×3 一起量，到了印记页面直接挑
+PRE_MARK_SECONDS = 9.0          # 一个局面一共算这么久（实际算的时间，让开的不算）；当场答题是 4.5 秒、只量给的三个
+PRE_MARK_BASE = 4.5             # 其中找基准队用这么久（当场答题是 2.7 秒）
+MARK_TILE = tuple(P.MarkOption("random", 3, "talent", i) for i in range(1, 6))    # 连结印记格子给的是这五种里的三个（真机：「火属性的随机印记×3」）
 
 
 def relic_star(r: Any) -> int:
@@ -88,6 +92,8 @@ class Judge:
         self._closed = threading.Event()
         self._full: dict[tuple, _Full] = {}            # 战斗时在后台跑的正常判断（见 prepare_retry）；进入区域 3 / 5 以后提前算的首领（见 pre_boss）
         self._pre_said: set[Any] = set()               # 这一局里已经说过的（「开始提前算」「首领是谁没看到，不提前算」）
+        self._marks: dict[tuple, _MarkPre] = {}        # 道中提前算的连结印记（见 pre_marks；只留最新的一个局面）
+        self._nudge = threading.Event()                # 排进了提前算印记：正在算的首领一段先停下让它（它要赶在走到印记格之前算完）
         self._thread: threading.Thread | None = None
 
     # ---------------------------------------------------------------- 开始和结束
@@ -599,7 +605,111 @@ class Judge:
     def pick_mark(self, s: Any, marks: list[Any]) -> Choice:
         self._ready()
         opts = [P.parse_mark(m) for m in marks]
-        return self._mark_like(s, opts, [str(m or "没认出来") for m in marks], "印记", "印记")
+        labels = [str(m or "没认出来") for m in marks]
+        pre = self._pre_mark_answer(s, opts, labels)
+        if pre is not None:
+            return pre
+        return self._mark_like(s, opts, labels, "印记", "印记")
+
+    # ---------------------------------------------------------------- 道中提前算连结印记
+    def _mark_spec(self, s: Any) -> tuple:
+        """提前算印记的那道题是哪道：此刻的局面（名单、遗物、金币）+ 所在区域 + 要看的首领（和当场答题用的现场一样）。"""
+        area = max(1, min(5, int(s.area or 1)))
+        return ("pre_mark", self.situation(s), (area,) + tuple(self._boss_target(s)), False, ())
+
+    def pre_marks(self, s: Any) -> str:
+        """下一格是连结印记格子（2026-12-05 你要的）：趁道中，后台按现在的名单、遗物、金币、所在区域，
+        把五个属性的随机印记 ×3 一起量一遍（量法和当场答题一样，时间给到 PRE_MARK_SECONDS），排在后台第一位
+        （正在算的首领那一段先停下让它）。到了印记页面直接从给的三个里挑量出来最好的（见 _pre_mark_answer）。
+        同一个局面只算一次；局面变了就换成新的（只留最新的一个）。返回要说给你听的一句（开始算的时候），别的时候返回空串。"""
+        if not self.background_on or self.gd is None or not self.sim.ready or not s.roster:
+            return ""
+        if any(not isinstance(r, int) for r in s.relics):
+            return ""
+        spec = self._mark_spec(s)
+        with self._queue_lock:
+            st = self._marks.get(spec)
+            if st is not None and not st.cancel:
+                return ""                                     # 这个局面已经在算 / 算完了
+            for k, v in self._marks.items():
+                v.cancel = True
+                if k in self._queue:
+                    self._queue.remove(k)
+            self._marks.clear()
+        owned = list(getattr(self.account, "units", {}) or {})
+        specs = [C.MarkSpec(o.pick, o.count, tuple(P.pool(self.gd, owned, o, s.roster)), o.describe()) for o in MARK_TILE]
+        run = C.MarkRun(self._ctx(s), specs, rng_seed=_stable("base", tuple(s.roster)))
+        st = _MarkPre(spec, run, tuple(f"{P.ELEMENTS[o.value - 1]}属性的随机印记×3" for o in MARK_TILE))
+        with self._queue_lock:
+            self._marks[spec] = st
+            self._queue.insert(0, spec)
+        self._nudge.set()
+        sit = spec[1]
+        if self.log is not None:
+            self.log.event("pre_mark", area=spec[2][0], roster=len(sit.roster), relics=len(sit.relics), coins=sit.coins,
+                           pools=[len(x.pool) for x in specs])
+        return (f"下一格是连结印记格子：趁道中，后台先把五个属性的随机印记×3 都模拟一遍（现在 {len(sit.roster)} 个角色），"
+                "到了直接选。")
+
+    def _mark_step(self, spec: tuple) -> bool:
+        """后台算提前算印记那道题。返回 True = 算完了 / 作废了；False = 被当场要答的题打断，下一轮接着算。"""
+        st = self._marks.get(spec)
+        if st is None or st.cancel or st.done:
+            return True
+        st.rounds += 1
+        st.run.step(lambda: self._urgent.is_set() or self._closed.is_set() or st.cancel, PRE_MARK_BASE, PRE_MARK_SECONDS)
+        if st.cancel:
+            return True
+        if st.run.done or st.run.seconds >= PRE_MARK_SECONDS:
+            st.done = True
+            self._mark_event(st, "pre_mark_done", st.run.values())
+            return True
+        return False
+
+    def _mark_event(self, st: "_MarkPre", kind: str, values: list[float]) -> None:
+        if self.log is None:
+            return
+        run = st.run
+        self.log.event(kind, seconds=round(run.seconds, 2), base_seconds=round(run.base_seconds, 2), sims=run.ctx.sims,
+                       measured=len(run.gains), people=len(run.people), rounds=st.rounds,
+                       values={lab: round(v, 4) for lab, v in zip(st.labels, values)})
+
+    def _pre_mark_answer(self, s: Any, opts: list[Any], labels: list[str]) -> Choice | None:
+        """道中提前算好的连结印记（见 pre_marks）：局面对得上、给的选项都是五个属性的随机印记 ×3，就直接拿它挑。
+        后台还没算完：基准队找好了的，只接着量给的这几个池（不从头算），最多再算「印记」的判断时间；基准队还没找好的照常当场算
+        （当场算时已经模拟过的战斗有缓存，不重算）。对不上（局面变了、给的不是这几种）返回 None，照常当场算。"""
+        if not self._marks:
+            return None
+        valid = [(i, o) for i, o in enumerate(opts) if o is not None]
+        if len(valid) < 2 or any(not isinstance(r, int) for r in s.relics) or any(o not in MARK_TILE for _i, o in valid):
+            return None
+        spec = self._mark_spec(s)
+        st = self._marks.get(spec)
+        if st is None or st.cancel:
+            return None
+        t0 = time.time()
+        offered = [st.run.specs[MARK_TILE.index(o)] for _i, o in valid]
+        how = "后台已经算完了"
+        if not st.done:
+            if not st.run.bases_done:
+                return None
+            with self._live():
+                before = st.run.seconds
+                st.run.focus(offered)
+                st.run.step(lambda: False, PRE_MARK_BASE, PRE_MARK_SECONDS + self._limit("印记"),
+                            deadline=t0 + self._limit("印记") * TIME_SAFETY)
+            st.done = True
+            how = f"后台算了 {before:.1f} 秒，到了这里又只量给的这几个、接着算了 {st.run.seconds - before:.1f} 秒"
+        vals = st.run.values(offered)
+        ch = self._decide(vals, [i for i, _o in valid], labels, "印记", st.run.ctx.sims, t0)
+        ch.reason = (f"道中提前算好的（五个属性的随机印记×3 一起量，{how}，一共量了 {len(st.run.gains)} 个人、"
+                     f"模拟 {st.run.ctx.sims} 场）：" + ch.reason)
+        self._mark_event(st, "pre_mark_used", st.run.values())
+        with self._queue_lock:
+            if spec in self._queue:
+                self._queue.remove(spec)
+            self._marks.pop(spec, None)
+        return ch
 
     def pick_event(self, s: Any, roles: list[Any]) -> Choice:
         """公会管理协会：两种职能选一种，来 2 个这一职能的随机角色（= 两个「职能随机 ×2」印记二选一）。"""
@@ -752,9 +862,12 @@ class Judge:
             self._queue.clear()
         for st in self._full.values():
             st.cancel = True
+        for mk in self._marks.values():
+            mk.cancel = True
         with self._work:
             self.evs.clear()
             self._full.clear()
+            self._marks.clear()
 
     def _submit(self, jobs: list[tuple], front: bool, replace: bool = False) -> None:
         with self._queue_lock:
@@ -762,7 +875,8 @@ class Judge:
                 for j in self._queue:
                     if j not in jobs and j[0].startswith("full") and j in self._full:
                         self._full[j].cancel = True          # 换了下一场（打赢了、走到下一格）：战斗时的正常判断不用再算
-                self._queue = [j for j in self._queue if j in jobs or (j[0] in PRE_KINDS and j in self._full and not self._full[j].cancel)]
+                self._queue = [j for j in self._queue if j in jobs or (j[0] in PRE_KINDS and j in self._full and not self._full[j].cancel)
+                               or (j[0] == "pre_mark" and j in self._marks and not self._marks[j].cancel)]
             for j in jobs:
                 if j in self._queue:
                     self._queue.remove(j)
@@ -774,6 +888,8 @@ class Judge:
     def _step(self, spec: tuple) -> bool:
         """后台算一小步。返回 True = 这道题不用再算了（这一步一场新的都没算出来）。"""
         what, sit, quests, generic, lost = spec
+        if what == "pre_mark":
+            return self._mark_step(spec)
         if what.startswith("full") or what in PRE_KINDS:
             return self._full_step(spec)
         quests = list(quests)
@@ -810,7 +926,7 @@ class Judge:
 
         def stop() -> bool:
             if (self._urgent.is_set() or self._closed.is_set() or st.cancel or st.seconds + (time.time() - t0) > FULL_MAX_SECONDS
-                    or (pre and time.time() - t0 > PRE_SLICE)):
+                    or (pre and time.time() - t0 > PRE_SLICE) or self._nudge.is_set()):
                 halted.set()
                 return True
             return False
@@ -875,7 +991,13 @@ class Judge:
             with self._queue_lock:
                 if not self._queue:
                     continue
+                mark = next((j for j in self._queue if j[0] == "pre_mark"), None)
+                if mark is not None and self._queue[0] != mark:      # 提前算印记总是先算（要赶在走到印记格之前）
+                    self._queue.remove(mark)
+                    self._queue.insert(0, mark)
                 spec = self._queue[0]
+                if spec[0] == "pre_mark" or mark is None:
+                    self._nudge.clear()                              # 让开就是为了它：轮到它了（或者它已经不在了），别的不用再让
             with self._work:
                 if self._urgent.is_set():
                     continue
@@ -886,7 +1008,8 @@ class Judge:
                         self.log.event("judge_background_error", error=f"{type(e).__name__}: {e}")
                     finished = True
             steps[spec] = steps.get(spec, 0) + 1
-            if finished or (steps[spec] >= BACKGROUND_STEPS and not spec[0].startswith("full") and spec[0] not in PRE_KINDS):
+            if finished or (steps[spec] >= BACKGROUND_STEPS and not spec[0].startswith("full") and spec[0] not in PRE_KINDS
+                            and spec[0] != "pre_mark"):
                 with self._queue_lock:
                     if spec in self._queue:
                         self._queue.remove(spec)
@@ -914,6 +1037,18 @@ class _Full:
     prev: Any = None                             # 提前算首领：上一个局面的那道（后台第一步从它那里拿好队当起点，拿完就放掉）
     starts: tuple = ()                           # 提前算首领：带过来的起点队
     ev: Any = None                               # 这道题用的记账（后台算的时候记下；局面多了记账表清掉时也还拿得到）
+
+
+@dataclasses.dataclass
+class _MarkPre:
+    """道中提前算的一道连结印记题：spec = ("pre_mark", 局面, (区域, 首领…), False, ())，run = choice.MarkRun（五个属性一起量）。"""
+    spec: tuple
+    run: Any
+    labels: tuple                                # 五个印记给人看的写法（和 MARK_TILE 一一对应）
+    started: float = dataclasses.field(default_factory=time.time)
+    rounds: int = 0                              # 后台跑了几轮（被当场要答的题打断一次算一轮）
+    done: bool = False
+    cancel: bool = False                         # 局面变了 / 这一局结束了：不用再算
 
 
 class _NoGuild:

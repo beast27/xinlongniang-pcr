@@ -356,6 +356,17 @@ def pre_boss(ctx: Ctx) -> None:
         ctx.log.say(f"      {note}")
 
 
+def pre_marks(ctx: Ctx) -> None:
+    """下一格是连结印记格子（2026-12-05 你要的）：趁道中，后台按现在的名单、遗物、金币先把五个属性的随机印记 ×3 都模拟一遍，
+    到了「获得道具的机会」直接从给的三个里选，不再当场花判断时间。局面没变就不重复算。"""
+    s = ctx.state
+    if ctx.judge is None or s.ended or s.retreat or not hasattr(ctx.judge, "pre_marks"):
+        return
+    note = ctx.judge.pre_marks(s)
+    if note:
+        ctx.log.say(f"      {note}")
+
+
 def is_single(ctx: Ctx) -> bool:
     """这一场是不是只要一队的方案（区域 3 首领，勾了「第三层首领一队过不了就重开」）。"""
     s, f = ctx.state, ctx.state.fight
