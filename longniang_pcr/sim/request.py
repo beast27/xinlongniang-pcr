@@ -16,7 +16,7 @@ from longniang_pcr.account.store import Account, UnitBuild
 from longniang_pcr.sim.gamedata import GameData, Quest
 
 RESULT_WIN, RESULT_LOSE, RESULT_TIMEOUT, RESULT_RETREAT = 0, 1, 2, 3
-REQUEST_FORMAT = 2                                 # 拼请求的写法改了就加 1（旧的缓存结果自然作废）；2：黎明界的 NPC 替换规则
+REQUEST_FORMAT = 3                                 # 拼请求的写法改了就加 1（旧的缓存结果自然作废）；2：黎明界的 NPC 替换规则；3：专一低于 NPC 也换
 FPS = 60
 CALC_CORE, CALC_HITS = 1, 32                       # CalcStats 的位：基础统计、每一下命中（首领战要用它算主敌人剩多少血）
 
@@ -65,8 +65,8 @@ class Outcome:
 
 
 def unit_build(account: Account, gd: GameData, unit_id: int) -> UnitBuild:
-    """出战角色在黎明界里的练度（《黎明界迷宫_规则》3.1）：
-    账号里没有，或者练度低于 NPC 标准（等级低于 NPC 等级、品级低于 NPC 品级、该有专二却没开，占一条就算），
+    """出战角色在黎明界里的练度（《黎明界迷宫_规则》3.1，专一那一条按实数据补，见 below_npc）：
+    账号里没有，或者练度低于 NPC 标准（等级低于 NPC 等级、品级低于 NPC 品级、该有专二却没开、该有专一却低于 NPC 的专一等级，占一条就算），
     整个换成 NPC 版——NPC 版专二 ★0（有专二的角色），没有 EX 装备（NPC 表里 EX 槽都是空的）；
     其余用账号里的，配上特别装备（只认 ★5）：训练 box 用它自己随机的那份（ex_loadout），
     你的账号按扫描的 ★5 清单配（ex5，见 account/ex5.py），两样都没有就照练度里原来的（一般是没有）。
@@ -85,9 +85,21 @@ def unit_build(account: Account, gd: GameData, unit_id: int) -> UnitBuild:
 
 
 def below_npc(own: UnitBuild, npc: Any, unit: Any) -> bool:
-    """自己的角色在黎明界里要不要整个换成 NPC 版：等级 < NPC 等级、品级 < NPC 品级、或者有专二却没开。星级、专一不算。"""
+    """自己的角色在黎明界里要不要整个换成 NPC 版：等级 < NPC 等级、品级 < NPC 品级、有专二却没开、
+    或者游戏里有专一、自己的专一等级 < NPC 的专一等级（国服 NPC 表里全是 30 级；没装 = 0 级，也算）。星级、装备不算。
+
+    专一这一条是 2026-12-05 拿实数据补的（《黎明界迷宫_规则》3.1 写的是「星级、专一不在条件里」）：
+    - 12-04 一位玩家的排查包：自己有、等级 361～371、品级 39、专一 0 级（没装）的 3 个人（怜（万圣节）、茉莉（万圣节）、深月（新年））
+      在编队名单上都是借来的那种卡（右上角蓝色小人 + 转圈箭头），怜（万圣节）上场时特别装备那一页的 EX 格是「不可变更」（NPC 版没有 EX）；
+      同一份名单上专一 360～370 级的（莉莉（堕天使）、普雷西娅（堕天使）、斑比）和游戏里本来就没有专一的（厄里斯、似似花（阿尔法））
+      都是自己的卡、能装 EX。几个人的等级、品级、星级、装备（品级 39 只穿了 3 件）都一样，只差专一。
+    - 日服攻略站（GameWith 黎明界ラビリンス）：练度低于 NPC（EX 装备除外）就以 NPC 出现，专一 1、2 忘了装也是；NPC 专一 1 是 30 级。
+    专一装了但不到 30 级的（这位玩家只有千歌（圣诞节）一个 1 级，从没进过队）还没在游戏里见过，按「低于 NPC 就换」算。
+    星级：攻略站没明说，这份数据里也没有星级低于 NPC 的人，照规则文档不算。装备：上面那几个人品级 39 只穿了 3 件也没换，不算。"""
+    has_ue1 = bool(getattr(unit, "ue1", False))
     has_ue2 = bool(getattr(unit, "ue2", False))
-    return own.level < npc.level or own.rank < npc.rank or (has_ue2 and own.uniqueEq2Lv < 0)
+    return (own.level < npc.level or own.rank < npc.rank or (has_ue2 and own.uniqueEq2Lv < 0)
+            or (has_ue1 and own.uniqueEqLv < max(1, int(npc.unique1))))
 
 
 def npc_build(gd: GameData, unit_id: int) -> UnitBuild:
