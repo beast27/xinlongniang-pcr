@@ -17,7 +17,7 @@ from longniang_pcr.maze.score import score_if_cleared
 from longniang_pcr.maze.state import CONFIRMED, INSIDE, Fight, LapResult
 from longniang_pcr.ops.vision.routes import EDGE_THR
 from longniang_pcr.ops.vision import tiles as TL
-from longniang_pcr.maze import status, team
+from longniang_pcr.maze import checkpoint, status, team
 from longniang_pcr.maze.common import halt, tap_key, tap_wait
 from longniang_pcr.maze.loop import Ctx, Page
 
@@ -36,6 +36,8 @@ MOVE_NAMES = {"normal": "战斗格子（普通）", "extreme": "战斗格子（�
 
 # ---------------------------------------------------------------- 地图
 def on_map(ctx: Ctx, seen: Seen) -> LapResult | None:
+    if ctx.opts.opening_only:
+        return on_opening_map(ctx, seen)
     s, r, t = ctx.state, ctx.r, ctx.state.tmp
     if s.stage < CONFIRMED:
         return _found_running_lap(ctx, seen)
@@ -59,8 +61,13 @@ def on_map(ctx: Ctx, seen: Seen) -> LapResult | None:
     if view.area and view.area != s.area and rc:
         s.enter_area(view.area)
         console.progress(area=s.area)
+    key = None
     if rc:                                       # 有发光的格子 = 这一格的内容处理完了，数字是稳定的
-        _read_hud(ctx, seen)
+        hud = ctx.eyes.hud(seen.img)
+        if view.area:
+            key = checkpoint.map_key(view, hud)
+            checkpoint.restore(ctx, key)
+        _read_hud(ctx, hud)
         t.fresh_relics.clear()
         if not s.retreat and status.needed(ctx):  # 遗物清单拿不准（接手的一局 / 和地图上的数对不上）：先照「现在的状况」重读
             status.open_from_map(ctx, seen)
@@ -70,6 +77,9 @@ def on_map(ctx: Ctx, seen: Seen) -> LapResult | None:
     if rc and not s.retreat:                     # 区域 3、区域 5：趁道中空闲提前算这一层的首领（局面变了换新局面接着算）
         team.pre_boss(ctx)
     if rc and any(x.label == "boss" for x in rc) and s.area == 5 and not s.retreat and s.settled != "fight":
+        ctx.services["resume_checked"] = True
+        if key is not None:
+            checkpoint.save(ctx, key)
         held = _final_gate(ctx, seen)
         if held is not None:
             return held
@@ -100,12 +110,74 @@ def on_map(ctx: Ctx, seen: Seen) -> LapResult | None:
     tile = _choose_tile(ctx, rc)
     if tile is None:
         return None
+    ctx.services["resume_checked"] = True        # 已经接手路线，战斗准备时无需再回地图
+    if key is not None:
+        checkpoint.save(ctx, key)
     if _next_kind(ctx, tile) == "mark":          # 下一格是连结印记格子：后台先把五个属性的印记算好，到了直接选
         team.pre_marks(ctx)
     r.log.say(f"      能走的格子有 {len(rc)} 个（{'、'.join(x.row_name + ':' + KIND_NAMES.get(x.label, '？') for x in rc)}）"
               + (f"；按路线走{tile.row_name}边，后面是 {s.route.text()}" if s.route and s.route.path else ""))
     t.pending_ly, t.pending_kind = tile.ly, tile.label
     tap_wait(ctx, seen, tile.tap_box, f"第 {len(s.moves) + 1} 格：{tile.row_name}边那格（{KIND_NAMES.get(tile.label, '？')}）", think=True)
+    return None
+
+
+def on_opening_map(ctx: Ctx, seen: Seen) -> LapResult | None:
+    """只读第一张地图和首领详情。命中后交还控制，不进入任何格子。"""
+    s, t, o, r = ctx.state, ctx.state.tmp, ctx.opts, ctx.r
+    if s.stage < CONFIRMED:
+        if not o.opening_replace or s.lap != 1:
+            halt(ctx, seen, "opening_existing", "游戏里已有一局，已保留。要重刷可从迷宫首页开始并允许放弃现有进度")
+        s.stage, s.took_over = INSIDE, True
+        s.pass_unsure = ctx.services.get("pass_patch") is None
+        s.want_retreat("放弃任务开始前已存在的迷宫", restart=True)
+    if s.ended:
+        r.wait_leave(seen.page, 20.0)
+        return None
+    if s.stage < INSIDE:
+        r.wait_leave(seen.page, 4.0)
+        return None
+    view = ctx.eyes.map_view(seen.img)
+    if s.retreat:
+        _retreat(ctx, seen, bool(view.reachable))
+        return None
+    if not view.reachable or not view.area:
+        r.wait_leave(seen.page, 3.0)
+        return None
+    if view.area != 1:
+        halt(ctx, seen, "opening_wrong_area", "开局检查需要停在区域 1 的起点，当前地图已保留")
+    targets = (o.opening_boss3, o.opening_boss5)
+    while t.scout_step < len(targets) and not targets[t.scout_step]:
+        t.scout_step += 1
+    if t.scout_step < len(targets) and _scout(ctx, seen):
+        return None
+    mismatches = []
+    for which, target, actual in zip(("区域 3 首领", "最终首领"), targets, s.bosses):
+        if target and not actual:
+            halt(ctx, seen, "opening_boss_unknown", f"{which}未识别，当前开局已保留")
+        if target and actual not in target:
+            mismatches.append(f"{which}是 {actual}，目标是 {'、'.join(target)}")
+    if not mismatches and o.opening_dual:
+        area = Survey(r, 1, EDGE_THR).run(seen)
+        if area is None:
+            return None
+        route = best_route(area, 1, sorted(tile.ly for tile in view.reachable), EDGE_THR, {}, Need(marks=MARKS_WANTED))
+        if route.dead_end or route.unsure:
+            halt(ctx, seen, "opening_route_unknown", "没能确认首层路线，当前开局已保留")
+        if not route.ok:
+            mismatches.append(f"首层路线不满足双角色格（{route.why}）")
+        else:
+            ctx.log.say(f"      首层双角色格路线：{route.text()}。")
+        ctx.log.event("opening_route", ok=route.ok, path=route.path, why=route.why)
+    matched = not mismatches
+    ctx.log.event("opening_check", matched=matched, bosses=s.bosses, targets=targets, failures=mismatches)
+    if matched:
+        return LapResult(opening_match=True, why="已刷到符合条件的开局，停在区域 1 地图")
+    why = "；".join(mismatches)
+    if ctx.services.get("opening_last"):
+        return LapResult(opening_match=False, why=f"达到尝试上限，最后一局已保留（{why}）")
+    ctx.log.say(f"      这次开局不符合条件：{why}。准备无报酬撤退。")
+    s.want_retreat(why, restart=True)
     return None
 
 
@@ -192,12 +264,12 @@ def _arrived(ctx: Ctx, seen: Seen) -> bool:
     return True
 
 
-def _read_hud(ctx: Ctx, seen: Seen) -> None:
+def _read_hud(ctx: Ctx, read: dict[str, int | None]) -> None:
     """读地图上的四个数。角色、遗物、宝箱一局里只增不减：读到比上次小的不信。读完和名单、遗物两张清单对一次账。"""
     s = ctx.state
     old = dict(chars=s.hud.chars, relics=s.hud.relics, chests=s.hud.chests, coins=s.hud.coins)
     new = dict(old)
-    for k, v in ctx.eyes.hud(seen.img).items():
+    for k, v in read.items():
         if v is None or (k != "coins" and new[k] is not None and v < new[k]):
             continue
         new[k] = v
@@ -375,10 +447,10 @@ def _final_score(ctx: Ctx) -> int | None:
             s.tmp.score_said = True
             ctx.log.say("      这一局是中途接手的：接手以前打了几场普通战、几场极难我没看到，不估分。")
             ctx.log.event("final_score", score=None, why="history_unseen", chars=s.hud.chars, relics=s.hud.relics,
-                          normal_seen=s.moves.count("normal"), extreme_seen=s.moves.count("extreme"))
+                          normal_seen=s.score_wins["normal"], extreme_seen=s.score_wins["extreme"])
         return None
     c, rl = s.hud.chars, s.hud.relics
-    n, e = s.moves.count("normal"), s.moves.count("extreme")
+    n, e = s.score_wins["normal"], s.score_wins["extreme"]
     if c is None or rl is None:
         if not s.tmp.score_said:
             s.tmp.score_said = True
@@ -476,7 +548,7 @@ def on_move(ctx: Ctx, seen: Seen) -> LapResult | None:
         return None
     s.step_on(kind, t.pending_ly)
     prev = s.fight
-    s.fight = Fight(kind=kind) if kind in BATTLE_KINDS else None
+    s.fight = Fight(kind=kind, score_tile=kind in s.score_wins) if kind in BATTLE_KINDS else None
     if s.fight is not None and prev is not None and prev.result is False and prev.kind == kind:
         s.fight.lost, s.fight.attempt = prev.lost, prev.attempt      # 上一次输了但败北被免除、又走回这一格：输过的队接着排除
     if s.area_map is not None and s.cur_ly is not None and kind in BATTLE_KINDS:

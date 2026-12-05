@@ -5,16 +5,17 @@ logs/
     log.txt        人能直接读的流水账
     events.jsonl   每一步一行（看到了什么页面、打算做什么、实际点了哪里）
     shots/         每一步操作前的截图（JPG）；出错时最后几帧另存为 PNG
-  battles.jsonl    每场战斗一条固定结构的记录（见 events.py）。单独保存，不跟着上面的文件夹一起删
+  battles.jsonl    每场战斗一条固定结构的记录（见 events.py）。单独按大小轮转
   runs/<开始时间>_<功能>.json   界面「统计 → 运行记录」的一条（每跑一次「黎明界迷宫」「扫描角色和练度」记一条：怎么结束的 + 小结）。
-                   只有几行字，也不跟着删
+                   单独按数量保留
 
-只留最近几局的文件夹（设置 logs.keep_laps，默认 3）：开新的一局前把更早的整个删掉，因为截图太占地方。
+详细记录按功能保留最近几局，并共享磁盘限额。
 """
 from __future__ import annotations
 
 import collections
 import json
+import os
 import re
 import shutil
 import time
@@ -22,6 +23,7 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+import psutil
 
 from longniang_pcr.ops import imgio
 from longniang_pcr import paths
@@ -31,7 +33,8 @@ LAP_DIR = re.compile(r"^\d{8}-\d{6}_")
 
 LAPS = "laps"
 RUNS = "runs"
-RUNS_SHOWN = 200          # 「运行记录」最多列这么多次（新的在前）；记录本身不删（「恢复初始状态」才清）
+RUNS_SHOWN = 200
+MIB = 1024 * 1024
 
 
 def laps_root(root: Path | None = None) -> Path:
@@ -47,34 +50,63 @@ def project_laps(project: Path) -> Path:
 
 
 class RunLog:
-    def __init__(self, name: str, echo: bool = True, root: Path | None = None, keep: int = 0):
+    def __init__(self, name: str, echo: bool = True, root: Path | None = None, keep: int = 0,
+                 lap_bytes: int = 0, battle_bytes: int = 0):
         self.root, self.name, self.keep_laps = laps_root(root), name, keep
+        self.lap_bytes, self.battle_bytes = lap_bytes, battle_bytes
         self.echo = echo
         self.brief = False                           # 窗口里只写干了什么（用户要的：不用写到点击坐标这么细）；log.txt 和 events.jsonl 照旧写全
         self._ring: collections.deque[tuple[float, np.ndarray]] = collections.deque(maxlen=6)
         self.lap = 0
         self._log = self._ev = None
+        self._active: Path | None = None
         self.new_lap()
+
+    @classmethod
+    def configured(cls, name: str, cfg: dict[str, Any]) -> RunLog:
+        logs = cfg.get("logs") or {}
+        return cls(name, keep=int(logs.get("keep_laps", 3) or 0),
+                   lap_bytes=int(logs.get("lap_mib", 768) or 0) * MIB,
+                   battle_bytes=int(logs.get("battle_mib", 8) or 0) * MIB)
 
     def new_lap(self) -> Path:
         """开新的一局：先把更早的记录删到只剩 keep − 1 局，再换一个新文件夹接着写。"""
         self._close_files()
-        prune_laps(self.keep_laps - 1 if self.keep_laps > 0 else 0, self.root, force=self.keep_laps == 1)     # 不分种类，只留最近几次
+        gone = prune_laps(self.keep_laps - 1 if self.keep_laps > 0 else 0, self.root,
+                          force=self.keep_laps == 1, name=self.name)
         self.lap += 1
-        self.dir = self.root / f"{paths.stamp()}_{self.lap:02d}_{self.name}"     # 带上第几局：同一秒里开的两局也按先后排
-        (self.dir / "shots").mkdir(parents=True, exist_ok=True)
+        stamp = paths.stamp()
+        self.dir = self.root / f"{stamp}_{self.lap:02d}_{self.name}"
+        try:
+            self.dir.mkdir(parents=True)
+        except FileExistsError:
+            self.dir = self.root / f"{stamp}_{self.lap:02d}-{os.getpid()}-{time.time_ns()}_{self.name}"
+            self.dir.mkdir()
+        self._active = self.dir / ".active"
+        self._active.write_text(str(os.getpid()), encoding="ascii")
+        (self.dir / "shots").mkdir()
         self.t0 = time.time()
         self._log = open(self.dir / "log.txt", "a", encoding="utf-8")
         self._ev = open(self.dir / "events.jsonl", "a", encoding="utf-8")
         self._n = 0
         self.event("lap_start", lap=self.lap, at=time.strftime("%Y-%m-%dT%H:%M:%S"))
+        if gone:
+            self.event("log_pruned", reason="count", folders=gone)
+        self._prune_size()
         return self.dir
 
     def battle(self, record: dict[str, Any]) -> None:
         """每场战斗的那条记录：另外存在 logs/battles.jsonl，不跟着每局的文件夹删。"""
         self.root.parent.mkdir(parents=True, exist_ok=True)
-        with open(self.root.parent / "battles.jsonl", "a", encoding="utf-8") as f:
-            f.write(json.dumps(record, ensure_ascii=False, default=str) + "\n")
+        path = self.root.parent / "battles.jsonl"
+        row = (json.dumps(record, ensure_ascii=False, default=str) + "\n").encode("utf-8")
+        try:
+            if self.battle_bytes > 0 and path.is_file() and path.stat().st_size + len(row) > self.battle_bytes:
+                path.replace(path.with_name("battles.1.jsonl"))
+        except OSError:
+            pass   # 同一文件临时被占用时下次再轮转
+        with path.open("ab") as f:
+            f.write(row)
 
     def say(self, text: str = "", detail: bool = False) -> None:
         """写一行。detail=True 是“细节”（点在屏幕哪个坐标、按了多少毫秒、地图挪了几个像素、中途的加载画面）：
@@ -136,13 +168,26 @@ class RunLog:
                     f.close()
                 except OSError:
                     pass
+        if self._active is not None:
+            try:
+                self._active.unlink(missing_ok=True)
+            except OSError:
+                pass
+            self._active = None
 
     def close(self) -> None:
+        self._prune_size()
         self._close_files()
+
+    def _prune_size(self) -> None:
+        if self.lap_bytes > 0 and self._ev is not None and not self._ev.closed:
+            gone = prune_by_size(self.root, self.lap_bytes, protect=self.dir)
+            if gone:
+                self.event("log_pruned", reason="size", folders=gone)
 
 
 # ---- 记录占的地方：一局的截图有两三百兆 ----
-def save_run(project: Path, record: dict[str, Any]) -> Path | None:
+def save_run(project: Path, record: dict[str, Any], keep: int = RUNS_SHOWN) -> Path | None:
     """记一条运行记录（界面「统计 → 运行记录」照 V1.14 的样子列）：logs/runs/<开始时间>_<功能>.json，
     record = {key, title, started, ended, code, head（一句话：怎么结束的）, text（小结）}。写不了返回 None，不影响别的。
     完整的逐步记录和截图照旧只留最近几局（logs/laps），这里只有几行字。"""
@@ -153,6 +198,10 @@ def save_run(project: Path, record: dict[str, Any]) -> Path | None:
         key = re.sub(r"[^0-9A-Za-z_]", "", str(record.get("key") or "run")) or "run"
         path = folder / f"{time.strftime('%Y%m%d-%H%M%S', time.localtime(started))}_{key}.json"
         path.write_text(json.dumps(record, ensure_ascii=False, indent=1, default=str), encoding="utf-8")
+        if keep > 0:
+            old = sorted(f for f in folder.glob("*.json") if LAP_DIR.match(f.name))
+            for f in old[:-keep]:
+                f.unlink(missing_ok=True)
         return path
     except (OSError, TypeError, ValueError):
         return None
@@ -181,26 +230,57 @@ def lap_dirs(root: Path | None = None) -> list[Path]:
     base = laps_root(root)
     if not base.is_dir():
         return []
-    return sorted(d for d in base.iterdir() if d.is_dir() and LAP_DIR.match(d.name))
+    return sorted(d for d in base.iterdir() if d.is_dir() and LAP_DIR.match(d.name)
+                  and not d.is_symlink() and not getattr(d, "is_junction", lambda: False)())
+
+
+def _in_use(folder: Path) -> bool:
+    marker = folder / ".active"
+    try:
+        pid = int(marker.read_text(encoding="ascii"))
+        return psutil.Process(pid).create_time() <= marker.stat().st_mtime + 1.0
+    except psutil.AccessDenied:
+        return True
+    except (OSError, ValueError, psutil.NoSuchProcess):
+        return False
 
 
 def usage(root: Path | None = None) -> tuple[int, int]:
     """现在留着几局的记录、一共占多少字节。"""
-    dirs, total = lap_dirs(root), 0
-    for d in dirs:
-        for f in d.rglob("*"):
-            try:
-                if f.is_file():
-                    total += f.stat().st_size
-            except OSError:
-                pass
-    return len(dirs), total
+    dirs = lap_dirs(root)
+    return len(dirs), sum(_folder_bytes(d) for d in dirs)
+
+
+def _folder_bytes(folder: Path) -> int:
+    total = 0
+    for f in folder.rglob("*"):
+        try:
+            if f.is_file():
+                total += f.stat().st_size
+        except OSError:
+            pass
+    return total
+
+
+def prune_by_size(root: Path, limit: int, protect: Path) -> int:
+    """从最旧的完整记录开始清理，当前记录保留。"""
+    items = [(d, _folder_bytes(d)) for d in lap_dirs(root)]
+    total, gone = sum(size for _, size in items), 0
+    for folder, size in items:
+        if total <= limit:
+            break
+        if folder == protect or _in_use(folder):
+            continue
+        shutil.rmtree(folder, ignore_errors=True)
+        if not folder.exists():
+            total -= size
+            gone += 1
+    return gone
 
 
 def prune_laps(keep: int, root: Path | None = None, force: bool = False, name: str | None = None) -> int:
     """只留最近 keep 局的文件夹，更早的整个删掉。keep <= 0 = 什么都不删（force：keep 为 0 也照删，留 0 局）。
-    name：只数、只删同一种的（开发版用：训练开了几次，把黎明界那几局连同自动装备前后的截图挤掉了，所以开发版按种类各留各的）。
-    正式版不给 name：不分种类，只留最近 keep 次。
+    name：只数、只删同一种的；不给则按所有功能一起算。
     返回删了几局。只动 logs/laps 下面「日期-时间_名字」这种文件夹，别的不碰。"""
     if keep <= 0 and not force:
         return 0
@@ -210,6 +290,8 @@ def prune_laps(keep: int, root: Path | None = None, force: bool = False, name: s
     old = dirs[:-keep] if keep > 0 else dirs
     gone = 0
     for d in old:
+        if _in_use(d):
+            continue
         shutil.rmtree(d, ignore_errors=True)
         gone += 0 if d.exists() else 1
     return gone

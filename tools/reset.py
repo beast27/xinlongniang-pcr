@@ -34,7 +34,7 @@ SETTINGS = "config/settings.json"
 
 
 def runtime_dir() -> Path:
-    base = os.environ.get("LNPCR_RUNTIME") or os.path.join(os.environ.get("LOCALAPPDATA", str(Path.home() / ".cache")), "xinlongniang-pcr")
+    base = os.environ.get("LNPCR_RUNTIME") or os.path.join(os.environ.get("LOCALAPPDATA", str(Path.home() / ".cache")), "xinlongniang-pcr-beast27")
     return Path(base)
 
 

@@ -22,6 +22,23 @@ def roster(gd: GameData) -> dict[int, Any]:
     return {u.id: u for u in gd.units.values() if u.playable}
 
 
+def merge_owned(account: Account, gd: GameData, seen: Iterable[Any], *, complete: bool) -> tuple[int, int, bool]:
+    """完整扫描用已确认角色覆盖名单；中途结束只补录。交集里的角色沿用原练度。"""
+    catalog = roster(gd)
+    owned = {s.uid for s in seen if s.uid in catalog}
+    if not owned:
+        return 0, 0, False
+    added = owned - account.units.keys()
+    removed = account.units.keys() - owned if complete else set()
+    for uid in added:
+        account.units[uid] = UnitBuild(uid, 1, 3, 1, [-1] * 6, [1] * 4)
+    for uid in removed:
+        del account.units[uid]
+    if added or removed:
+        account.source, account.updated = "扫描持有角色", ""
+    return len(added), len(removed), complete
+
+
 def unit_from_seen(seen: Any, prev: UnitBuild | None, unit: Any, blind: list[str]) -> UnitBuild:
     """扫描读到的一个角色（account.scan.Seen）→ UnitBuild。没读出来的项沿用 prev；prev 也没有的按保守的写，记进 blind。"""
     name = unit.name if unit is not None else str(seen.uid)
@@ -70,7 +87,8 @@ def make_account(prev: Account | None, seen: Iterable[Any], gd: GameData, knight
     names = roster(gd)
     old = prev.units if prev else {}
     acc = Account(source="扫描角色和练度", updated=when or time.strftime("%Y-%m-%d %H:%M:%S"),
-                  ex5=[dict(x) for x in ex5] if ex5 is not None else ([dict(x) for x in prev.ex5] if prev else []))
+                  ex5=[dict(x) for x in ex5] if ex5 is not None else ([dict(x) for x in prev.ex5] if prev else []),
+                  ex_loadout=dict(prev.ex_loadout) if prev else {})
     blind: list[str] = []
     fresh: list[str] = []
     detailed = 0
@@ -90,36 +108,48 @@ def make_account(prev: Account | None, seen: Iterable[Any], gd: GameData, knight
     if blind:
         notes.append(f"这几项没读出来、上一份里也没有，按保守的写了（等级品级 1、星级 3、没专武、没穿装备、技能 1 级）："
                      f"{'、'.join(blind[:12])}{'……' if len(blind) > 12 else ''}。")
-    fit = K.fit(gd, knight_read)
-    notes += fit.notes
-    acc.talent_levels = fit.talent_levels or (dict(prev.talent_levels) if prev else {})
-    if fit.pages is not None:
-        acc.talent_nodes, acc.master_nodes = fit.talent_nodes, fit.master_nodes
-    elif prev is not None:
-        acc.talent_nodes, acc.master_nodes = dict(prev.talent_nodes), dict(prev.master_nodes)
-    acc.role_mastery = fit.role_mastery or (dict(prev.role_mastery) if prev else {})
-    if not acc.talent_levels and not acc.talent_nodes and not acc.role_mastery:
-        notes.append("公主骑士强化、职能精通都没读到，上一份里也没有：按零算，模拟结果会偏低。")
-    if alpha_all:
-        acc.alpha_nodes = list(gd.enhance_nodes)
-        notes.append(f"阿尔法强化：按全部点满写了 {len(acc.alpha_nodes)} 个节点。")
-    elif alpha_all is False:
-        notes.append("阿尔法强化：按一个都没点算，模拟结果会偏低。")
-    elif alpha is not None:
-        acc.alpha_nodes = sorted(int(n) for n in alpha)
-        notes.append(f"阿尔法强化：在游戏里读到 {len(acc.alpha_nodes)}/{len(gd.enhance_nodes)} 个节点解锁了。")
-    elif prev is not None and prev.alpha_nodes:
+    if prev:
+        acc.talent_levels, acc.talent_nodes = dict(prev.talent_levels), dict(prev.talent_nodes)
+        acc.master_nodes, acc.role_mastery = dict(prev.master_nodes), dict(prev.role_mastery)
         acc.alpha_nodes = list(prev.alpha_nodes)
-        notes.append(f"阿尔法强化这一次没读出来（{alpha_why or '没去读'}），沿用上一份（{len(acc.alpha_nodes)} 个节点）。")
-    else:
-        notes.append(f"阿尔法强化这一次没读出来（{alpha_why or '没去读'}），上一份里也没有：按一个都没点算，模拟结果会偏低。")
+    if knight_read is not None or alpha is not None or alpha_all is not None:
+        _, enhancement_notes = merge_enhancements(acc, gd, knight_read, alpha, alpha_why, alpha_all)
+        notes.extend(enhancement_notes)
     if ex5 is not None:
         notes.append(ex5_summary(gd, acc.ex5) + (f"（{ex5_why}）" if ex5_why else ""))
-    elif acc.ex5:
+    elif ex5_why:
         notes.append(f"特别装备这一次没读成（{ex5_why or '没去读'}），沿用上一份的 {len(acc.ex5)} 件 ★5。")
     else:
-        notes.append(f"特别装备这一次没读成（{ex5_why or '没去读'}），上一份里也没有：按没有 EX 算。")
+        notes.append(f"★5 特别装备库存保留 {len(acc.ex5)} 件，可通过「扫描装备」更新。")
     return acc, notes
+
+
+def merge_enhancements(account: Account, gd: GameData, read: dict | None, alpha: list[int] | None,
+                       alpha_why: str = "", alpha_all: bool | None = None) -> tuple[bool, list[str]]:
+    """写回读到的账号强化，保留没有读到的属性和职能槽位。"""
+    fit = K.fit(gd, read)
+    notes = [line for line in fit.notes if not line.startswith("职能精通")]
+    account.talent_levels.update(fit.talent_levels)
+    if fit.pages is not None and fit.exact and not ((read or {}).get("属性技能树") or {}).get("partial"):
+        account.talent_nodes = fit.talent_nodes
+    elif fit.pages is not None:
+        account.talent_nodes.update(fit.talent_nodes)
+    if fit.masters is not None:
+        account.master_nodes = fit.master_nodes
+    mastery = {uid: values for uid, values in K.observed_mastery((read or {}).get("职能精通各槽") or {}).items()
+               if uid in gd.mastery_ids}
+    account.role_mastery.update(mastery)
+    if mastery:
+        notes.append(f"职能精通：更新 {len(mastery)}/{len(gd.mastery_ids)} 个槽位。")
+    if alpha_all is not None:
+        alpha = list(gd.enhance_nodes) if alpha_all else []
+    if alpha is not None:
+        account.alpha_nodes = sorted(set(alpha) & set(gd.enhance_nodes))
+        notes.append(f"阿尔法强化：记录 {len(account.alpha_nodes)}/{len(gd.enhance_nodes)} 个节点。")
+    elif alpha_why:
+        notes.append(f"阿尔法强化：{alpha_why}。保留原值。")
+    any_read = bool(fit.talent_levels or fit.pages is not None or fit.masters is not None or mastery or alpha is not None)
+    return any_read, notes
 
 
 CATEGORY_KIND = {1: "武器", 2: "防具", 3: "饰品"}

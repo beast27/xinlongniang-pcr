@@ -32,8 +32,14 @@ class Feature:
 
 MAZE = Feature("maze", "黎明界迷宫", "照排队表一局一局打；不勾「使用门票」只打一局，走到最终首领跟前停下",
                "tools/maze.py", group="main")
+OPENING = Feature("opening", "刷开局", "筛选首领与首层路线，命中后保留地图", "tools/maze.py", group="hidden")
 OTHERS: list[Feature] = [                       # 「其他」那一栏只有按钮，不带说明
-    Feature("scan", "扫描角色和练度", "", "tools/scan.py"),
+    Feature("scan", "扫描持有角色", "根据编组列表的头像更新持有名单", "tools/scan.py",
+            confirm="请把游戏停在「角色一览」。程序会打开「我的队伍编组」，取消选中底栏的全部角色，再滚动识别头像，最后点「取消」。扫完整轮后将覆盖本地持有名单，仍持有的角色沿用原练度。现在开始吗？"),
+    Feature("scan_ex5", "扫描装备", "读取仓库里的 ★5 特别装备和词条", "tools/scan.py", args=("--ex5",),
+            confirm="请先把游戏停在底部有导航栏的页面。扫描会读取仓库里的 ★5 特别装备和词条。现在开始吗？"),
+    Feature("scan_enhancements", "扫描账号强化", "读取公主骑士强化、职能精通和阿尔法强化", "tools/scan.py", args=("--enhancements",),
+            confirm="请先把游戏停在底部有导航栏的页面，或公主骑士强化页。扫描会更新读到的属性等级、技能、职能精通和阿尔法强化。现在开始吗？"),
     Feature("export", "导出排查包", "", "tools/export_report.py", sim=False),
     Feature("reset", "恢复初始状态", "", "tools/reset.py", sim=False,
             confirm="恢复初始状态会删掉这台电脑上工具自己存的东西：界面记住的选择、运行记录和截图、边打边学的头像、扫描写的账号数据、公会成绩。\n\n"
@@ -42,7 +48,7 @@ OTHERS: list[Feature] = [                       # 「其他」那一栏只有按
 
 
 # 首次设置：没有做过的时候界面最上面出一栏「首次设置」，在那里点（照 V1.14；2026-12-02 用户定并进 V1.14 的几项检查）
-FIRST = Feature("first_run", "首次设置", "运行环境、MuMu、挂机要用的几样、游戏里要改的一项设置，最后扫描一次角色和练度", "tools/first_run.py",
+FIRST = Feature("first_run", "首次设置", "检查运行环境、MuMu 和游戏内设置", "tools/first_run.py",
                 group="hidden")
 # 新龙娘pcr 自己的更新：没有按钮（2026-12-02 用户定：不要手动检查更新），打开界面时查到新版本弹窗，你点「更新」才跑
 UPDATE = Feature("update", "更新新龙娘pcr", "下载新版本、检查、换上，换好了界面自己重新打开", "tools/update.py", args=("--yes",),
@@ -63,13 +69,13 @@ def test_items(root: Path = ROOT) -> list[Feature]:
 
 def all_features(root: Path = ROOT) -> dict[str, Feature]:
     """现在能用的功能：脚本文件在的才算。"""
-    feats = [MAZE] + OTHERS + [FIRST, UPDATE] + test_items(root)
+    feats = [MAZE, OPENING] + OTHERS + [FIRST, UPDATE] + test_items(root)
     return {f.key: f for f in feats if (root / f.script).is_file()}
 
 
 def command(feature: Feature, opts: RunOptions | None, python: str, root: Path = ROOT) -> list[str]:
-    """启动这项功能的命令行。只有「黎明界迷宫」带选项。"""
+    """启动功能脚本；迷宫任务和刷开局共用迷宫入口。"""
     cmd = [python, str(root / feature.script), *feature.args]
-    if feature.key == MAZE.key and opts is not None:
-        cmd += opts.to_args()
+    if feature.key in (MAZE.key, OPENING.key):
+        cmd += (opts or RunOptions()).to_args()
     return cmd

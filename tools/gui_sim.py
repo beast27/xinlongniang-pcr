@@ -1,10 +1,7 @@
 """界面后台里管模拟程序的那一块：窗口一打开就在后台把 PCRCalculator 的模拟程序开起来（第一次要加载数据），
 准备好了先热身；窗口关掉时关掉它。跑迷宫、扫描这些功能的子程序直接接上这一个用（见 longniang_pcr/sim/simulator.py）。
 
-还管：首次设置时下载模拟程序（下载前在界面上写明来源、大小、许可证，同意要你自己点）、换成你自己装好的那一份、
-每次打开界面查一次有没有新版：有就自动同步（2026-12-05 用户定，不再弹窗问）——下新版 → 体检 → 通过了才换过去（旧版留着，不通过就继续用旧版）。
-新版的许可证和你同意过的那一份不一样、或者用的是你自己装的那一份时不自动换，照以前那样弹窗问。
-界面上：开发版有「模拟和账号」那一栏；正式版没有那一栏，只有状态下面「模拟」那一行——下载、同步、重启都是点那一行。
+「PCRCalculator 设置」可以填写已有安装路径，也可以从官方发布页下载安装。手动指定路径时由用户管理版本。
 """
 from __future__ import annotations
 
@@ -41,7 +38,7 @@ class SimKeeper:
         self.job = ""                              # 正在做的事：start / warm / download / sync
         self.download = {"done": 0, "total": 0}
         self.update: dict[str, Any] = {}
-        self.auto = "pending"                      # 有新版时自动同步吗：pending 还没定 / on 自动同步 / ask 要弹窗问 / "" 没有新版
+        self.auto = "pending"                      # pending / on / ask / ""（没有新版或使用本地安装）
         self.last_error = ""
         self._stop_warm = threading.Event()
         self._closing = threading.Event()
@@ -66,21 +63,23 @@ class SimKeeper:
 
     # ---------------------------------------------------------------- 启动、热身、关闭
     def start_async(self) -> None:
-        threading.Thread(target=self._start, name="sim-start", daemon=True).start()
-        threading.Thread(target=self._check_update, name="sim-update", daemon=True).start()
-
-    def _start(self) -> None:
         with self.lock:
             if self.job:
                 return
             self.job = "start"
+            self.update = {}
+            self.auto = "pending"
+            threading.Thread(target=self._start, name="sim-start", daemon=True).start()
+            threading.Thread(target=self._check_update, name="sim-update", daemon=True).start()
+
+    def _start(self) -> None:
         try:
             cfg = self.cfg_loader()
             where = install.server_dir(cfg)
             if not where or find_exe(where) is None:
                 self.missing = True
                 self.state, self.phase = OFF, "没接模拟：还没有 PCRCalculator 的模拟程序"
-                self.reason = "还没有 PCRCalculator 的模拟程序"
+                self.reason = f"找不到设定的 PCRCalculator：{where}" if where else "还没有 PCRCalculator 的模拟程序"
                 return
             self.missing = False
             self.state, self.phase, self.reason = PREPARING, "模拟正在准备", ""
@@ -178,35 +177,40 @@ class SimKeeper:
         self.state, self.phase = OFF, "已关闭"
 
     def restart(self) -> tuple[bool, str]:
-        if self.busy():
-            return False, "有功能在运行，先等它结束"
-        if self.job in ("download", "sync"):
-            return False, "正在下载，等下完"
-        self._stop_warm.set()
-        for _ in range(100):
-            if self.job not in ("warm",):
-                break
-            time.sleep(0.1)
         with self.lock:
+            why = self.change_blocked()
+            if why:
+                return False, why
             sim, self.sim = self.sim, None
-        if sim is not None:
-            sim.close()
-        self._closing.clear()
-        self.start_async()
+            if sim is not None:
+                sim.close()
+            self._closing.clear()
+            self.last_error = self.warm_error = ""
+            self.start_async()
         return True, ""
 
     # ---------------------------------------------------------------- 换文件夹、下载、同步
+    def change_blocked(self) -> str:
+        if self.busy():
+            return "有功能在运行，请等它结束。"
+        if self.job:
+            return "模拟程序正在准备、下载或热身，请等它结束。"
+        return ""
+
     def use_folder(self, folder: str) -> tuple[bool, str]:
         folder = folder.strip().strip('"')
-        if not folder:
-            config.save_patch({"sim": {"server_dir": ""}})
+        with self.lock:
+            why = self.change_blocked()
+            if why:
+                return False, why
+            try:
+                info = find_exe(folder)
+                if folder and info is None:
+                    return False, "找不到 PCRCalculatorServer.exe。请填写安装目录、server 子目录或 exe 的完整路径。"
+                config.save_patch({"sim": {"server_dir": str(info.folder) if info else ""}})
+            except (OSError, ValueError, RuntimeError) as e:
+                return False, f"保存模拟程序路径失败：{e}"
             return self.restart()
-        info = find_exe(folder)
-        if info is None:
-            return False, "这个文件夹里（和它下面的 server 里）没找到 PCRCalculatorServer.exe"
-        config.save_patch({"sim": {"server_dir": str(info.folder)}})
-        ok, msg = self.restart()
-        return ok, msg or f"换成了：{info.folder}"
 
     def release(self) -> dict[str, Any]:
         """下载前给界面看的：最新版的版本、大小、来源、许可证（原文从 GitHub 取，取不到就只给链接）。"""
@@ -222,8 +226,10 @@ class SimKeeper:
         if self.busy():
             return False, "有功能在运行，先等它结束"
         with self.lock:
-            if self.job in ("download", "sync"):
-                return False, "已经在下载了"
+            if self.job:
+                return False, "模拟程序正在准备、下载或热身，请等它结束。"
+            if (self.cfg_loader().get("sim") or {}).get("server_dir"):
+                return False, "正在使用指定的 PCRCalculator。要改用自动安装，请先清除本地路径。"
             self.job = "sync" if sync else "download"
         threading.Thread(target=self._install, name="sim-install", daemon=True).start()
         return True, ""
@@ -308,7 +314,7 @@ class SimKeeper:
             return "ask"
         self.auto = "on"
         self.note(f"  PCRCalculator 有新版本 {u.get('latest')}（现在是 {u.get('have') or '？'}）：自动同步——下载、体检，通过了才换过去，旧版留着。")
-        while self.busy() or self.job in ("start", "download", "sync"):
+        while self.busy() or self.job:
             if self._closing.is_set():
                 return "on"
             time.sleep(idle_every)
@@ -341,10 +347,17 @@ class SimKeeper:
 
     def _check_update(self) -> None:
         """每次打开界面都去 GitHub 查一次有没有新版（2026-12-02 用户定；以前是每天最多一次）。有新版就自动同步（见 auto_sync）。"""
+        cfg = self.cfg_loader()
+        configured = (cfg.get("sim") or {}).get("server_dir") or ""
         try:
-            self.update = install.check_update(self.cfg_loader(), force=True)
+            checked = {"local": True} if configured else install.check_update(cfg, force=True)
         except Exception as e:  # noqa: BLE001
-            self.update = {"error": str(e)}
+            checked = {"error": str(e)}
+        with self.lock:
+            if configured == ((self.cfg_loader().get("sim") or {}).get("server_dir") or ""):
+                self.update = checked
+                if configured:
+                    self.auto = ""
 
     # ---------------------------------------------------------------- 能不能开功能
     def blocked(self) -> str:
@@ -353,7 +366,7 @@ class SimKeeper:
         if self.job in ("download", "sync"):
             return "正在下载 PCRCalculator 的模拟程序，下完才能用"
         if self.missing:
-            return "还没有 PCRCalculator 的模拟程序，先下载才能用"
+            return "请先选择已有的 PCRCalculator，或下载安装。"
         if self.job == "start" or self.state == PREPARING:
             return "模拟程序正在准备，准备好、热完身才能用"
         if self.job == "warm":
@@ -391,7 +404,7 @@ class SimKeeper:
         if self.warm_error:
             return f"热身没做完（{self.warm_error[:60]}），点开始时会接着热"
         if not (self.root / ACCOUNT).is_file():
-            return "还没热身（扫描过角色、有了账号数据才热身）"
+            return "还没热身（先登记持有角色，再设置练度）"
         return "还没热身（点开始时会先热身）"
 
     def shared_warm(self, sim: Simulator) -> bool:

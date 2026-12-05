@@ -115,6 +115,12 @@ class ExItem:
     skill: int = 0
 
 
+@dataclass(frozen=True)
+class UnitTrainingLimit:
+    rank: int
+    gear: tuple[int, ...]  # -1 表示普通装备槽尚未开放
+
+
 @dataclass
 class GameData:
     version: str                                  # 国服数据版本（例 202611302102）
@@ -137,6 +143,10 @@ class GameData:
     ex_format: int = 0                            # 特别装备这几项是按哪一版读的（EX_FORMAT；旧快照是 0：没有 EX，或者只有名字和种类）
     festival: tuple[int, ...] = ()                # 公主庆典的角色：按公主庆典扭蛋的说明推的【推】（旧的办法，只在没有 fes 时兜底）
     fes: tuple[int, ...] = ()                     # 公主庆典（fes）角色：游戏自己的表 labyrinth_unit_highlighting（开局不能选；「公主庆典」印记的池子）
+
+    training_limits: dict[str, int] = field(default_factory=dict)
+    unit_training: dict[int, UnitTrainingLimit] = field(default_factory=dict)
+    mastery_limits: dict[int, tuple[int, int]] = field(default_factory=dict)
 
     def fes_units(self) -> frozenset[int]:
         """公主庆典（fes）角色。有游戏自己的表就照表；旧快照没有时，用 4 个手写的限定角色 + 18 开头的（公主版、双人三人）+ 按扭蛋说明推的。"""
@@ -189,7 +199,10 @@ class GameData:
              "talent_bonus": {str(p): {str(e): {str(k): v for k, v in m.items()} for e, m in els.items()} for p, els in self.talent_bonus.items()},
              "master_bonus": [{str(e): {str(k): v for k, v in m.items()} for e, m in node.items()} for node in self.master_bonus],
              "ex_items": [asdict(x) for x in self.ex_items.values()],
-             "ex_slots": {str(k): list(v) for k, v in self.ex_slots.items()}, "ex_format": self.ex_format}
+             "ex_slots": {str(k): list(v) for k, v in self.ex_slots.items()}, "ex_format": self.ex_format,
+             "training_limits": self.training_limits,
+             "unit_training": {str(k): [v.rank, list(v.gear)] for k, v in self.unit_training.items()},
+             "mastery_limits": {str(k): list(v) for k, v in self.mastery_limits.items()}}
         return json.dumps(d, ensure_ascii=False, separators=(",", ":"))
 
     @classmethod
@@ -222,7 +235,9 @@ class GameData:
                                                       "subs": tuple((int(a), tuple(v)) for a, v in x.get("subs", ()))})
                              for x in d.get("ex_items", [])},
                    ex_slots={int(k): tuple(v) for k, v in d.get("ex_slots", {}).items()},
-                   ex_format=int(d.get("ex_format", 0) or 0))
+                   ex_format=int(d.get("ex_format", 0) or 0), training_limits=d.get("training_limits", {}),
+                   unit_training={int(k): UnitTrainingLimit(v[0], tuple(v[1])) for k, v in d.get("unit_training", {}).items()},
+                   mastery_limits={int(k): tuple(v) for k, v in d.get("mastery_limits", {}).items()})
 
     def ex_complete(self) -> bool:
         """特别装备是按现在这一版读的（主属性、词条都有）。旧快照里没有 EX、或者只有名字和种类：数据库在就该重读。"""
@@ -251,13 +266,36 @@ def read_db(db: Path, version: str) -> GameData:
     c.row_factory = sqlite3.Row
     try:
         units = _units(c)
+        training, unit_training = _training_limits(c, units)
+        mastery_limits = {r[0]: (r[1], r[2]) for r in _rows(c, "select mastery_id,max(slot_level),max(enhance_level) "
+                                                          "from unit_role_mastery_level group by mastery_id")}
         return GameData(version=str(version), quests=_quests(c), relics=_relics(c), marks=_marks(c),
                         guilds=_guilds(c), units=units, enhance_nodes=_nodes(c), npc=_npc(c), story_links=_story_links(c),
                         talent_nodes=_talent_nodes(c), master_nodes=_master_nodes(c), mastery_ids=_mastery_ids(c),
                         talent_bonus=_talent_bonus(c), master_bonus=_master_bonus(c), ex_items=_ex_items(c), ex_slots=_ex_slots(c),
-                        ex_format=EX_FORMAT, festival=_festival(c, units), fes=_fes(c))
+                        ex_format=EX_FORMAT, festival=_festival(c, units), fes=_fes(c), training_limits=training,
+                        unit_training=unit_training, mastery_limits=mastery_limits)
     finally:
         c.close()
+
+
+def _training_limits(c: sqlite3.Connection, units: dict[int, Unit]) -> tuple[dict[str, int], dict[int, UnitTrainingLimit]]:
+    """国服满练。等级经验表最后一行是上限后的占位；品级和开放槽直接用角色装备表。"""
+    level = c.execute("select max(unit_level) - 1 from experience_unit").fetchone()[0]
+    attribute = c.execute("select max(talent_level) from experience_talent_level").fetchone()[0]
+    unique = dict(_rows(c, "select equip_slot,max(enhance_level) from unique_equipment_enhance_data group by equip_slot"))
+    equipment = dict(_rows(c, "select d.equipment_id,coalesce(e.stars,0) from equipment_data d left join "
+                              "(select promotion_level,max(equipment_enhance_level) as stars from equipment_enhance_data group by promotion_level) e "
+                              "on e.promotion_level=d.promotion_level"))
+    slots = ",".join(f"p.equip_slot_{i}" for i in range(1, 7))
+    rows = _rows(c, f"select p.unit_id,p.promotion_level,{slots} from unit_promotion p join "
+                    "(select unit_id,max(promotion_level) as rank from unit_promotion group by unit_id) m "
+                    "on p.unit_id=m.unit_id and p.promotion_level=m.rank")
+    builds = {uid: UnitTrainingLimit(rank, tuple(equipment.get(eid, -1) if eid not in (0, 999999) else -1 for eid in gear))
+              for uid, rank, *gear in rows if uid in units and units[uid].playable}
+    return {"level": level or 0, "rank": max((v.rank for v in builds.values()), default=0),
+            "uniqueEqLv": unique.get(1, 0), "uniqueEq2Lv": unique.get(2, 0),
+            "equip": max(equipment.values(), default=0), "attribute": attribute or 0}, builds
 
 
 def _quests(c: sqlite3.Connection) -> dict[int, Quest]:

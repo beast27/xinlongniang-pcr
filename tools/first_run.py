@@ -155,18 +155,18 @@ def main() -> int:
     console.setup()
     ap = argparse.ArgumentParser()
     ap.add_argument("--skip", action="store_true", help="不做，只记一笔「已经弄好了」，界面上不再显示这一项")
-    ap.add_argument("--no-scan", action="store_true", help="不问要不要扫描角色")
+    ap.add_argument("--no-scan", action="store_true", help=argparse.SUPPRESS)
     args = ap.parse_args()
     if args.skip:
         mark_done({}, "skipped")
         print("\n  好，记下了：首次设置不再显示。以后想做一遍：python tools/first_run.py。")
         return 0
     cfg = config.load()
-    log = RunLog("first_run")
+    log = RunLog.configured("first_run", cfg)
     say = log.say
     checks: dict[str, Any] = {}
     say("")
-    say("  首次设置：看一遍运行环境、MuMu、挂机要用的几样行不行，提醒你改游戏里的一项设置，最后扫描一次角色和练度。前四步不点游戏，一分钟左右。")
+    say("  首次设置：检查运行环境、MuMu、挂机条件和游戏内设置。大约一分钟。")
     say("")
     say("  [1/5] 运行环境")
     checks["env"] = check_env(say, log.dir)
@@ -189,18 +189,8 @@ def main() -> int:
     for line in JOIN_ANIM_TIP:
         say("  " + line)
     say("")
-    say("  [5/5] 扫描角色和练度：把账号里的角色和练度读一遍，写成账号数据（模拟要靠它；三百多个角色大约一个小时，中途可以停，下次接着扫）。")
-    say("        以后抽到新角色、练了角色，在「其他」里点「扫描角色和练度」再来一次。")
-    if not args.no_scan:
-        if console.yes("  现在扫描吗？要先把游戏停在「角色」列表（角色一览），或者某个角色的强化页。", True):
-            log.close()
-            mark_done(checks)                        # 前四步已经过了：先记上，扫描中途停了也不用从头来
-            import scan as SC
-
-            code = SC.main()
-            print("\n  首次设置做完了。" + ("" if code == 0 else "扫描没做完，之后在「其他」里点「扫描角色和练度」补上就行。"), flush=True)
-            return 0
-        say("  好，这一次不扫。之后把游戏停到「角色」列表，在「其他」里点「扫描角色和练度」。")
+    say("  [5/5] 建议在主界面打开「角色与练度」：勾选自有角色，再批量填写常用练度。")
+    say("        可以在「账号和工具」扫描持有角色和装备，也可以手填或扫描账号强化。")
     mark_done(checks)
     say("  首次设置做完了，界面上不再显示这一项。")
     say(f"  记录在：{log.dir}")

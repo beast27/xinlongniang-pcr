@@ -31,20 +31,22 @@ if str(TOOLS) not in sys.path:
 import features as FT  # noqa: E402
 from gui_sim import SimKeeper  # noqa: E402
 from longniang_pcr.sim.server import open_local  # noqa: E402
-from longniang_pcr.sim.simulator import OFF  # noqa: E402
-from longniang_pcr import __version__, paths  # noqa: E402
+from longniang_pcr.sim.simulator import OFF, latest_snapshot  # noqa: E402
+from longniang_pcr import __version__, config, paths  # noqa: E402
+from longniang_pcr.account import manual
 from longniang_pcr.maze import guilds
 from longniang_pcr.ui import runlog
 from longniang_pcr.ui.console import PROGRESS_MARK  # noqa: E402
-from longniang_pcr.maze.options import RunOptions  # noqa: E402
+from longniang_pcr.maze.options import RunOptions, load_enemies, opening_bosses  # noqa: E402
 
-APP_ID = "xinlongniang-pcr"
+APP_ID = "xinlongniang-pcr-beast27"
 # 界面那一页的路径。Edge / Chrome 按「主机 + 路径」记应用窗口上次关掉时的大小（端口、参数不算）：龙娘pcr V1.14 用的是「/」，
 # 两个共用一份记录，开过 V1.14 的大窗口以后，这边一打开先是大窗口再缩回去（2026-12-04 16:38 用户说的）。用自己的路径就各记各的
-APP_PATH = "/xinlongniang-pcr/"
+APP_PATH = "/xinlongniang-pcr-beast27/"
 PAGE_DIR = TOOLS / "gui_page"
 PAGE_FILES = {"/style.css": ("style.css", "text/css; charset=utf-8"), "/app.js": ("app.js", "text/javascript; charset=utf-8")}
 LOGO = ROOT / "assets" / "logo_256.png"
+TASKBAR_ICON = ROOT / "assets" / "taskbar.ico"
 QQ_GROUP = "891856490"
 MAX_LINES = 6000
 NOISE = ("x: ", "after convert", "product: ", "nemu_connect", "connect not same day", "connect success", "disconnect")
@@ -53,12 +55,36 @@ STOP_WAIT_S = 15.0            # 退出时让正在跑的功能自己停下，最
 ASK_AFTER_S = 0.5             # 没换行的半行停住这么久不动 = 脚本在等回答
 WINDOW_SIZE = (340, 412)      # 界面窗口的大小，一直是这么大（2026-12-04 用户定：就现在这个大小，永远不要变）。
                               # 页面不量、不改窗口；内容比窗口高时左边那一栏在窗口里上下滚。宽高按 100% 缩放算，别的缩放照比例放大
-WINDOW_TITLE = "新龙娘pcr"
+WINDOW_TITLE = "新龙娘pcr · 个人版"
 WHY_MARKS = ("停下了", "已停止", "× ", "×", "！", "! ")
-RECORDED = ("maze", "scan")   # 「统计 → 运行记录」记哪几项：每跑一次记一条（照 V1.14；2026-12-04 16:14 用户定）
+SCAN_KEYS = ("scan", "scan_ex5", "scan_enhancements")
+RECORDED = ("maze", "opening", *SCAN_KEYS)
 RECORD_TAIL = 8               # 不是黎明界迷宫的那几项：记它最后说的几行
 OUTPUT_DIR = "logs/输出"       # 每一项功能在界面上打印的字，同样存一份文件（排查、对结果时看）
 OUTPUT_KEEP = 30
+FOLDER_PICKER = """
+from pathlib import Path
+import json
+import sys
+import tkinter as tk
+from tkinter import filedialog
+
+requested = sys.argv[1].strip().strip('"')
+initial = Path(requested).expanduser() if requested else Path.home()
+if initial.is_file():
+    initial = initial.parent
+if not initial.is_dir():
+    initial = Path.home()
+root = tk.Tk()
+root.withdraw()
+root.attributes('-topmost', True)
+try:
+    folder = filedialog.askdirectory(parent=root, title='选择 PCRCalculator 安装目录或 server 目录',
+                                     initialdir=str(initial), mustexist=True)
+    print(json.dumps(folder))
+finally:
+    root.destroy()
+"""
 FIRST_FLAG = Path("data") / "learned" / "first_run.json"     # 做过首次设置（或者点过「不用了」）记在这里；「恢复初始状态」会清掉
 RESTART_WAIT_S = 5.0          # 新龙娘pcr 更新好了以后等页面来叫「重新打开」，最多等这么久
 
@@ -163,6 +189,8 @@ class Launcher:
     def __init__(self, root: Path = ROOT, python: str = "", prefs_path: Path | None = None):
         self.root, self.python = Path(root), python or child_python()
         self.lock = threading.Lock()
+        self.action_lock = threading.Lock()
+        self.folder_picker_lock = threading.Lock()
         self.lines: list[str] = []
         self.base = 0                       # lines[0] 是第几行（旧的行会丢掉）
         self.tail = ""                      # 还没换行的那半行（脚本在提问时，问题就停在这里）
@@ -258,7 +286,7 @@ class Launcher:
                 out.close()
             except OSError:
                 pass
-        if job.feature.key == "scan" and code == 0:     # 账号数据刚写好：模拟程序照新的练度热身
+        if job.feature.key in SCAN_KEYS and code == 0:
             self.sim.warm_async()
 
     def _record(self, job: Job, code: int, mins: float) -> None:
@@ -283,7 +311,8 @@ class Launcher:
         if not head:
             head = self.why or ("正常结束" if code == 0 else f"出错停下了（代码 {code}）")
         runlog.save_run(self.root, {"key": job.feature.key, "title": title, "started": job.started, "ended": ended, "code": code,
-                                    "head": head.strip().rstrip("。"), "text": text})
+                                    "head": head.strip().rstrip("。"), "text": text},
+                        keep=int(config.load()["logs"].get("keep_runs", runlog.RUNS_SHOWN) or 0))
 
     # ---- 启动 / 输入 / 停止 ----
     def running(self) -> bool:
@@ -293,13 +322,19 @@ class Launcher:
         """模拟程序还没好时不开功能：没有模拟程序、在下载、在准备、在热身——一律不开（2026-12-02 用户定）；
         模拟程序没接上（出错）时，不用模拟程序的几项（导出排查包、恢复初始状态、更新）照样能开，好排查。"""
         why = self.sim.blocked()
-        if not why or feature.key == FT.UPDATE.key:      # 更新新龙娘pcr 不用等模拟程序
+        if not why or feature.key == FT.UPDATE.key:
+            return ""
+        if feature.key in (*SCAN_KEYS, FT.OPENING.key) and self.sim.job == "warm":
             return ""
         if not feature.sim and self.sim.state == OFF and not self.sim.missing and not self.sim.job:
             return ""
         return why
 
     def start(self, key: str, opts: dict[str, Any] | None = None) -> tuple[bool, str]:
+        with self.action_lock:
+            return self._start(key, opts)
+
+    def _start(self, key: str, opts: dict[str, Any] | None) -> tuple[bool, str]:
         feature = FT.all_features(self.root).get(key)
         if feature is None:
             return False, "没有这一项"
@@ -308,13 +343,23 @@ class Launcher:
         run_opts = None
         if key == FT.MAZE.key:
             run_opts = RunOptions.from_dict(opts or {})
+            run_opts.opening_only = False
             self.save_prefs(run_opts)
+        elif key == FT.OPENING.key:
+            run_opts = RunOptions.from_dict(opts or {})
+            run_opts.opening_only = True
+            if not (run_opts.opening_dual or run_opts.opening_boss3 or run_opts.opening_boss5):
+                return False, "请至少选一个刷开局条件。"
+            values = self.load_prefs()
+            values["opening"] = {name: value for name, value in run_opts.to_dict(remembered_only=True).items() if name.startswith("opening_")}
+            self._write_prefs(values)
         why = self.sim_blocked(feature)
         if why:
             return False, why
         stop_file = state_dir() / f"stop_{os.getpid()}_{int(time.time() * 1000)}.flag"
         env = dict(os.environ, PYTHONUNBUFFERED="1", PYTHONIOENCODING="utf-8", PYTHONUTF8="1",
-                   LNPCR_STOP_FILE=str(stop_file), LNPCR_GUI="1", LNPCR_CLAUDE_HELP="1" if self.claude_on() else "0")
+                   LNPCR_RUNTIME=str(state_dir()), LNPCR_STOP_FILE=str(stop_file), LNPCR_GUI="1",
+                   LNPCR_CLAUDE_HELP="1" if self.claude_on() else "0")
         try:
             proc = subprocess.Popen(FT.command(feature, run_opts, self.python, self.root), cwd=str(self.root), env=env,
                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=0,
@@ -328,6 +373,72 @@ class Launcher:
             self.job.first = self.base + len(self.lines)
         threading.Thread(target=self._pump, args=(self.job,), name="gui-pump", daemon=True).start()
         return True, ""
+
+    def account_catalog(self):
+        sim = self.sim.sim
+        return (sim.gamedata if sim else None) or latest_snapshot(self.root / "data" / "gamedata")
+
+    def browse_sim_folder(self, initial: object) -> dict[str, Any]:
+        if not isinstance(initial, str) or len(initial) > 2048 or "\0" in initial:
+            return {"ok": False, "msg": "当前路径无效。"}
+        if not self.folder_picker_lock.acquire(blocking=False):
+            return {"ok": False, "msg": "目录选择窗口已打开。"}
+        try:
+            result = subprocess.run([self.python, "-c", FOLDER_PICKER, initial], capture_output=True,
+                                    encoding="utf-8", errors="replace", timeout=300, check=True,
+                                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            folder = json.loads(result.stdout)
+            if not isinstance(folder, str):
+                raise ValueError("目录选择返回了无效路径")
+            return {"ok": True, "folder": folder}
+        except subprocess.TimeoutExpired:
+            return {"ok": False, "msg": "目录选择超时，请重试。"}
+        except (OSError, subprocess.CalledProcessError, ValueError):
+            return {"ok": False, "msg": "打不开本地目录选择窗口，可以手动填写路径。"}
+        finally:
+            self.folder_picker_lock.release()
+
+    def account_editor(self) -> dict:
+        try:
+            return manual.editor_payload(self.root / "data" / "account.json", self.account_catalog())
+        except (OSError, ValueError, TypeError, KeyError) as e:
+            return {"ok": False, "msg": f"读取账号数据失败：{e}"}
+
+    def enhancement_editor(self) -> dict:
+        try:
+            return manual.enhancement_payload(self.root / "data" / "account.json", self.account_catalog())
+        except (OSError, ValueError, TypeError, KeyError) as e:
+            return {"ok": False, "msg": f"读取账号强化失败：{e}"}
+
+    def save_account(self, body: dict) -> tuple[bool, str]:
+        with self.action_lock:
+            if self.running():
+                return False, "请等正在运行的功能结束，再保存练度。"
+            gd = self.account_catalog()
+            if body.get("version") is not None and body["version"] != (gd.version if gd else ""):
+                return False, "国服数据版本已切换，请重新打开角色与练度。"
+            try:
+                count = manual.update_from_editor(self.root / "data" / "account.json", gd,
+                                                  body.get("revision"), body.get("changes"))
+            except (OSError, ValueError, TypeError, KeyError) as e:
+                return False, f"保存账号数据失败：{e}"
+            self.sim.warm_async()
+            return True, f"已保存 {count} 个自有角色。"
+
+    def save_enhancements(self, body: dict) -> tuple[bool, str]:
+        with self.action_lock:
+            if self.running():
+                return False, "请等正在运行的功能结束，再保存账号强化。"
+            gd = self.account_catalog()
+            if body.get("version") is not None and body["version"] != (gd.version if gd else ""):
+                return False, "国服数据版本已切换，请重新打开账号强化。"
+            try:
+                manual.update_enhancements(self.root / "data" / "account.json", gd,
+                                           body.get("revision"), body.get("changes"))
+            except (OSError, ValueError, TypeError, KeyError) as e:
+                return False, f"保存账号强化失败：{e}"
+            self.sim.warm_async()
+            return True, "已保存账号强化。"
 
     def send(self, text: str) -> tuple[bool, str]:
         if not self.running():
@@ -427,12 +538,16 @@ class Launcher:
         """页面要画的东西：最上面那一栏的选项和现在的值、「其他」和「测试」两栏的按钮、是不是开发版。"""
         prefs = self.load_prefs()
         values = RunOptions.from_dict(prefs.get("maze")).to_dict()
+        opening = RunOptions.from_dict(prefs.get("opening")).to_dict()
         feats = FT.all_features(self.root)
         rows = lambda group: [{"key": f.key, "title": f.title, "desc": f.desc, "confirm": f.confirm, "sim": f.sim}      # noqa: E731
                               for f in feats.values() if f.group == group]
         return {"maze": {"ready": FT.MAZE.key in feats, "title": FT.MAZE.title, "desc": FT.MAZE.desc,
                          "specs": [dict(s, value=values[s["key"]]) for s in RunOptions.specs()],
                          "guilds": [guilds.SCORE] + list(guilds.NAMES)},
+                "opening": {"ready": FT.OPENING.key in feats, "guilds": list(guilds.NAMES),
+                            "bosses": opening_bosses(load_enemies(self.root / "data")),
+                            "settings": {name: value for name, value in opening.items() if name.startswith("opening_")}},
                 "other": rows("other"), "test": rows("test"), "flags": dict(prefs.get("flags") or {}), "sim": self.sim.info(),
                 "devmode": self.devmode(), "first_run": self.first,
                 "dev": {"claude": {"on": self.claude_on(), "key": self.has_key()}} if self.has_dev() else None}
@@ -504,11 +619,13 @@ class Server:
                 path, q = got
                 la = outer.launcher
                 if path in ("/", APP_PATH, APP_PATH.rstrip("/")):
-                    self._send(200, page_html().encode("utf-8"), "text/html; charset=utf-8")
+                    self._send(200, page_html(outer.token).encode("utf-8"), "text/html; charset=utf-8")
                 elif path in PAGE_FILES:
                     self._file(PAGE_DIR / PAGE_FILES[path][0], PAGE_FILES[path][1])
                 elif path == "/logo.png":
                     self._file(LOGO, "image/png")
+                elif path == "/favicon.ico":
+                    self._file(TASKBAR_ICON, "image/x-icon")
                 elif path == "/api/menu":
                     self._json(la.menu())
                 elif path == "/api/stats":
@@ -519,6 +636,10 @@ class Server:
                     self._json(la.sim.info())
                 elif path == "/api/sim/release":
                     self._json(la.sim.release())
+                elif path == "/api/account":
+                    self._json(la.account_editor())
+                elif path == "/api/enhancements":
+                    self._json(la.enhancement_editor())
                 elif path == "/api/update_info":
                     self._json(dict(outer.update_info))
                 elif path == "/api/state":
@@ -538,9 +659,16 @@ class Server:
                 path, _q = got
                 try:
                     n = int(self.headers.get("Content-Length", "0") or 0)
-                    body = json.loads(self.rfile.read(min(n, 65536)).decode("utf-8") or "{}") if n else {}
+                    limit = 262144 if path == "/api/account" else 65536
+                    if not 0 <= n <= limit:
+                        self._json({"ok": False, "msg": "请求过大。"}, 413)
+                        return
+                    body = json.loads(self.rfile.read(n).decode("utf-8") or "{}") if n else {}
+                    if not isinstance(body, dict):
+                        raise ValueError
                 except ValueError:
-                    body = {}
+                    self._json({"ok": False, "msg": "请求格式有误。"}, 400)
+                    return
                 la = outer.launcher
                 if path == "/api/run":
                     ok, msg = la.start(str(body.get("key", "")), body.get("opts") if isinstance(body.get("opts"), dict) else {})
@@ -553,8 +681,19 @@ class Server:
                     ok, msg = True, ""
                 elif path == "/api/key":
                     ok, msg = la.save_key(str(body.get("key", "")))
+                elif path == "/api/sim/browse":
+                    self._json(la.browse_sim_folder(body.get("path", "")))
+                    return
                 elif path == "/api/sim/folder":
-                    ok, msg = la.sim.use_folder(str(body.get("path", ""))[:500])
+                    if not isinstance(body.get("path"), str):
+                        self._json({"ok": False, "msg": "请输入本地路径。"}, 400)
+                        return
+                    with la.action_lock:
+                        ok, msg = la.sim.use_folder(body["path"])
+                elif path == "/api/account":
+                    ok, msg = la.save_account(body)
+                elif path == "/api/enhancements":
+                    ok, msg = la.save_enhancements(body)
                 elif path == "/api/sim/download":
                     ok, msg = la.sim.install_latest(sync=False)
                 elif path == "/api/sim/sync":
@@ -659,10 +798,11 @@ class Server:
         self.httpd.server_close()
 
 
-def page_html() -> str:
-    """界面那一页（把版本号、QQ 群号填进去）。"""
+def page_html(token: str) -> str:
+    """填入页面参数，让浏览器在解析页头时就能加载图标。"""
     html = (PAGE_DIR / "index.html").read_text(encoding="utf-8")
-    return html.replace("__VERSION__", __version__).replace("__QQ__", QQ_GROUP)
+    return (html.replace("__VERSION__", __version__).replace("__QQ__", QQ_GROUP)
+            .replace("__WINDOW_TITLE__", WINDOW_TITLE).replace("__ICON_TOKEN__", urllib.parse.quote(token, safe="")))
 
 
 # ---- 窗口 ----
@@ -756,6 +896,24 @@ def shrink_window(size: Any, hint: str, wait: float = 10.0, settle: float = 2.5,
 
     api = ctypes.windll.user32
     proto = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    load_icon = api.LoadImageW
+    load_icon.argtypes = (wintypes.HINSTANCE, wintypes.LPCWSTR, wintypes.UINT, ctypes.c_int, ctypes.c_int, wintypes.UINT)
+    load_icon.restype = wintypes.HICON
+    send = api.SendMessageTimeoutW
+    send.argtypes = (wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM,
+                     wintypes.UINT, wintypes.UINT, ctypes.POINTER(ctypes.c_size_t))
+    send.restype = wintypes.LPARAM
+    icons: dict[tuple[int, int], Any] = {}
+
+    def set_icons(hwnd: Any, dpi: int) -> None:
+        # ICON_SMALL / ICON_BIG 分别按照系统在该 DPI 下的尺寸加载，句柄随界面后台进程保留。
+        for kind, metrics in ((0, (49, 50)), (1, (11, 12))):
+            dimensions = tuple(api.GetSystemMetricsForDpi(metric, dpi) for metric in metrics)
+            if dimensions not in icons:
+                icons[dimensions] = load_icon(None, str(TASKBAR_ICON), 1, *dimensions, 0x0010)
+            if icons[dimensions]:
+                result = ctypes.c_size_t()
+                send(hwnd, 0x0080, kind, icons[dimensions], 0x0002, 200, ctypes.byref(result))
 
     def text(fn: Any, hwnd: Any, n: int) -> str:
         buf = ctypes.create_unicode_buffer(n)
@@ -770,6 +928,7 @@ def shrink_window(size: Any, hint: str, wait: float = 10.0, settle: float = 2.5,
     say = say or (lambda text: None)
     done, t0, first_seen = 0, time.time(), None
     told: set[Any] = set()
+    icon_set: set[tuple[Any, int]] = set()
     while True:
         found: list[Any] = []
 
@@ -783,8 +942,14 @@ def shrink_window(size: Any, hint: str, wait: float = 10.0, settle: float = 2.5,
             return True
 
         api.EnumWindows(proto(each), 0)
+        settled = first_seen is not None and time.time() - first_seen >= settle
         for hwnd in found:
-            scale = (api.GetDpiForWindow(hwnd) or 96) / 96.0
+            dpi = api.GetDpiForWindow(hwnd) or 96
+            scale = dpi / 96.0
+            # 页面加载时 Chromium 可能重设窗口图标，等窗口稳定后再应用一次。
+            if (hwnd, dpi) not in icon_set or settled:
+                set_icons(hwnd, dpi)
+                icon_set.add((hwnd, dpi))
             goal = size()
             want = (int(round(goal[0] * scale)), int(round(goal[1] * scale)))
             was = size_of(hwnd)
@@ -800,7 +965,7 @@ def shrink_window(size: Any, hint: str, wait: float = 10.0, settle: float = 2.5,
                 say(f"窗口 {hwnd}：缩放 {scale:g}；原来 {was[0]}×{was[1]} → 改成 {now[0]}×{now[1]}（想要 {want[0]}×{want[1]}）")
         if found and first_seen is None:
             first_seen = time.time()
-        if first_seen is not None and time.time() - first_seen >= settle:
+        if settled:
             return done
         if first_seen is None and time.time() - t0 >= wait:
             say("等了一会儿没找到界面窗口（标题不是「新龙娘pcr」开头？在普通浏览器标签页里打开的那种改不了大小）")

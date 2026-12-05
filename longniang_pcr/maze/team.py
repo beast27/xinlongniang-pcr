@@ -32,6 +32,7 @@ MAX_TAB_TAPS = 30
 MAX_CLEARS = 8
 MAX_SEEK = 14               # 为了找一张卡最多翻这么多次
 CHECK_WAITS = 3             # 点了卡以后对勾要半秒左右才变：最多等这么多轮，再补点一次，还不变才停
+MAX_REOPENS = 1
 SORT_TAPS = 3
 IME_TAPS = 2
 EMPTY_WAITS = 3
@@ -51,6 +52,8 @@ class Edit:
     busy: set[int] = field(default_factory=set)          # 已经编进别的队伍的卡
     queue: list[tuple[str, int]] = field(default_factory=list)   # 还要点的：("add" / "drop", cid)
     pending: tuple[str, int] | None = None       # 刚点了一下，等对勾变
+    pending_members: int = 0
+    retapped: bool = False
     tries: int = 0
     tab_taps: int = 0
     clears: int = 0
@@ -70,12 +73,19 @@ def _edit(ctx: Ctx, boss_tab: int) -> tuple[Edit, bool]:
     ed = ctx.services.get("edit")
     if ed is not None and ed.boss_tab == boss_tab:
         return ed, False
+    known = ctx.services.get("boss_roster")
+    if boss_tab > 1 and known is not None:
+        ctx.services["edit"] = Edit(boss_tab, phase="plan", tabs=known.tabs, pool=known.pool,
+                                    lent=set(known.lent), busy=set(known.busy) if not ctx.services.get("wiped") else set(),
+                                    full_tabs=set(known.full_tabs))
+        return ctx.services["edit"], False
+    ctx.services.pop("boss_roster", None)
     ctx.eyes.team_reset()
-    ed = ctx.services["edit"] = Edit(boss_tab, phase="clear" if boss_tab else "scan")
+    ed = ctx.services["edit"] = Edit(boss_tab, phase="scan")
     return ed, True
 
 
-def reset(ctx: Ctx) -> None:
+def reset(ctx: Ctx, *, preserve_reopens: bool = False) -> None:
     """离开「队伍编组」（开打了、回地图了）：下一次进来从头看。"""
     ctx.services.pop("edit", None)
     ctx.services.pop("equip_back", None)
@@ -84,6 +94,11 @@ def reset(ctx: Ctx) -> None:
     ctx.services.pop("wipe", None)
     ctx.services.pop("wiped", None)
     ctx.services.pop("unit_info", None)
+    ctx.services.pop("boss_roster", None)
+    ctx.services.pop("team_reopen", None)
+    ctx.services.pop("team_advance", None)
+    if not preserve_reopens:
+        ctx.services.pop("team_reopens", None)
 
 
 # ---------------------------------------------------------------- 队伍编组
@@ -95,34 +110,75 @@ def on_team(ctx: Ctx, seen: Seen) -> None:
         tap_key(ctx, seen, "team.cancel", "取消（接着打进行中的一局：先退出编队，回地图接手）")
         return None
     if s.fight is None:
+        if s.took_over and not ctx.services.get("resume_checked"):
+            ts = ctx.eyes.team(seen.img)
+            if ts.ime:
+                return _close_ime(ctx, seen)
+            if "team_reopen" not in ctx.services:
+                ctx.services["team_reopen"] = {"tab": None, "taps": 0, "at": 0.0}
+            return _reopen(ctx, seen, ts)
         halt(ctx, seen, "team_without_battle", "到了「队伍编组」，但不知道这是哪一场战斗（前面的步骤没看到），停下")
     ts: TeamScreen = ctx.eyes.team(seen.img)
     ctx.keep_going()                             # 在这一页上要点很多下，原地不动由下面各自的上限管
     if ts.ime:
         return _close_ime(ctx, seen)
-    if ctx.services.get("wipe") is not None and ts.boss_tab:
-        return _wipe(ctx, seen, ts, ctx.services["wipe"])
-    eb = ctx.services.get("equip_back")
-    if eb is not None and eb.get("dir") and ts.boss_tab and eb.get("fight") is s.fight:
-        return _equip_back(ctx, seen, ts, eb)
-    ed, fresh = _edit(ctx, ts.boss_tab)
-    if fresh:
-        # 卡的编号刚清零：上面那一眼里的编号还是上一场的，照它记名单的话，后面按新编号找卡会点到别人头上
-        # （2026-12-02 真机：第二场起「上场：纺希」点到了厄里斯）。清零以后重新读一遍再用。
-        ts = ctx.eyes.team(seen.img)
-    n_teams = _teams_wanted(ctx)
-    fill = ts.boss_tab == 0 or n_teams is None or ts.boss_tab <= n_teams
-    if ed.phase == "clear" and not _clear_members(ctx, seen, ts, ed, fill):
-        return None
-    if ed.phase == "scan" and not _scan(ctx, seen, ts, ed):
-        return None
-    if ed.phase == "plan":
-        _plan(ctx, seen, ts, ed)
-        return None
-    if ed.phase == "apply" and not _apply(ctx, seen, ts, ed):
-        return None
-    _finish(ctx, seen, ts, ed, fill)
+    if "team_reopen" in ctx.services:
+        return _reopen(ctx, seen, ts)
+    try:
+        advancing = ctx.services.get("team_advance")
+        if advancing is not None:
+            tab, at, _tries = advancing
+            if ts.boss_tab != tab:
+                ctx.services.pop("team_advance", None)
+            elif time.monotonic() - at < TAB_SETTLE:
+                ctx.r.pause(0.35)
+                return None
+        if ctx.services.get("wipe") is not None and ts.boss_tab:
+            return _wipe(ctx, seen, ts, ctx.services["wipe"])
+        eb = ctx.services.get("equip_back")
+        if eb is not None and eb.get("dir") and ts.boss_tab and eb.get("fight") is s.fight:
+            return _equip_back(ctx, seen, ts, eb)
+        ed, fresh = _edit(ctx, ts.boss_tab)
+        if fresh:
+            ts = ctx.eyes.team(seen.img)         # 重新取刚重置后的卡片编号
+        n_teams = _teams_wanted(ctx)
+        fill = ts.boss_tab == 0 or n_teams is None or ts.boss_tab <= n_teams
+        if ed.phase == "clear" and not _clear_members(ctx, seen, ts, ed, fill):
+            return None
+        if ed.phase == "scan" and not _scan(ctx, seen, ts, ed):
+            return None
+        if ed.phase == "plan":
+            return _plan(ctx, seen, ts, ed)
+        if ed.phase == "apply" and not _apply(ctx, seen, ts, ed):
+            return None
+        _finish(ctx, seen, ts, ed, fill)
+    except EditStuck as error:
+        if ctx.services.get("team_reopens", 0) >= MAX_REOPENS:
+            halt(ctx, seen, "team_retry_exhausted", f"重新进入编组后仍未恢复：{error}。保留当前局")
+        ctx.services["team_reopens"] = 1
+        ctx.services["team_reopen"] = {"tab": None, "taps": 0, "at": 0.0}
+        ctx.log.shot(seen.img, "team_retry", png=True)
+        ctx.log.event("team_reopen", reason=str(error), tab=ts.boss_tab)
+        ctx.log.say(f"      编队需要重试：{error}。退出编组重新进一次。")
+        _reopen(ctx, seen, ts)
     return None
+
+
+class EditStuck(RuntimeError):
+    """当前编队无法继续，可以从战斗准备重进一次。"""
+
+
+def _reopen(ctx: Ctx, seen: Seen, ts: TeamScreen) -> None:
+    retry = ctx.services["team_reopen"]
+    if ts.boss_tab == retry["tab"] and time.monotonic() - retry["at"] < 1.8:
+        ctx.r.pause(0.4)
+        return
+    if retry["taps"] >= 5:
+        halt(ctx, seen, "team_reopen_stuck", "编组未能退回战斗准备，保留当前局")
+    label = f"返回队伍 {ts.boss_tab - 1}（重新编队）" if ts.boss_tab > 1 else "取消编组（重新编队）"
+    ctx.r.tap(seen, BOX["team.cancel"], label)
+    retry.update(tab=ts.boss_tab, taps=retry["taps"] + 1, at=time.monotonic())
+    ctx.r.pause(BEAT)
 
 
 def _teams_wanted(ctx: Ctx) -> int | None:
@@ -162,7 +218,7 @@ def _wipe(ctx: Ctx, seen: Seen, ts: TeamScreen, w: dict) -> None:
         if ts.boss_tab <= k:                     # 刚点了「队伍 k+1」，画面还没翻过去
             w["waits"] += 1
             if w["waits"] > WIPE_WAITS:
-                halt(ctx, seen, "team_wipe_stuck", "点了下一队的按钮，队伍页签一直没翻过去，停下")
+                raise EditStuck("多次点击下一队后页签仍未切换")
             ctx.r.pause(0.5)
             return
         w["waits"] = 0
@@ -170,7 +226,7 @@ def _wipe(ctx: Ctx, seen: Seen, ts: TeamScreen, w: dict) -> None:
         if there:
             w["clears"] += 1
             if w["clears"] > 3 * MAX_CLEARS:
-                halt(ctx, seen, "team_clear_stuck", "成员栏里的人点了好几次都没下去，停下")
+                raise EditStuck("为下一队调配时，成员多次点击后仍未下场")
             ctx.r.tap(seen, ts.members[there[-1]], f"成员栏第 {there[-1] + 1} 个先下场（队伍 {ts.boss_tab} 先清空：前面的队伍要用这里的人）", card=True)
             ctx.r.pause(BEAT)
             return
@@ -182,7 +238,7 @@ def _wipe(ctx: Ctx, seen: Seen, ts: TeamScreen, w: dict) -> None:
     if ts.boss_tab > k:
         w["waits"] += 1
         if w["waits"] > 2 * WIPE_WAITS:
-            halt(ctx, seen, "team_wipe_stuck", "后面的队伍清空了，但翻不回前面那一队，停下")
+            raise EditStuck("后面的队伍清空后，无法回到前一队")
         if ts.boss_tab >= 2:                     # 左边那个按钮：队伍 2、3 上是「回上一队」，队伍 1 上是「取消」，所以只在 2、3 上点
             ctx.r.tap(seen, BOX["team.cancel"], f"队伍{ts.boss_tab - 1}（后面的队伍清空了，回去编队伍 {k}）")
         ctx.r.pause(BEAT + 0.3)
@@ -199,7 +255,7 @@ def _clear_members(ctx: Ctx, seen: Seen, ts: TeamScreen, ed: Edit, fill: bool) -
     if there:
         ed.clears += 1
         if ed.clears > MAX_CLEARS:
-            halt(ctx, seen, "team_clear_stuck", "成员栏里的人点了好几次都没下去，停下")
+            raise EditStuck("成员栏的角色多次点击后仍未下场")
         ctx.r.tap(seen, ts.members[there[-1]], f"成员栏第 {there[-1] + 1} 个先下场（{'这一队重新编' if fill else '这一队留空'}）", card=True)
         ed.changed = True
         ctx.r.pause(BEAT)
@@ -212,7 +268,7 @@ def _clear_members(ctx: Ctx, seen: Seen, ts: TeamScreen, ed: Edit, fill: bool) -
 def _tap_tab(ctx: Ctx, seen: Seen, ed: Edit, name: str) -> None:
     ed.tab_taps += 1
     if ed.tab_taps > MAX_TAB_TAPS:
-        halt(ctx, seen, "team_tab_stuck", "队伍编组上面的页签点了很多次都没切过去，停下")
+        raise EditStuck("队伍编组上面的页签多次点击后仍未切换")
     if ctx.r.tap(seen, ctx.eyes.tab_box(name, ed.boss_tab > 0), f"名单页签「{TAB_CN.get(name, name)}」") != "changed":
         ed.scroll = ed.seek = 0                  # 换了页签，名单回到最上面
     ctx.r.pause(BEAT)
@@ -222,7 +278,7 @@ def _scroll(ctx: Ctx, seen: Seen, ed: Edit, down: bool, dist: float | None = Non
     """把名单往下翻（或者往上翻回去）。拖完按住一下再抬手，名单不会被甩出去继续滑。"""
     ed.scrolls += 1
     if ed.scrolls > MAX_SCROLLS:
-        halt(ctx, seen, "team_scroll_stuck", "队伍编组的名单翻了很多次还没弄完，停下")
+        raise EditStuck("队伍编组的名单多次翻找后仍未完成")
     boss = ed.boss_tab > 0
     x, y = LIST_DRAG
     step = min(float(dist if dist is not None else LIST_STEP[boss]), y - LIST_TOP[boss])
@@ -251,10 +307,8 @@ def _scan(ctx: Ctx, seen: Seen, ts: TeamScreen, ed: Edit) -> bool:
     fresh = [c for c in ts.cards if c.cid not in known]
     for j, c in enumerate(fresh):
         ed.pool.append((want, len(known) + j, c.cid, c.unit))
-        if c.selected:
-            ed.selected.add(c.cid)
-        if c.busy:
-            ed.busy.add(c.cid)
+    ed.selected.update(c.cid for c in ts.cards if c.selected)
+    ed.busy.update(c.cid for c in ts.cards if c.busy)
     # 一个页签里的人要全部看到：看得见的最下面一行是满的，后面就可能还有，往下翻；翻了以后一张新面孔都没有才算到底
     if ts.row_full and (fresh or not known):
         if ed.scroll < MAX_LIST_SCROLL:
@@ -278,27 +332,42 @@ def _plan(ctx: Ctx, seen: Seen, ts: TeamScreen, ed: Edit) -> None:
     own = {u: cid for _tab, _k, cid, u in ed.pool if u is not None and cid not in ed.lent}
     units = {**lent, **own}
     unknown = sum(1 for _tab, _k, _cid, u in ed.pool if u is None)
+    if ed.boss_tab == 1:
+        ctx.services["boss_roster"] = ed
     if ed.boss_tab <= 1:                         # 名单以这里看到的为准（首领战第 2、3 队的名单和第 1 队是同一份）
         s.roster, s.unknown_joins = sorted(units), unknown
         s.borrowed = sorted(set(lent) - set(own))
     if not f.teams:
         if not s.roster:
-            halt(ctx, seen, "team_no_cards", "队伍编组的名单上一个认得出来的角色都没有，停下")
+            raise EditStuck("未能读出编组名单")
         if not decide(ctx, ed.full_tabs):
             halt(ctx, seen, "team_no_answer", "判断模块没有给出能上场的队，停下")
     if ed.boss_tab and ed.boss_tab > len(f.teams):
-        ed.phase = "done"
+        ed.phase = "clear" if any(ts.members) else "done"
         return
     team = f.teams[max(ed.boss_tab, 1) - 1]
     want = {units[u] for u in team if u in units}
     lost = [u for u in team if u not in units]
-    if lost:
-        ctx.log.say(f"      判断模块要的 {names(ctx, lost)} 在名单上找不到，这几个不上。")
-        ctx.log.event("team_card_lost", units=lost)
+    observed = set()
+    for uid, borrowed in zip(ts.member_units, ts.member_lent):
+        candidates = [cid for _tab, _k, cid, unit in ed.pool if unit is not None and unit == uid]
+        if len(candidates) > 1 and borrowed is not None:
+            candidates = [cid for cid in candidates if (cid in ed.lent) == borrowed]
+        if len(candidates) == 1:
+            observed.add(candidates[0])
+    members = sum(m is not None for m in ts.members)
+    if members == len(observed):
+        ed.selected = observed
     # 首领战重打时，上一次编的三队还留在各自的页签里。这一队要的人如果还编在后面的队伍里，名单上那张卡是暗的、写着「队伍3」，
     # 怎么点都上不来（2026-12-02 真机：第 2 队要花音，花音还在上一次的第 3 队里，点了两下对勾不变，停下了）。
     # 先翻到后面把那几队清空，再回来从头编这一队。暗着的卡有时认不出是谁，所以「要的人找不到、名单上又有认不出的暗卡」也这么办。
-    held = {cid for cid in ed.busy if cid not in ed.selected}
+    held = (ed.busy | {c.cid for c in ts.cards if c.busy}) - ed.selected
+    if ed.boss_tab > 1:
+        # 最后一队以前安排好的队伍与本队互斥，早先名单中的占用标记可能已经过时。
+        earlier = {units[u] for lineup in f.teams[:ed.boss_tab - 1] for u in lineup if u in units}
+        held -= earlier
+        if ed.boss_tab == 3:
+            held &= {c.cid for c in ts.cards if c.busy}
     blocked = sorted(want & held)
     hidden = bool(lost) and any(u is None and cid in held for _tab, _k, cid, u in ed.pool)
     if ed.boss_tab and (blocked or hidden):
@@ -312,11 +381,10 @@ def _plan(ctx: Ctx, seen: Seen, ts: TeamScreen, ed: Edit) -> None:
             ctx.r.pause(BEAT + 0.3)
             return
         if blocked:
-            ctx.log.say(f"      {who} 编在别的队伍里，点不上来，这几个不上。")
-            ctx.log.event("team_card_held", units=[u for u in team if units.get(u) in blocked])
-            want -= set(blocked)
-    members = sum(1 for m in ts.members if m is not None)
-    if members != len(ed.selected - ed.busy):    # 成员栏里有名单上没对上的人：全请下去重新上
+            raise EditStuck(f"{who} 仍被其他队伍占用")
+    if lost:
+        raise EditStuck(f"名单中未确认 {names(ctx, lost)}")
+    if members != len(ed.selected):             # 成员栏读不全时，从空阵容开始
         ed.phase = "clear"
         ed.selected.clear()
         return
@@ -463,36 +531,54 @@ def _seek(ctx: Ctx, seen: Seen, ts: TeamScreen, ed: Edit, cid: int) -> bool:
     return True
 
 
+def _member_box(ts: TeamScreen, unit: int | None):
+    if unit is None or ts.member_units.count(unit) != 1:
+        return None
+    return ts.members[ts.member_units.index(unit)]
+
+
 def _check_pending(ctx: Ctx, seen: Seen, ts: TeamScreen, ed: Edit) -> bool:
-    """刚点的那张卡对勾变了没有。变了返回 True；还在等返回 False（卡不在屏幕上先翻回它那一行；对勾没变补点一次，都不行才停）。"""
+    """先核对成员栏。动作确实未生效时补点一次；队伍状态不明时重新进编组。"""
     act, cid = ed.pending
-    tab, _k = _place(ed, cid)
-    if ts.tab != tab:
-        _tap_tab(ctx, seen, ed, tab)
-        return False
+    unit = next(u for _, _, c, u in ed.pool if c == cid)
+    adding = act == "add"
+    members = sum(m is not None for m in ts.members)
+    member_box = _member_box(ts, unit)
     card = _visible(ts, cid)
-    if card is not None and card.selected == (act == "add"):
+    count_changed = members == ed.pending_members + (1 if adding else -1)
+    if adding:
+        member_confirmed = member_box is not None
+        if member_confirmed and sum(u == unit for _, _, _, u in ed.pool) > 1:
+            borrowed = ts.member_lent[ts.member_units.index(unit)]
+            member_confirmed = borrowed is not None and borrowed == (cid in ed.lent)
+    else:
+        member_confirmed = sum(u is not None for u in ts.member_units) == members and member_box is None
+    card_confirmed = card is not None and card.selected == adding
+    if count_changed and (member_confirmed or card_confirmed):
         ed.pending, ed.tries, ed.changed = None, 0, True
-        (ed.selected.add if act == "add" else ed.selected.discard)(cid)
+        (ed.selected.add if adding else ed.selected.discard)(cid)
         return True
     ed.tries += 1
     if ed.tries <= CHECK_WAITS:
-        if card is None and ed.tries < CHECK_WAITS:
-            # 刚点完，游戏在那张卡上放一圈闪光（一秒上下），盖住了头像和图标，这时认不出是正常的：等一下再看，
-            # 还认不出才去翻找（2026-12-04 21:18、22:26 两局：点完 0.74 秒看了一眼没认出，马上停了）
-            ctx.r.pause(0.5)
-            return False
-        if card is None and not _seek(ctx, seen, ts, ed, cid):
-            halt(ctx, seen, "team_card_lost", "刚点的那张卡在名单上找不到了，停下")
         ctx.r.pause(0.4)
         return False
-    if ed.tries == CHECK_WAITS + 1 and card is not None:
-        ctx.r.tap(seen, card.tap_box, f"再点一次（刚才那一下{'没上场' if act == 'add' else '没下场'}）", card=True)
-        ctx.log.event("team_retap", act=act, unit=next(u for _t, _k, c, u in ed.pool if c == cid))
-        ctx.r.pause(BEAT)
-        return False
-    halt(ctx, seen, "team_tap_no_effect", "点了名单里的角色，对勾一直没有变化，停下")
-    return False
+    if not ed.retapped and members == ed.pending_members:
+        box = member_box if not adding else None
+        if box is None and card is not None and card.selected != adding and not card.busy:
+            box = card.tap_box
+        if box is not None:
+            if ctx.r.tap(seen, box, f"重试{'上场' if adding else '下场'}：{ctx.eyes.names.name(unit)}", card=True) != "changed":
+                ed.retapped, ed.tries = True, 0
+                ctx.log.event("team_retap", act=act, unit=unit)
+            ctx.r.pause(BEAT)
+            return False
+        tab, _ = _place(ed, cid)
+        if ts.tab != tab:
+            _tap_tab(ctx, seen, ed, tab)
+            return False
+        if card is None and _seek(ctx, seen, ts, ed, cid):
+            return False
+    raise EditStuck(f"{ctx.eyes.names.name(unit)}{'上场' if adding else '下场'}后无法确认阵容")
 
 
 def _apply(ctx: Ctx, seen: Seen, ts: TeamScreen, ed: Edit) -> bool:
@@ -505,23 +591,23 @@ def _apply(ctx: Ctx, seen: Seen, ts: TeamScreen, ed: Edit) -> bool:
     act, cid = ed.queue[0]
     tab, _k = _place(ed, cid)
     unit = next(u for _t, _k2, c, u in ed.pool if c == cid)
-    if ts.tab != tab:
+    box = _member_box(ts, unit) if act == "drop" else None
+    if box is None and ts.tab != tab:
         _tap_tab(ctx, seen, ed, tab)
         return False
     card = _visible(ts, cid)
-    if card is None:
+    if box is None and card is None:
         if not _seek(ctx, seen, ts, ed, cid):
-            ctx.log.shot(seen.img, "team_card_lost", png=True)
-            ctx.log.say(f"      名单里找不到刚才看到的那张卡了（{ctx.eyes.names.name(unit)}），这一个不{'上' if act == 'add' else '下'}了，接着弄别的。")
-            ctx.log.event("team_card_lost", units=[unit], act=act)
-            ed.queue.pop(0)
-            ed.seek, ed.seek_at = 0, None
+            raise EditStuck(f"翻找后仍未看到 {ctx.eyes.names.name(unit)}")
         return False
+    if act == "add" and (card.busy or card.selected):
+        raise EditStuck(f"{ctx.eyes.names.name(unit)} 的名单标记和目标阵容不一致")
     ed.seek, ed.seek_at = 0, None
     first = act == "add" and ed.added == 0       # 上场要「想一想」的只有这一队的第一个人，后面几个是接着点
-    if ctx.r.tap(seen, card.tap_box, f"{'上场' if act == 'add' else '下场'}：{ctx.eyes.names.name(unit)}", think=first, card=True) != "changed":
+    if ctx.r.tap(seen, box or card.tap_box, f"{'上场' if act == 'add' else '下场'}：{ctx.eyes.names.name(unit)}", think=first, card=True) != "changed":
         ed.queue.pop(0)
         ed.pending, ed.tries = (act, cid), 0
+        ed.pending_members, ed.retapped = sum(m is not None for m in ts.members), False
         ed.added += act == "add"
     ctx.r.pause(BEAT)
     return False
@@ -537,7 +623,12 @@ def _finish(ctx: Ctx, seen: Seen, ts: TeamScreen, ed: Edit, fill: bool) -> None:
         if ed.empty_waits <= EMPTY_WAITS:
             ctx.r.pause(0.5)
             return
-        halt(ctx, seen, "team_empty", "队伍编组里一个能上场的角色都没有，停下")
+        raise EditStuck("队伍编组里的成员栏为空")
+    if fill:
+        expected = set(f.teams[max(ed.boss_tab, 1) - 1])
+        verified = {u for u in ts.member_units if u is not None}
+        if members != len(expected) or not verified.issubset(expected):
+            raise EditStuck("成员栏与目标阵容不一致")
     back = ed.boss_tab > 0 and ctx.opts.equip and (_teams_wanted(ctx) or 0) > 1   # 几队接力：编队 1→2→3，EX 倒着装 3→2→1（后装的会拿走前面队伍身上的 EX，队伍 1 最后装、装备最好）
     if fill and ed.changed and not ed.equipped and ctx.opts.equip and not back:
         tap_key(ctx, seen, "team.equip", "特别装备（队伍换过人，重新自动装备一次）")
@@ -548,8 +639,12 @@ def _finish(ctx: Ctx, seen: Seen, ts: TeamScreen, ed: Edit, fill: bool) -> None:
             eb = ctx.services["equip_back"] = {"fight": f, "todo": set(), "done": set(), "dir": "", "taps": 0}
         eb["todo"].add(ed.boss_tab)
     if 0 < ed.boss_tab < 3:
+        advance = ctx.services.get("team_advance")
+        tries = advance[2] if advance is not None else 0
+        if tries >= 3:
+            raise EditStuck("编完当前队伍后无法切换到下一队")
         if ctx.r.tap(seen, BOX["team.start"], f"队伍{ed.boss_tab + 1}（队伍 {ed.boss_tab}：{f'{members} 人' if fill else '留空'}）") != "changed":
-            ctx.services.pop("edit", None)
+            ctx.services["team_advance"] = (ed.boss_tab, time.monotonic(), tries + 1)
         ctx.r.pause(BEAT + 0.3)
         return
     eb = ctx.services.get("equip_back")

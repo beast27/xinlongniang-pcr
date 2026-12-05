@@ -6,6 +6,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field, fields
+import json
+from pathlib import Path
 from typing import Any
 
 from longniang_pcr.maze import guilds
@@ -49,6 +51,13 @@ class RunOptions:
     shop2: bool = _opt(False, "第二层不能既绕开商店又经过极难就重开", "bool", note="区域 2 没有一条既不过商店、又经过极难的路就重开", group=REROLL)
     boss3: bool = _opt(False, "第三层首领一队过不了就重开", "bool", note="区域 3 首领只用一队，打满次数不过就重开", group=REROLL)
     ex4: bool = _opt(False, "第四层没有双极难就重开", "bool", note="区域 4 的两个极难没法都走到就重开", group=REROLL)
+    opening_only: bool = _opt(False, "刷开局", "bool", remember=False, group="opening")
+    opening_guild: str = _opt(guilds.SCORE_DEFAULT, "公会", "text", group="opening")
+    opening_boss3: tuple[str, ...] = _opt((), "区域 3 首领", "bosses", group="opening")
+    opening_boss5: tuple[str, ...] = _opt((), "最终首领", "bosses", group="opening")
+    opening_dual: bool = _opt(True, "首层能走到双角色格", "bool", group="opening")
+    opening_tries: int = _opt(20, "最多尝试", "int", lo=1, hi=999, group="opening")
+    opening_replace: bool = _opt(False, "允许放弃开始前已存在的一局", "bool", remember=False, group="opening")
     pause: int = _opt(0, "测试用：回到地图就停（1 = 这次打完一场以后；2 = 一到地图就停；3 = 同 1，另外每场开打前等你回答 y）", "int",
                       remember=False, lo=0, hi=3,
                       group="dev", note="只在测试版起作用（有 tools\\dev 文件夹）；界面不画这一项，测试时从接口传")
@@ -96,9 +105,11 @@ class RunOptions:
             if v == getattr(blank, f.name):
                 continue
             if f.metadata["kind"] == "bool":
-                out.append(f"--{f.name}")
+                out.append(f"--{f.name}" if v else f"--no-{f.name}")
             elif f.metadata["kind"] == "queue":
                 out += [f"--{f.name}", queue_text(v)]
+            elif f.metadata["kind"] == "bosses":
+                out += [f"--{f.name}", ",".join(v)]
             else:
                 out += [f"--{f.name}", str(v)]
         return out
@@ -110,12 +121,15 @@ class RunOptions:
         by_name = {f.name: f for f in fields(cls)}
         while i < len(argv):
             name = argv[i][2:] if argv[i].startswith("--") else ""
+            negated = name.startswith("no-") and name[3:] in by_name and by_name[name[3:]].metadata["kind"] == "bool"
+            if negated:
+                name = name[3:]
             f = by_name.get(name)
             if f is None:
                 rest.append(argv[i])
                 i += 1
             elif f.metadata["kind"] == "bool":
-                data[name] = True
+                data[name] = not negated
                 i += 1
             else:
                 data[name] = argv[i + 1] if i + 1 < len(argv) else ""
@@ -125,6 +139,18 @@ class RunOptions:
 
 def queue_text(queue: list) -> str:
     return ",".join(f"{g}:{n}" for g, n in queue)
+
+
+def load_enemies(data_dir: Path) -> dict[str, Any]:
+    try:
+        return dict(json.loads((data_dir / "enemies.json").read_text(encoding="utf-8")).get("enemies") or {})
+    except (OSError, ValueError, TypeError):
+        return {}
+
+
+def opening_bosses(enemies: dict[str, Any]) -> dict[str, list[str]]:
+    return {f"opening_{area}": [name for name, row in enemies.items() if row.get("where") == area]
+            for area in ("boss3", "boss5")}
 
 
 def parse_queue(value: Any) -> list[list]:
@@ -161,6 +187,15 @@ def _clean(f: Any, value: Any, default: Any) -> Any:
     if kind == "choice":
         v = str(value).strip()
         return v if v in meta["choices"] else default
+    if kind == "text":
+        return value.strip()[:80] if isinstance(value, str) else default
+    if kind == "bosses":
+        if isinstance(value, str):
+            value = value.replace("、", ",").replace("，", ",").split(",")
+        if isinstance(value, (tuple, list)):
+            return tuple(dict.fromkeys(name.strip() for name in value
+                                       if isinstance(name, str) and 0 < len(name.strip()) <= 80))
+        return default
     return value
 
 

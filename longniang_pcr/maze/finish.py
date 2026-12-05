@@ -10,6 +10,7 @@ from longniang_pcr.maze.state import INSIDE
 from longniang_pcr.maze.common import BEAT, halt, tap_key
 from longniang_pcr.maze.depart import note_relics
 from longniang_pcr.maze.loop import Ctx, Page
+from longniang_pcr.ui import console
 
 CHEST_TAPS = 4
 
@@ -25,6 +26,12 @@ def on_result(ctx: Ctx, seen: Seen) -> None:
         return
     if btn == "close":
         ctx.log.shot(seen.img, "result_final", png=True)      # 最后的分数页留一张原图
+        if s.actual_score is None:
+            s.actual_score = ctx.eyes.result_score(seen.img)
+            ctx.log.event("result_score", actual=s.actual_score, estimated=s.final_score)
+            if s.actual_score is not None:
+                ctx.log.say(f"      本局实得 {s.actual_score:,} 分。")
+                console.progress(score=f"{s.actual_score:,}")
     tap_key(ctx, seen, "result.btn", "关闭（结算）" if btn == "close" else "下一步（结算）")
 
 

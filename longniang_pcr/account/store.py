@@ -7,6 +7,8 @@
 from __future__ import annotations
 
 import json
+import shutil
+import tempfile
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -99,12 +101,15 @@ class Account:
     def save(self, path: Path) -> None:
         """写新的之前把旧的另存成 account.上一份.json。"""
         path.parent.mkdir(parents=True, exist_ok=True)
-        if path.exists():
-            path.replace(path.with_name(path.stem + ".上一份" + path.suffix))
         self.updated = self.updated or time.strftime("%Y-%m-%d %H:%M:%S")
-        tmp = path.with_name(path.name + ".tmp")
-        tmp.write_text(self.to_json(), encoding="utf-8")
-        tmp.replace(path)
+        with tempfile.TemporaryDirectory(dir=path.parent) as folder:
+            tmp = Path(folder) / path.name
+            tmp.write_text(self.to_json(), encoding="utf-8")
+            if path.exists():
+                backup = tmp.with_name("previous.json")
+                shutil.copyfile(path, backup)
+                backup.replace(path.with_name(path.stem + ".上一份" + path.suffix))
+            tmp.replace(path)
 
     @classmethod
     def load(cls, path: Path) -> "Account":

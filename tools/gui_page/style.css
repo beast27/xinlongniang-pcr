@@ -191,7 +191,7 @@ details.runs{margin:2px 0 8px}details.runs>summary{cursor:pointer;font-size:12px
 .qadd{margin-top:6px;padding:3px 10px;border-radius:8px;border:1px dashed #b8c4dc;background:#fff;color:var(--ink2);cursor:pointer;font-size:12px}
 .qadd:hover{border-color:var(--blue);color:var(--blue)}
 .qsum{font-size:11px;color:var(--ink2);margin-left:8px}
-#tests,#simcard{border-color:#ecc48f;background:linear-gradient(180deg,#fffaf2,#fff)}
+#tests{border-color:#ecc48f;background:linear-gradient(180deg,#fffaf2,#fff)}
 #first{border-color:#7fb0ee;background:linear-gradient(180deg,#f2f7ff,#fff)}#first .note{margin:6px 0 2px}
 #tests>summary small,#simcard>summary small{color:var(--warn)}
 
@@ -210,7 +210,7 @@ details.adv>summary small{color:var(--ink2);font-weight:normal}
 /* ---- 新龙娘pcr 加的：模拟程序那一行、「模拟和账号」那一栏、右上角的国服数据时间 ---- */
 #cn { flex: none; align-self: flex-start; margin-top: 4px; font-size: 10px; color: var(--ink2); white-space: nowrap; }
 #simline { display: flex; align-items: center; gap: 6px; margin: 6px 14px 0; padding: 0 4px; font-size: 11px; color: var(--ink2); cursor: default;
-  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; border: 0; background: transparent; text-align: left; }
 #simline.act { cursor: pointer; }
 #simline.act:hover #simtxt { text-decoration: underline; }
 #simline #simtxt { overflow: hidden; text-overflow: ellipsis; }
@@ -222,3 +222,45 @@ details.adv>summary small{color:var(--ink2);font-weight:normal}
 #simbody .fine { font-size: 10px; color: var(--ink2); margin-top: 8px; }
 #simbody .keyrow input { width: 100%; box-sizing: border-box; }
 #simbody h4 { margin: 10px 0 4px; }
+#simbody .keyrow{width:100%}
+#simcurrent{overflow-wrap:anywhere;white-space:pre-line}
+#simmessage,#account-message,#enhancement-message{color:#952d24;font-size:11px;line-height:1.4}
+
+#account-editor,#enhancement-editor{box-sizing:border-box;width:min(520px,calc(100% - 20px));max-height:calc(100% - 16px);padding:12px;
+  overflow:auto;border:1px solid var(--line);border-radius:12px;background:#fff;color:var(--ink);box-shadow:0 8px 28px #23385840}
+#account-editor::backdrop,#enhancement-editor::backdrop{background:#263b5a66}
+#account-editor h2,#enhancement-editor h2{margin:0;font-size:15px;overflow-wrap:anywhere}
+#account-editor button,#enhancement-editor button,#simbody .account-actions button{padding:3px 7px;border:1px solid var(--line);border-radius:6px;
+  background:#fff;color:var(--ink);font-size:11px;cursor:pointer;white-space:nowrap}
+#account-editor button.primary,#enhancement-editor button.primary{background:var(--blue2);border-color:var(--blue2);color:#fff}
+#account-editor button:disabled,#enhancement-editor button:disabled,#simbody .account-actions button:disabled{opacity:.5;cursor:default}
+#account-filter button[aria-pressed=true]{background:var(--blue2);border-color:var(--blue2);color:#fff}
+.account-heading,.account-actions,.account-row{display:flex;align-items:center;gap:6px}
+.account-heading,.account-row{justify-content:space-between}
+.account-actions{flex-wrap:wrap;margin-top:6px;font-size:11px}
+#account-editor input[type=search],#account-editor input[type=number],#enhancement-editor input[type=number],
+#account-element,#boost-page{box-sizing:border-box;min-width:0;padding:3px 5px;background:#fff;
+  border:1px solid #b8c4dc;border-radius:6px;color:var(--ink);font:inherit}
+#account-search{flex:1}
+#account-list{margin-top:6px;max-height:min(45vh,350px);overflow:auto;border-block:1px solid var(--line)}
+.account-row{padding:4px 2px;border-bottom:1px solid #e9edf6;font-size:11px}
+.account-row:last-child{border-bottom:0}
+.account-row label{display:flex;align-items:center;gap:5px;flex:1;cursor:pointer}
+.account-row small{display:block;color:var(--ink2);font-size:10px}
+.account-row small:empty,#account-message:empty,#enhancement-message:empty{display:none}
+.training-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:4px 8px;margin-top:5px;font-size:11px}
+.training-grid input[type=number]{display:block;width:100%;margin-top:2px}
+.training-grid .account-check{align-self:center}
+#account-training fieldset,#enhancement-form fieldset{margin:5px 0 0;padding:1px 6px 5px;border:1px solid var(--line);border-radius:6px}
+#account-training legend,#enhancement-form legend{font-size:11px}
+#account-training .note{margin:5px 0}
+.boost-details{margin-top:5px;font-size:11px}
+.boost-details summary{cursor:pointer}
+.boost-nodes{max-height:170px;overflow:auto}
+#opening-controls select,#opening-controls input[type=number]{width:100%;min-width:0;padding:3px 5px;border:1px solid #b8c4dc;border-radius:6px;background:#fff;color:var(--ink);font:inherit}
+.opening-check{display:block;margin-top:5px;font-size:11px}
+.opening-bosses{min-width:0;margin:0;padding:3px 5px 5px;border:1px solid #b8c4dc;border-radius:6px}
+.opening-bosses label{display:flex;align-items:center;gap:4px;min-height:22px}
+.opening-bosses input{flex:none;margin:0}
+#opening-controls>.primary{padding:4px 9px;border:1px solid var(--blue2);border-radius:6px;background:var(--blue2);color:#fff;font-size:11px;cursor:pointer}
+#opening-controls>.primary:disabled{opacity:.55;cursor:default}

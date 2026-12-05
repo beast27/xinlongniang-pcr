@@ -34,6 +34,7 @@ class Row:
     wins: dict[str, int]
     losses: int
     score: int | None
+    actual_score: int | None = None
 
 
 @dataclass
@@ -93,7 +94,7 @@ class Session:
         finally:
             if self.judge is not None:
                 self.judge.stop_precompute()     # 这一局结束了：没算完的预算作废
-        self._row(guild, state, res)
+        self._row(state.guild, state, res)
         return res
 
     def _reset_limits(self) -> None:
@@ -107,18 +108,23 @@ class Session:
 
     def _row(self, guild: str, s: RunState, res: LapResult) -> None:
         redo = s.settled == "redo"
-        result = ("打通了" if res.cleared else "停在最终首领跟前" if res.hold else "没到分，撤退重打" if redo
+        result = ("命中开局，保留地图" if res.opening_match else "未命中，保留地图" if res.opening_match is False else
+                  "打通了" if res.cleared else "停在最终首领跟前" if res.hold else "没到分，撤退重打" if redo
                   else f"撤退（{res.why or '没写原因'}）")
         shown = "（接手的一局）" if s.took_over else guild
-        self.out.rows.append(Row(len(self.out.rows) + 1, shown, result, res.seconds / 60.0, len(s.moves), dict(s.wins), s.losses, res.score))
+        self.out.rows.append(Row(len(self.out.rows) + 1, shown, result, res.seconds / 60.0, len(s.moves),
+                                 dict(s.wins), s.losses, res.score, res.actual_score))
         route = " → ".join(KIND_CN.get(m, m) for m in s.moves) or "（一格都没走）"
         self.log.say("")
         self.log.say(f"  走过的格子：{route}")
-        if (res.cleared or res.at_final) and res.score:      # 预测分数：和 V1.14 一样，走到最终首领跟前的局说一遍估分、离目标差多少
+        if res.actual_score is not None:
+            self.log.say(f"  实得 {res.actual_score:,} 分，{shortfall(res.actual_score)}。")
+        elif (res.cleared or res.at_final) and res.score:
             self.log.say(f"  这一局要是把最终首领打掉，最终分数是 {res.score:,}（角色 {s.hud.chars}、遗物 {s.hud.relics}，"
-                         f"普通战 {s.moves.count('normal')} 场、极难 {s.moves.count('extreme')} 场），{shortfall(res.score)}。")
-        if (res.cleared or res.at_final) and not s.took_over and self.guild_book is not None:
-            self.guild_book.record(guild, res.score, res.seconds / 60.0, "cleared" if res.cleared else "final")
+                         f"普通战 {s.score_wins['normal']} 场、极难 {s.score_wins['extreme']} 场），{shortfall(res.score)}。")
+        if (res.cleared or res.at_final) and not s.history_unseen and self.guild_book is not None:
+            score = res.actual_score if res.actual_score is not None else res.score
+            self.guild_book.record(guild, score, res.seconds / 60.0, "cleared" if res.cleared else "final")
             self.guild_book.save()
 
     def _rest(self) -> None:
@@ -184,7 +190,34 @@ class Session:
         return out
 
     # ---------------------------------------------------------------- 一次运行
+    def run_opening(self) -> Outcome:
+        out, limit = self.out, self.opts.opening_tries
+        guild = self._guild(self.opts.opening_guild)
+        attempts = 0
+        while attempts < limit:
+            self.shared["opening_last"] = attempts + 1 == limit
+            self.log.say(f"  刷开局第 {attempts + 1}/{limit} 次。")
+            console.progress(restarts=attempts)
+            result = self._trip(guild, attempts + 1, limit, resume=False)
+            if not result.ok:
+                out.code, out.ending = 1, f"通行证核对失败，停止重刷：{result.pass_note}"
+                self.log.say(f"  {out.ending}。")
+                return out
+            if (result.state or {}).get("took_over") and result.restart:
+                self.log.say("  启动前已存在的进度已撤退，开始第一轮新开局。")
+                continue
+            attempts += 1
+            if result.opening_match is not None or not result.restart:
+                out.code = 0 if result.opening_match else 1
+                out.ending = result.why or "开局未确认，已停止"
+                self.log.say(f"  {out.ending}。")
+                return out
+        out.code, out.ending = 1, f"已达到 {limit} 次，未刷到符合条件的开局"
+        return out
+
     def run(self) -> Outcome:
+        if self.opts.opening_only:
+            return self.run_opening()
         if self.soak:
             return self.run_soak()
         out, opts, mz = self.out, self.opts, self.cfg["maze"]
@@ -212,8 +245,12 @@ class Session:
                 if res.cleared:
                     done, lap, restarts, misses = done + 1, lap + 1, 0, 0
                     out.cleared += 1
+                    points = (f"实得 {res.actual_score:,}" if res.actual_score is not None
+                              else f"估分 {res.score:,}" if res.score is not None else "")
+                    if points and opts.settle:
+                        points += f"，分数线 {opts.settle:,}"
                     self.log.say(f"  ✓ 第 {lap - 1} 局打完了：最终首领打掉、已经结算，用了 1 张门票"
-                                 + (f"（估分 {res.score:,}" + (f"，分数线 {opts.settle:,}" if opts.settle else "") + "）" if res.score else "")
+                                 + (f"（{points}）" if points else "")
                                  + f"；用时 {res.seconds / 60:.0f} 分钟。")
                     if lap <= total:
                         self._rest()
@@ -250,6 +287,7 @@ def summary_lines(title: str, started: float, out: Outcome) -> list[str]:
                     f"出发 {len(out.rows)} 次，打通 {out.cleared} 局。结束：{out.ending}。"]
     for row in out.rows:
         wins = "、".join(f"{KIND_CN[k]} {v}" for k, v in row.wins.items() if v) or "没打赢过"
+        points = f"实得 {row.actual_score:,} 分；" if row.actual_score is not None else f"估分 {row.score:,}；" if row.score else ""
         lines.append(f"  第 {row.n} 趟 {row.guild}：{row.result}；{row.moves} 格，赢 {wins}，输 {row.losses} 场；"
-                     + (f"估分 {row.score:,}；" if row.score else "") + f"{row.minutes:.0f} 分钟")
+                     + points + f"{row.minutes:.0f} 分钟")
     return lines

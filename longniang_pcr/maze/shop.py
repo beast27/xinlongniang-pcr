@@ -193,8 +193,15 @@ def on_bought(ctx: Ctx, seen: Seen) -> None:
         v.spent += price
         v.coins = pend.get("left", v.coins)
         s.hud.coins = v.coins
-        if kind == "relic" and series:           # 买到的遗物当场记下（名字没读，记系列和标记数）；印记招来的人等「角色加入」再认
-            s.gain_relic({"系列": CD.SERIES_CN[series], "标记": max(1, stars)})
+        if kind == "relic" and series:
+            series_name = CD.SERIES_CN[series]
+            rid = ctx.eyes.bought_relic(seen.img, series_name)
+            if rid is not None and rid not in s.relics:
+                s.gain_relic(rid)
+                ctx.log.say(f"      购买回执确认遗物：{ctx.eyes.relic_table[rid]['名字']}。")
+                ctx.log.event("shop_relic_confirmed", relic=rid)
+            else:
+                s.gain_relic({"系列": series_name, "标记": max(1, stars)})
         ctx.log.event("choice", **events.choice(种类="商店", 层=s.area, 候选=[pend["text"]], 选=0, 谁定的="规则", 模拟=None,
                                                 理由=pend.get("why", ""), 耗时=0.0))
         ctx.log.event("shop_buy", item=pend["item"][:5], left=pend.get("left"), n=len(v.bought))

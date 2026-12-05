@@ -45,6 +45,7 @@ class Fight:
     said_defeat: bool = False                    # 失败页面上该说的话说过了
     hp: int | None = None                        # 这一次打的时候最后读到敌人还剩多少血（战斗画面顶上那行数；没有 / 没读到 None）
     hp_top: int | None = None                    # 敌人的总血量（读到过一次就记着，后面的读数拿它核对）
+    score_tile: bool = False                     # 普通/极难战斗格，活动中的战斗不计入结算分
 
 
 @dataclass
@@ -106,6 +107,7 @@ class RunState:
     # ---- 战斗 ----
     fight: Fight | None = None
     wins: dict[str, int] = field(default_factory=lambda: {k: 0 for k in BATTLE_KINDS})
+    score_wins: dict[str, int] = field(default_factory=lambda: {"normal": 0, "extreme": 0})
     losses: int = 0
     # ---- 怎么结束的 ----
     retreat: bool = False                        # 决定撤退：回到地图就点「撤退（无报酬）」
@@ -120,6 +122,7 @@ class RunState:
     rejoin: bool = False                         # 换日、掉线以后正在走回这一局
     rejoin_taps: int = 0
     final_score: int | None = None               # 走到最终首领跟前时算的「打掉它能得多少分」
+    actual_score: int | None = None              # 结算页读到的实得分
 
     # ---- 名单和遗物 ----
     def join(self, unit: int | None) -> None:
@@ -202,4 +205,6 @@ class LapResult:
     pass_note: str = ""
     seconds: float = 0.0
     score: int | None = None
+    actual_score: int | None = None
     state: dict[str, Any] = field(default_factory=dict)
+    opening_match: bool | None = None

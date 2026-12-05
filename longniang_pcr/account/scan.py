@@ -149,6 +149,8 @@ class ScanResult:
     knight: dict[str, Any] | None = None     # 公主骑士强化四页读到的（scanpages.Pages.knight）；没读是 None
     alpha: Any = None                        # 阿尔法强化（alpha.AlphaRead）；没读是 None
     ex5: dict[str, Any] | None = None        # 仓库里的 ★5 特别装备（scanpages.Pages.ex5 的结果）；没读是 None
+    from_list: bool = False
+    wrapped: bool = False
 
     @property
     def unknown(self) -> list[Seen]:
@@ -196,12 +198,12 @@ class Scan:
         held = getattr(rec, "held_ms", None)
         self.log.event("tap", label=label, box=list(box), **({"held_ms": round(held, 1)} if isinstance(held, (int, float)) else {}))
 
-    def _tap_any(self, box: tuple[float, float, float, float], label: str) -> None:
+    def _tap_any(self, box: tuple[float, float, float, float], label: str, *, card: bool = False) -> None:
         """页签、对话框里的字：位置是 scanpages 读到字以后给的（它只许点那几样），这里只管点。"""
         w, h = self.dev.size
         sx, sy = w / NORM_W, h / NORM_H
         self.human.wait(self.human.react_delay())
-        self.human.tap((box[0] * sx, box[1] * sy, box[2] * sx, box[3] * sy), label)
+        self.human.tap((box[0] * sx, box[1] * sy, box[2] * sx, box[3] * sy), label, card=card)
         self.out.taps += 1
         self.log.event("tap", label=label, box=[round(v) for v in box])
 
@@ -236,7 +238,7 @@ class Scan:
     def run(self) -> ScanResult:
         t0 = time.time()
         if not ocr.available():
-            raise Halt("这台电脑上读字的组件没装好，读不了名字和等级：" + ocr.why_missing())
+            raise Halt("这台电脑上读字的组件没装好，读不了角色名字：" + ocr.why_missing())
         out = self.out
         entered = tapped_first = False
         first = prev = None
@@ -251,6 +253,7 @@ class Scan:
                 if "览" in title and not entered and not tapped_first:
                     self.log.say("  现在是：角色一览。点第一张卡进去。")
                     self._tap(FIRST_CARD, "列表里的第一张角色卡")
+                    out.from_list = True
                     self.stop.sleep(1.2)
                     tapped_first, bad = True, 0
                     continue
@@ -296,7 +299,7 @@ class Scan:
                 stuck = 0
                 if first is not None and CD.same_card(first, fp) >= SAME_FACE:
                     self.log.say("  又回到了第一个角色：全部读完。")
-                    out.done = True
+                    out.done = out.wrapped = True
                     break
                 unread_run = self._note(img, base, icon, unread_run)
                 if first is None:
@@ -313,7 +316,6 @@ class Scan:
             self.log.say("  角色读完了，再看账号的「公主骑士强化」（只翻页签、看强化详情，不点任何强化）。")
             out.knight = self.pages.knight()
             self.log.event("scan_knight", read=out.knight)
-            out.ex5 = self.read_ex5()
             out.alpha = self.read_alpha()
         out.seconds = round(time.time() - t0, 1)
         self.log.event("scan_done", done=out.done, count=len(out.seen), unknown=len(out.unknown), taps=out.taps, seconds=out.seconds)
@@ -336,7 +338,7 @@ class Scan:
         return res
 
     def run_ex5(self) -> ScanResult:
-        """只读仓库里的 ★5 特别装备（游戏停在底下有导航栏的页面）。试这一段的时候用。"""
+        """只读仓库里的 ★5 特别装备（游戏停在底下有导航栏的页面）。"""
         if not ocr.available():
             raise Halt("这台电脑上读字的组件没装好：" + ocr.why_missing())
         t0 = time.time()
@@ -347,7 +349,10 @@ class Scan:
     def read_alpha(self) -> Any:
         """再去黎明界看「阿尔法强化」（只拖图、看滚动条和节点的颜色，不点节点和「批量解锁」）。"""
         self.log.say("  再去黎明界看「阿尔法强化」解锁了哪些节点（只拖图看颜色，节点和「批量解锁」都不点）。")
-        res = self.pages.alpha()
+        if self.gd and self.gd.enhance_nodes and set(self.gd.enhance_nodes) != set(AL.LAYOUT):
+            res = AL.AlphaRead(None, "当前版本的阿尔法强化节点与识屏布局不一致")
+        else:
+            res = self.pages.alpha()
         self.log.event("scan_alpha", **AL.summary(res))
         if res.nodes is None:
             self.log.say(f"  阿尔法强化没读出来：{res.why}。沿用上一份。")
@@ -365,7 +370,7 @@ class Scan:
         return self.out
 
     def run_account(self) -> ScanResult:
-        """只读账号的公主骑士强化（游戏要停在某个角色的「角色强化」页）。试这一段的时候用。"""
+        """读取公主骑士强化。可以从有底栏的页面或公主骑士强化页面开始。"""
         if not ocr.available():
             raise Halt("这台电脑上读字的组件没装好：" + ocr.why_missing())
         t0 = time.time()
@@ -373,6 +378,14 @@ class Scan:
         self.out.seconds = round(time.time() - t0, 1)
         self.log.event("scan_knight", read=self.out.knight)
         return self.out
+
+    def run_enhancements(self, scan_alpha: bool = True) -> ScanResult:
+        t0 = time.time()
+        out = self.run_account()
+        if scan_alpha:
+            out.alpha = self.read_alpha()
+        out.seconds = round(time.time() - t0, 1)
+        return out
 
     def _note(self, img: np.ndarray, base: str, icon: dict, unread_run: int) -> int:
         """记下这一页的角色。返回连续认不出来的个数。"""

@@ -1,21 +1,63 @@
 <!DOCTYPE html>
-<html lang="zh-CN"><head><meta charset="utf-8"><title>新龙娘pcr</title>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>__WINDOW_TITLE__</title>
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <link rel="stylesheet" id="css">
+<link rel="icon" href="/favicon.ico?t=__ICON_TOKEN__" type="image/x-icon">
 </head><body>
 <header><img id="logo" alt="" onerror="this.style.display='none'"><div class="ttl"><b>新龙娘pcr</b> <small style="color:var(--ink2);font-size:10px">V__VERSION__</small></div><div id="cn" title="PCRCalculator 现在用的国服数据，更新到的时间"></div></header>
 <div id="status"><span id="dot"></span><span id="what">空闲</span><span id="doing">点「开始」</span>
  <button id="bstop" class="stop" style="display:none" onclick="stop(false)">停止</button>
  <button id="bforce" class="force" style="display:none" onclick="stop(true)">强制结束</button>
  <button id="bdetail" onclick="detail()" title="看这一项一步一步干了什么；再点一下回来">输出 ▸</button></div>
-<div id="simline" onclick="simClick()" title="战斗模拟由 PCRCalculator 的模拟程序来算"><span id="simdot"></span><span id="simtxt">模拟：……</span></div>
+<button id="simline" type="button" onclick="simClick()" aria-controls="simcard"><span id="simdot"></span><span id="simtxt">模拟：……</span></button>
 <div id="chips"></div>
 <div id="ask"><div id="askq"></div><div id="askrow"><span id="askbtns"></span>
  <input id="inp" placeholder="在这里填你的回答，按回车" onkeydown="if(event.key==='Enter')send()"><button id="asksend" onclick="send()">确定</button></div></div>
-<main><div id="left"><div id="first" class="card" style="display:none"></div><div id="hero" class="card" style="display:none"></div><details id="simcard" class="card" style="display:none" ontoggle="if(this.open)loadSim()"><summary>模拟和账号<small id="simsum"></small><small>只在开发时有，正式版没有这一栏</small></summary><div id="simbody" class="note"></div></details><details id="stats" class="card"><summary>统计</summary><div id="statsbody" class="note"></div></details><details id="tests" class="card" style="display:none"><summary>测试<small>只在开发时有，正式版没有这一栏</small></summary><div id="testgrid" class="btns"></div></details><details id="more" class="card"><summary>其他</summary><div id="grid" class="btns"></div></details></div><div id="right"><div id="log"></div></div></main>
+<main><div id="left">
+ <div id="first" class="card" style="display:none"></div>
+ <details id="simcard" class="card" ontoggle="if(this.open)loadSim()">
+  <summary>PCRCalculator 设置<small id="simsum"></small></summary>
+  <div id="simbody" class="note">
+   <label for="simfolder">本地安装路径</label>
+   <form class="keyrow" onsubmit="simFolder();return false">
+    <input id="simfolder" placeholder="安装目录、server 或服务端 exe" autocomplete="off" spellcheck="false">
+    <button id="simbrowse" type="button" onclick="simBrowse()">浏览…</button>
+    <button id="simuse" type="submit">使用路径</button>
+   </form>
+   <div id="simcurrent"></div><div id="simmessage" role="status"></div>
+   <div class="account-actions"><button id="simdownload" onclick="simDownload()">下载安装</button><button id="simclear" onclick="simFolder(true)" hidden>清除本地路径</button><button id="simrestart" onclick="simRestart()">重启</button></div>
+  </div>
+ </details>
+ <div id="hero" class="card" style="display:none"></div>
+ <details id="opening-panel" class="card" hidden><summary>刷开局</summary><div id="opening-controls"></div></details>
+ <details id="more" class="card" open><summary>账号和工具</summary>
+  <div id="grid" class="btns"></div>
+ </details>
+ <details id="stats" class="card"><summary>统计</summary><div id="statsbody" class="note"></div></details>
+ <details id="tests" class="card" style="display:none"><summary>测试<small>只在开发时有，正式版没有这一栏</small></summary><div id="testgrid" class="btns"></div></details>
+</div><div id="right"><div id="log"></div></div></main>
 <footer id="foot"><span id="qq" title="出了问题把 logs 文件夹里最近一局的记录发到这个 QQ 群里，再说一下当时在做什么、哪里不对">QQ群 __QQ__</span></footer>
 <div id="dlg" hidden><div id="dlgbox" role="dialog" aria-modal="true" aria-labelledby="dlgttl"><div id="dlgttl">新龙娘pcr</div><div id="dlgmsg"></div>
  <div id="dlgbtn"><button id="dlgno" class="ghost" onclick="dlgClose(false)">取消</button><button id="dlgok" class="primary" onclick="dlgClose(true)">确定</button></div></div></div>
+<dialog id="account-editor" aria-labelledby="account-title">
+ <div class="account-heading"><h2 id="account-title">角色与练度</h2><button type="button" onclick="closeAccount()" aria-label="关闭角色与练度">关闭</button></div>
+ <section id="account-overview">
+  <div class="account-actions"><input id="account-search" type="search" placeholder="角色名或编号" aria-label="搜索角色"><select id="account-element" aria-label="属性筛选"><option value="">全部属性</option><option value="1">火</option><option value="2">水</option><option value="3">风</option><option value="4">光</option><option value="5">暗</option><option value="0">未知</option></select></div>
+  <div class="account-actions" id="account-filter" role="group" aria-label="练度筛选">
+   <button type="button" value="all" aria-pressed="true">全部</button><button type="button" value="owned" aria-pressed="false">持有</button><button type="button" value="unowned" aria-pressed="false">未持有</button><button type="button" value="unique" aria-pressed="false" title="已持有，且有已开放的专武未装">未开专</button><button type="button" value="training" aria-pressed="false">未满练</button>
+  </div>
+  <div class="account-actions"><button type="button" onclick="selectMatching()">勾选筛选结果</button><button type="button" onclick="editTraining(null)">批量设置练度</button><span id="account-count"></span></div>
+  <div id="account-list" aria-label="角色列表"></div>
+ </section>
+ <form id="account-training" hidden></form>
+ <p id="account-message" role="status"></p>
+ <div class="account-actions"><button id="account-save" class="primary" type="button" onclick="saveAccount()">保存账号</button></div>
+</dialog>
+<dialog id="enhancement-editor" aria-labelledby="enhancement-title">
+ <div class="account-heading"><h2 id="enhancement-title">账号强化</h2><button type="button" onclick="closeEnhancements()">关闭</button></div>
+ <form id="enhancement-form" onsubmit="saveEnhancements(event)"></form>
+ <p id="enhancement-message" role="status"></p>
+</dialog>
 <div class="hint">关掉这个窗口工具就退出（正在跑的功能会先停下）。</div>
 <script>
 (() => { const t = encodeURIComponent(new URLSearchParams(location.search).get('t') || '');

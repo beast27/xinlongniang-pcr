@@ -113,6 +113,8 @@ class TeamScreen:
     boss_tab: int = 0                        # 首领战现在在编第几队（0 = 不是首领战）
     tab: str | None = None                   # 名单现在是哪个页签
     members: list[NBox | None] = field(default_factory=list)   # 成员栏五个位置：有人的是点它下场的位置
+    member_units: list[int | None] = field(default_factory=list)
+    member_lent: list[bool | None] = field(default_factory=list)
     cards: list[ListCard] = field(default_factory=list)
     row_full: bool = False                   # 看得见的最下面一行是满的（后面可能还有）
     one_screen: bool = False                 # 「全部」页签一屏就放得下
@@ -144,8 +146,7 @@ class Eyes:
         self.book, self.faces, self.names, self.enemies = book, faces, names, enemies
         self.buttons = buttons or {}                 # 战斗按钮「开着」的样子（assets/pages/battle_buttons.npz）
         self.relic_table: dict[int, dict[str, Any]] = {}     # 遗物编号 → {名字, 系列, 标记}（判断模块的名单；判断模块连上以后填）
-        self._seen_cards: list[np.ndarray] = []      # 这一次编队里见过的卡（按头像指纹），下标就是 cid
-        self._seen_lent: list[bool | None] = []        # 同一个下标：这张卡是不是借来的（None = 还没看清过）
+        self.team_reset()
 
     def can_read(self) -> bool:
         """读字的组件能不能用。不能用时凡是要读字的都返回「没读出来」。"""
@@ -265,22 +266,27 @@ class Eyes:
     # ---------------------------------------------------------------- 队伍编组
     def team_reset(self) -> None:
         """开始一次新的编队：名单上的卡重新编号。"""
-        self._seen_cards, self._seen_lent = [], []
+        self._seen_cards, self._seen_lent, self._seen_units = [], [], []
 
-    def _cid(self, fp: np.ndarray | None, lent: bool | None = None) -> int:
-        """同一张卡在这一次编队里的编号。同一个角色可能一张是自己的、一张是借来的（头像一样）：借没借都看清了又不一样，就是两张卡。"""
-        if fp is not None:
-            for i, known in enumerate(self._seen_cards):
-                if known is None or CD.same_card(fp, known) < CD.FP_SAME:
-                    continue
-                had = self._seen_lent[i]
-                if had is not None and lent is not None and had != lent:
-                    continue
-                if had is None and lent is not None:
-                    self._seen_lent[i] = lent
-                return i
+    def _cid(self, fp: np.ndarray | None, lent: bool | None, unit: int | None, used: set[int]) -> int:
+        """借用徽标一时读不到时沿用卡片身份；同屏两张卡分别编号。"""
+        candidates = []
+        for i, known in enumerate(self._seen_cards):
+            if i in used or (unit is not None and self._seen_units[i] not in (None, unit)):
+                continue
+            score = CD.same_card(fp, known)
+            if score >= CD.FP_SAME:
+                candidates.append((lent is not None and lent == self._seen_lent[i], score, i))
+        if candidates:
+            _, _, i = max(candidates)
+            if lent is True or self._seen_lent[i] is None:
+                self._seen_lent[i] = lent
+            if unit is not None:
+                self._seen_units[i] = unit
+            return i
         self._seen_cards.append(fp)
         self._seen_lent.append(lent)
+        self._seen_units.append(unit)
         return len(self._seen_cards) - 1
 
     def team(self, img: np.ndarray) -> TeamScreen:
@@ -295,12 +301,23 @@ class Eyes:
         out.boss_tab = TM.boss_tab(img)
         boss = out.boss_tab > 0
         out.tab = CD.active_tab(img, boss)
-        out.members = [m.tap_box if m is not None else None for m in CD.member_cards(self.book, img)]
+        members = CD.member_cards(self.book, img)
+        out.members = [m.tap_box if m is not None else None for m in members]
+        out.member_units = [self.faces.identify(m.fp, m.role, m.attr)[0] if m else None for m in members]
+        norm = to_norm(img)
+        for m in members:
+            score = CD.borrow_score(self.book, norm, m.cx, m.cy) if m else None
+            out.member_lent.append(None if score is None else score >= CD.BORROW_THR)
         cards = CD.list_cards(self.book, img, boss)
-        for c in cards:
+        used = set()
+        indexed = []
+        for idx, c in sorted(enumerate(cards), key=lambda row: row[1].borrowed is not True):
             unit, _s = self.faces.identify(c.fp, c.role, c.attr)
-            cid = self._cid(c.fp, c.borrowed)
-            out.cards.append(ListCard(cid, unit, c.selected, c.busy, c.tap_box, c.cy, self._seen_lent[cid]))
+            cid = self._cid(c.fp, c.borrowed, unit, used)
+            used.add(cid)
+            indexed.append((idx, ListCard(cid, unit if unit is not None else self._seen_units[cid],
+                                          c.selected, c.busy, c.tap_box, c.cy, self._seen_lent[cid])))
+        out.cards = [card for _, card in sorted(indexed)]
         last_y = max((c.cy for c in cards), default=0)
         out.row_full = sum(1 for c in cards if abs(c.cy - last_y) <= 6) >= CD.COLS
         out.one_screen = out.tab == "all" and len(cards) < CD.page_size(boss)
@@ -436,6 +453,17 @@ class Eyes:
             return None
         return rid
 
+    def bought_relic(self, img: np.ndarray, series: str) -> int | None:
+        """从「购买完毕」的回执里读取实际商品名。"""
+        for _, text in ocr.label_reads(img, (476, 278, 328, 40), ink=None):
+            match = re.search(r"购买了([^。！]+)", re.sub(r"\s+", "", text))
+            if match:
+                name = match[1].strip("。.!！")
+                rid = self.relic_by_name(name, series)
+                if rid is not None and self.relic_table[rid]["名字"] == name:
+                    return rid
+        return None
+
     def relics(self, img: np.ndarray) -> list[Any]:
         """遗物三选一：每个选项是哪件。名字读出来、而且和画面上的系列、星数对得上 → 编号；
         名字读不出来 → {"系列": …, "标记": …}；连系列都没认出来 → None。"""
@@ -452,10 +480,12 @@ class Eyes:
                     continue
                 texts.append(name)
                 rid = self.relic_by_name(name, cn, stars or None)
-                if rid is None and cn is None:   # 系列徽标没认出来（卡片在浮动）：名字一字不差对得上也算
-                    exact = self.relic_by_name(name)
+                if rid is None:                 # 全名和系列吻合时，可能是图案被误数为星星
+                    exact = self.relic_by_name(name, cn)
                     rid = exact if exact is not None and self.relic_table[exact]["名字"] == name else None
                 if rid is not None:
+                    row = self.relic_table[rid]
+                    self.relic_stars[-1] = int(row.get("星") or row.get("标记") or stars or 0)
                     break
             if rid is None and cn is None and ocr.available():
                 rid, cn, stars, more = self._relic_by_text(img, i, stars)
@@ -553,6 +583,14 @@ class Eyes:
         return {"alpha": self.book.has_mark(img, "refresh_alpha"), "cost": cost, "have": have}
 
     # ---------------------------------------------------------------- 结算
+    def result_score(self, img: np.ndarray) -> int | None:
+        """从分数已经数完的 RESULT 页读取实得分。"""
+        for _, text in ocr.label_reads(img, (515, 132, 250, 72), ink=None):
+            number = re.sub(r"[,，\s]", "", text)
+            if re.fullmatch(r"[0-9]{3,6}", number):
+                return int(number)
+        return None
+
     def result_button(self, img: np.ndarray) -> str | None:
         """RESULT 页下面现在是哪个按钮：next「下一步」/ close「关闭」/ None 还没出来。"""
         for key, name in (("result_next", "next"), ("result_close", "close")):

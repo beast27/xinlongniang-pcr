@@ -81,10 +81,10 @@ class FaceBook:
                 second = s
         return top[0], top[1], second
 
-    def identify(self, fp: np.ndarray | None, role: str | None = None, attr: str | None = None) -> tuple[int | None, float]:
+    def identify(self, fp: np.ndarray | None, role: str | None = None, attr: str | None = None, *, min_gap: float = 0.0) -> tuple[int | None, float]:
         """这张头像是谁（角色编号）。给了卡片上认出的职能 / 属性时再核对一遍：和记的对不上就当不认识。"""
-        unit, score, _second = self.best(fp)
-        if unit is None or score < SAME:
+        unit, score, second = self.best(fp)
+        if unit is None or score < SAME or score - second < min_gap:
             return None, score
         e = self.faces[unit]
         if (role and e.get("role") and role != e["role"]) or (attr and e.get("attr") and attr != e["attr"]):

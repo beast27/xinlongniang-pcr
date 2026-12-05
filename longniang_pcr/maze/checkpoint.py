@@ -1,0 +1,112 @@
+"""在可操作的地图上保存本局进度，续打时核对地图和计数。"""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+from typing import Any
+
+from longniang_pcr.maze import guilds
+from longniang_pcr.maze.loop import Ctx
+from longniang_pcr.ops.vision.tiles import COL_DX
+from longniang_pcr.ui import console
+
+MAP_COUNTERS = ("chars", "relics", "chests", "coins")
+
+
+def _path(ctx: Ctx) -> Path:
+    return ctx.log.dir.parent.parent / "maze_resume.json"
+
+
+def discard(ctx: Ctx) -> None:
+    try:
+        _path(ctx).unlink(missing_ok=True)
+    except OSError as error:
+        ctx.log.say(f"      未能清理旧的续打记录：{error}")
+
+
+def map_key(view: Any, hud: dict[str, int | None]) -> dict[str, Any]:
+    anchor = min(tile.x for tile in view.reachable)
+    cells = sorted({(round((tile.x - anchor) / COL_DX), tile.ly, tile.kind or tile.label or "", tile.glow)
+                    for tile in view.tiles if abs(tile.x - anchor) < 3 * COL_DX})
+    return {"area": view.area, "cells": [list(cell) for cell in cells],
+            "counters": {key: hud.get(key) for key in MAP_COUNTERS if hud.get(key) is not None}}
+
+
+def _glow(key: dict) -> set[tuple]:
+    return {(column, row) for column, row, _kind, glowing in key["cells"] if glowing}
+
+
+def same_map(saved: dict, current: dict) -> bool:
+    if saved["area"] != current["area"] or not _glow(saved) or _glow(saved) != _glow(current):
+        return False
+    left, right = saved["counters"], current["counters"]
+    common = left.keys() & right.keys()
+    if not {"chars", "relics"} <= common or any(left[k] != right[k] for k in common):
+        return False
+    left_cells = {(c, r): kind for c, r, kind, _ in saved["cells"]}
+    right_cells = {(c, r): kind for c, r, kind, _ in current["cells"]}
+    if current["area"] == 5 and {"chars", "relics", "chests", "coins"} <= common:
+        # 最终首领前的视野可能只剩相邻两格，用全部四项地图计数交叉确认。
+        if left_cells == right_cells and any(right_cells.get(p) == "boss" for p in _glow(current)):
+            return True
+    shared = left_cells.keys() & right_cells.keys()
+    known = [(left_cells[p], right_cells[p]) for p in shared if left_cells[p] and right_cells[p]]
+    return len(shared) >= 4 and len(known) >= (2 if len(common) >= 3 else 4) and all(a == b for a, b in known)
+
+
+def restore(ctx: Ctx, key: dict) -> None:
+    s = ctx.state
+    if not s.took_over or ctx.services.get("resume_checked") or not same_map(key, key):
+        return
+    ctx.services["resume_checked"] = True
+    try:
+        data = json.loads(_path(ctx).read_text(encoding="utf-8"))
+        saved_guild = guilds.canon(data["guild"])
+        if data["version"] != 1 or not saved_guild or not same_map(data["map"], key):
+            ctx.log.say("      续打记录与当前地图或计数不一致，无法接续之前的计分。")
+            ctx.log.event("resume_checkpoint_mismatch", area=key["area"])
+            return
+        moves, area_moves = list(data["moves"]), list(data["area_moves"])
+        wins, score_wins = dict(data["wins"]), dict(data["score_wins"])
+        losses, bosses = int(data["losses"]), list(data["bosses"])
+        history_unseen = bool(data["history_unseen"])
+    except FileNotFoundError:
+        return
+    except (OSError, TypeError, ValueError, KeyError) as error:
+        ctx.log.say(f"      续打记录读不了：{error}")
+        return
+    s.guild = saved_guild
+    s.moves, s.area_moves, s.wins, s.score_wins = moves, area_moves, wins, score_wins
+    s.losses, s.bosses, s.history_unseen = losses, bosses, history_unseen
+    ctx.log.event("resume_checkpoint", area=key["area"], moves=len(s.moves), score_wins=s.score_wins,
+                  from_start=not s.history_unseen)
+    ctx.log.say(f"      核对了同一局地图，已恢复 {len(s.moves)} 格和战斗计数。"
+                + ("本局开头仍无记录，无法完整估分。" if s.history_unseen else "本局分数线继续生效。"))
+    console.progress(guild=s.guild, wins=sum(s.wins.values()), losses=s.losses)
+
+
+def save(ctx: Ctx, key: dict) -> None:
+    s = ctx.state
+    if s.ended or s.retreat or s.cleared or not same_map(key, key):
+        return
+    data = {"version": 1, "guild": s.guild, "map": key, "moves": s.moves, "area_moves": s.area_moves,
+            "wins": s.wins, "score_wins": s.score_wins, "losses": s.losses, "bosses": s.bosses,
+            "history_unseen": s.history_unseen}
+    path, tmp = _path(ctx), None
+    try:
+        with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as f:
+            tmp = Path(f.name)
+            json.dump(data, f, ensure_ascii=False)
+        os.replace(tmp, path)
+    except OSError as error:
+        if not ctx.services.get("resume_write_warned"):
+            ctx.log.say(f"      本局续打记录保存失败：{error}")
+            ctx.services["resume_write_warned"] = True
+    finally:
+        if tmp is not None and tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass

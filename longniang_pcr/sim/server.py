@@ -41,15 +41,23 @@ class ServerInfo:
 
 
 def find_exe(folder: str | Path | None) -> ServerInfo | None:
-    """在给的文件夹里找模拟程序：folder 本身是 server 文件夹，或者是 PCRCalculator 的安装文件夹（里面有 server）。"""
+    """接受服务端程序、server 目录、安装目录或只含一个版本的解压目录。"""
     if not folder:
         return None
-    base = Path(folder)
+    base = Path(folder).expanduser().resolve()
+    if base.name.casefold() in ("pcrcalculatorserver.exe", "pcrcalculatorserver") and base.is_file():
+        return ServerInfo(base.parent, base, _identity(base.parent, base))
     for d in (base, base / "server"):
         for name in EXE_NAMES:
             exe = d / name
             if exe.is_file():
                 return ServerInfo(d, exe, _identity(d, exe))
+    if base.is_dir():
+        versions = [d / "server" for d in base.iterdir() if re.fullmatch(r"v?\d+\.\d+\.\d+", d.name, re.I)]
+        found = [d / name for d in versions for name in EXE_NAMES if (d / name).is_file()]
+        if len(found) == 1:
+            exe = found[0]
+            return ServerInfo(exe.parent, exe, _identity(exe.parent, exe))
     return None
 
 

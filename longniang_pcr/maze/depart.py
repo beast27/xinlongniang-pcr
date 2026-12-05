@@ -9,7 +9,7 @@ import time
 
 import numpy as np
 
-from longniang_pcr.maze import events
+from longniang_pcr.maze import checkpoint, events
 from longniang_pcr.ops import rules
 from longniang_pcr.ops.layout import BOX
 from longniang_pcr.ops.runner import Halt, Seen
@@ -45,11 +45,12 @@ def on_lab_home(ctx: Ctx, seen: Seen) -> LapResult | None:
         r.log.event("passes", n=s.passes_before, spending=ctx.opts.spend)
         if s.passes_before <= 0:
             block = "通行证是 0 张，出发不了，停下"
-    if block and not ctx.opts.resume:
+    can_reenter = ctx.opts.resume or (ctx.opts.opening_only and ctx.opts.opening_replace and s.lap == 1)
+    if block and not can_reenter:
         raise Halt(block)
     if block:                                    # 勾了「接着打进行中的一局」：那一局的通行证早就扣过了，先点「出发」看是不是直接回到地图
         ctx.services["pass_block"] = block
-        r.log.say("      通行证不够再开一局；先点「出发」看看是不是有进行中的一局（有就接着打，没有就停下）。")
+        r.log.say("      通行证不够再开一局；先点「出发」确认是否有进行中的一局。")
     if r.tap(seen, BOX["lab_home.go"], "出发") != "changed":
         s.stage = max(s.stage, DEPARTED)
         r.wait_leave(seen.page)
@@ -74,7 +75,10 @@ def _lap_over(ctx: Ctx, seen: Seen) -> LapResult:
     if note:
         r.log.say(f"      通行证：{note}。")
     why = "打完最终首领，已结算" if s.cleared else s.why
-    return LapResult(ok=ok, cleared=s.cleared, at_final=s.at_final, restart=s.restart, why=why, pass_note=note, score=s.final_score)
+    if not ctx.opts.opening_only:
+        checkpoint.discard(ctx)
+    return LapResult(ok=ok, cleared=s.cleared, at_final=s.at_final, restart=s.restart, why=why, pass_note=note,
+                     score=s.final_score, actual_score=s.actual_score)
 
 
 def _pass_check(ctx: Ctx, seen: Seen) -> tuple[bool, str]:
@@ -165,6 +169,7 @@ def _drag_guilds(ctx: Ctx, seen: Seen, view: dict[str, float]) -> None:
 
 def on_guild_confirm(ctx: Ctx, seen: Seen) -> None:
     if ctx.r.tap(seen, BOX["guild_confirm.go"], "出发（会先扣 1 张通行证，撤退时退回）") != "changed":
+        checkpoint.discard(ctx)
         ctx.state.stage = max(ctx.state.stage, CONFIRMED)
         ctx.r.wait_leave(seen.page)
 
@@ -188,7 +193,7 @@ def on_relic_effect(ctx: Ctx, seen: Seen) -> None:
 def on_pick3(ctx: Ctx, seen: Seen) -> None:
     s, r, t = ctx.state, ctx.r, ctx.state.tmp
     if s.stage < CONFIRMED:                      # 一开始游戏就停在一局刚出发、还没选开局三人的地方
-        if not ctx.opts.resume:
+        if not ctx.opts.resume or ctx.opts.opening_only:
             halt(ctx, seen, "running_lap", "游戏停在一局刚出发的「角色选择」上，这一次没点「接着打」，不动它，停下")
         ctx.log.say("      有一局刚出发、还没选开局三人：从这里接手（是哪个公会没看到，按这一次要打的公会来选人）。")
         s.stage, s.took_over, s.pass_unsure = CONFIRMED, True, True
@@ -215,11 +220,16 @@ def on_pick3(ctx: Ctx, seen: Seen) -> None:
 def _ask_opening(ctx: Ctx, seen: Seen, seats: list) -> list[int]:
     """问判断模块开局带哪三个人（只在名单上认得出来的人里挑），记一条选择记录。"""
     s = ctx.state
-    known = [seat.unit for seat in seats if seat.unit is not None]
+    known = list(dict.fromkeys(seat.unit for seat in seats if seat.unit is not None))
     if len(known) < len(seats):
         ctx.log.say(f"      名单上 {len(seats)} 张卡里有 {len(seats) - len(known)} 张没认出来，不在候选里。")
     if len(known) < 3:
         halt(ctx, seen, "pick3_unknown", f"开局名单上认得出来的角色只有 {len(known)} 个，不够 3 个，停下")
+    if ctx.opts.opening_only:
+        trio = known[:3]
+        ctx.log.say(f"      刷开局入场角色：{names(ctx, trio)}。")
+        ctx.log.event("opening_members", units=trio)
+        return trio
     ans = ctx.judge.opening(s.guild, ctx.cfg["maze"]["start_coins"], only=known)
     trio = ans.teams[0]
     ctx.log.say(f"      开局三人（判断模块）：{names(ctx, trio)}。{ans.reason}")

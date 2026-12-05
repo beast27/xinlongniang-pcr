@@ -119,15 +119,19 @@ def fit(gd: GameData, read: dict[str, Any] | None) -> KnightFit:
         if tree_pages is not None and tree_pages != pages:
             out.notes.append(f"属性技能那一页看着是满了 {tree_pages} 页，和对账的 {pages} 页不一样，按对账的写。")
     elif tree_pages is not None:
-        out.pages, out.masters = tree_pages, masters_read or 0
+        out.pages, out.masters = tree_pages, masters_read
         why = "没读到「强化详情」" if not details else "「强化详情」上的数凑不上"
         out.notes.append(f"公主骑士强化：{why}，属性技能只按看得出满了的 {tree_pages} 页写，"
-                         + (f"大师技能按「强化任务」上读的 {masters_read} 个写。" if masters_read is not None else "大师技能按没有算（偏保守）。"))
+                         + (f"大师技能按「强化任务」上读的 {masters_read} 个写。" if masters_read is not None else "大师技能保留原值。"))
     elif details:
-        out.notes.append("公主骑士强化：「强化详情」上的数凑不上，属性技能那一页也没读到，这两项沿用上一份。")
+        out.notes.append("公主骑士强化：「强化详情」上的数凑不上，属性技能保留原值。")
+    if out.masters is None and masters_read is not None:
+        out.masters = masters_read
+        out.notes.append(f"大师技能：按「强化任务」读取的 {masters_read} 个节点记录。")
     if out.pages is not None:
         out.talent_nodes = tree_nodes(gd, out.pages)
-        out.master_nodes = master_nodes(gd, out.masters or 0)
+    if out.masters is not None:
+        out.master_nodes = master_nodes(gd, out.masters)
     tree = read.get("属性技能树") or {}
     if tree:
         if tree.get("partial"):
@@ -153,17 +157,16 @@ def fit(gd: GameData, read: dict[str, Any] | None) -> KnightFit:
 ROLE_ORDER = ("攻击型", "破防型", "增益型", "减益型", "强化型", "治疗型", "坦克型", "干扰型")    # 职能编号 1～8（和职能精通页签的顺序一样）
 
 
+def observed_mastery(slots_read: dict[str, list]) -> dict[int, tuple[int, int]]:
+    return {10000 + i * 100 + k: (int(s["等级"]), int(s["强化"]))
+            for i, name in enumerate(ROLE_ORDER, 1)
+            for k, s in enumerate(slots_read.get(name) or [], 1) if s and k <= 4}
+
+
 def role_mastery_read(gd: GameData, slots_read: dict[str, list], role: dict[str, Any] | None) -> tuple[dict[int, tuple[int, int]], int]:
     """逐个槽读到的职能精通 → {mastery_id: (等级, 强化阶段)}。mastery_id = 10000 + 职能编号 × 100 + 槽（1～4：左上、右上、左下、右下）。
     没读到的槽按读到的里最低的写，返回（结果, 没读到的槽数）。"""
-    got: dict[int, tuple[int, int]] = {}
-    for name, slots in slots_read.items():
-        if name not in ROLE_ORDER:
-            continue
-        rid = ROLE_ORDER.index(name) + 1
-        for k, s in enumerate(slots or [], start=1):
-            if s:
-                got[10000 + rid * 100 + k] = (int(s["等级"]), int(s["强化"]))
+    got = observed_mastery(slots_read)
     low = min(got.values()) if got else ((int(role["槽位等级"]), int(role["强化"])) if role else (0, 0))
     out, missing = {}, 0
     for m in gd.mastery_ids:

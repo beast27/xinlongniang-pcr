@@ -12,7 +12,10 @@
     ]
   },
   "logs": {
-    "keep_laps": 3
+    "keep_laps": 3,
+    "lap_mib": 768,
+    "battle_mib": 8,
+    "keep_runs": 200
   },
   "limits": {
     "max_taps": 60,

@@ -4,6 +4,9 @@ logs/
 data/learned/
 data/account*.json
 data/gamedata/
+/config/settings.json
+/config/settings.json.tmp
+/tools/dev/
 
 # 运行时产生的
 __pycache__/
@@ -11,3 +14,4 @@ __pycache__/
 *.new
 *.old
 *.part
+*.log

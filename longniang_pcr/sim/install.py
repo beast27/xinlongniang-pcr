@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import re
 import shutil
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -237,6 +238,27 @@ def has_rainbow(server: Path) -> bool:
         return (Path(server) / RAINBOW_REL).stat().st_size >= RAINBOW_MIN
     except OSError:
         return False
+
+
+def reuse_local_resources(server: Path) -> None:
+    """补齐完整 Windows 发行包中只随客户端附带的初始化资源。"""
+    assets = Path("StreamingAssets")
+    client = server.parent / "PCRGuildCalculator_Data" / assets
+    required = ((Path("Datas/rainbow.json"), RAINBOW_MIN), (Path("AB/all_battleunit_170301.unity3d"), 1))
+    for rel, min_size in required:
+        source, target = client / rel, server / "Data" / assets / rel
+        if target.is_file() and target.stat().st_size >= min_size:
+            continue
+        if not source.is_file() or source.stat().st_size < min_size:
+            continue
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=target.parent, suffix=".tmp", delete=False) as out:
+            tmp = Path(out.name)
+        try:
+            shutil.copyfile(source, tmp)
+            tmp.replace(target)
+        finally:
+            tmp.unlink(missing_ok=True)
 
 
 def ensure_rainbow(server: Path, tag: str, progress: Callable[[int, int], None] | None = None, timeout: float = 60.0,

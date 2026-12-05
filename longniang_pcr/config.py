@@ -1,6 +1,6 @@
 """设置：config/settings.json。界面上没有的细项才在这里；默认值只在这个文件里定义一次。
 
-文件不存在或缺项时用默认值；随版本发的 settings.json 由 default_file_text() 生成，不另写一份。
+文件不存在或缺项时用默认值；随版本发的 settings.example.json 由 default_file_text() 生成。
 界面上的选项（公会排队、使用门票、重开选项……）不在这里，见 options.py。
 """
 from __future__ import annotations
@@ -17,7 +17,7 @@ DEFAULTS: dict[str, Any] = {
     "detail_output": False,            # 窗口里写多细：False 只写干了什么；True 连点在哪个坐标都写（log.txt 里永远是全的）
     # 自动跑的时候玩家自己动手点了模拟器：先停手，等停够 quiet 秒再接着来。match = 模拟器窗口的程序名或标题里带的字
     "hands": {"on": True, "quiet": 12, "match": ["mumu", "nemu"]},
-    "logs": {"keep_laps": 3},          # 运行记录按局存，只留最近这么多局（0 = 不删）。每场战斗的那条记录另外保存，不跟着删
+    "logs": {"keep_laps": 3, "lap_mib": 768, "battle_mib": 8, "keep_runs": 200},  # 0 关闭对应限制
     # unknown_timeout：认不出的画面先等多少秒；unknown_wait：请玩家手动点过去以后最多再等多少秒（0 = 不等，直接停）
     "limits": {"max_taps": 60, "max_seconds": 600, "unknown_timeout": 20, "wait_timeout": 90, "unknown_wait": 1800},
     "maze": {
@@ -61,7 +61,7 @@ def _merge(base: dict[str, Any], over: dict[str, Any]) -> dict[str, Any]:
 
 
 def default_file_text() -> str:
-    """刚下载时 config/settings.json 的内容（「重置到初始状态」照着它写回去）。"""
+    """设置示例和「重置到初始状态」使用的默认内容。"""
     return json.dumps(DEFAULTS, ensure_ascii=False, indent=2) + "\n"
 
 

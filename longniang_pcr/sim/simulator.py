@@ -118,6 +118,8 @@ class Simulator:
         persistent = str(self.cfg.get("persistent_data_path") or default_cache_dir())
         Path(persistent).mkdir(parents=True, exist_ok=True)
         try:
+            if self.cfg.get("server_dir") and not info.cmd:
+                install.reuse_local_resources(info.folder)
             self.server = Server(info, "127.0.0.1", int(self.cfg.get("port") or 18200), self._server_log or paths.logs_dir() / "sim_server.log",
                                  version_data=self.cfg.get("version_data") or DEFAULT_VERSION_DATA, persistent_path=persistent)
             self.server.start()
@@ -250,7 +252,7 @@ class Simulator:
         """优先读模拟程序这次用的国服数据库，读完存一份快照；读不到就用最新的快照。"""
         got = self._snapshot(cn)
         db = Path(persistent) / f"prod{cn}.db"
-        if got is not None and (got.ex_complete() or not (cn and db.is_file())):
+        if got is not None and ((got.ex_complete() and got.training_limits) or not (cn and db.is_file())):
             return got                                  # 旧快照里特别装备没有主属性和词条：数据库在就重读一遍
         if cn and db.is_file():
             gd = read_db(db, cn)
@@ -259,12 +261,7 @@ class Simulator:
         return self._latest_snapshot()
 
     def _latest_snapshot(self) -> GameData | None:
-        for snap in sorted(self.snapshot_dir().glob("cn_*.json"), reverse=True):
-            try:
-                return GameData.load(snap)
-            except (OSError, ValueError, TypeError, KeyError):
-                continue
-        return None
+        return latest_snapshot(self.snapshot_dir())
 
     # ---------------------------------------------------------------- 模拟
     def data_key(self) -> str:
@@ -524,11 +521,25 @@ class SimDown(Exception):
     """模拟程序不能用（没启动、退出了、没回答）。"""
 
 
+def latest_snapshot(folder: Path) -> GameData | None:
+    for snap in sorted(folder.glob("cn_*.json"), reverse=True):
+        try:
+            return GameData.load(snap)
+        except (OSError, ValueError, TypeError, KeyError):
+            continue
+    return None
+
+
 def gamedata_for_tools(cfg: dict[str, Any], log: Any = None) -> GameData | None:
     """只要游戏资料、不用模拟的子程序（扫描角色）：接上开着的模拟程序；没开着就用最新的快照；
     连快照都没有（第一次用）才自己开一次模拟程序把资料读出来，读完关掉。"""
     sim = Simulator(cfg, log)
     try:
+        state = sim._read_state() or {}
+        if state.get("state") == READY:
+            snapshot = sim._snapshot(str(state.get("cn_version") or ""))
+            if snapshot is not None and snapshot.ex_complete():
+                return snapshot
         if sim.start(attach_only=True):
             return sim.gamedata
         if sim.gamedata is not None:

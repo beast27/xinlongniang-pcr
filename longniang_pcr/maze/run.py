@@ -27,9 +27,9 @@ from longniang_pcr.ops.human import LATE_MS, Human, HumanParams
 from longniang_pcr.ops import perf as PF
 from longniang_pcr.account.store import Account
 from longniang_pcr.judge import Judge, JudgeDown
-from longniang_pcr.sim.simulator import SimDown, Simulator, cn_time_text
+from longniang_pcr.sim.simulator import SimDown, Simulator, cn_time_text, gamedata_for_tools
 from longniang_pcr.ops.names import NameBook
-from longniang_pcr.maze.options import RunOptions, queue_text
+from longniang_pcr.maze.options import RunOptions, load_enemies, opening_bosses, queue_text
 from longniang_pcr.ui.runlog import RunLog
 from longniang_pcr.ops.runner import Halt, Limits, Runner
 from longniang_pcr.ops.stop import HotkeyWatcher, StopFlag, Stopped
@@ -51,13 +51,13 @@ def load_account(log: RunLog) -> Account | None:
     try:
         acc = Account.load(path)
     except FileNotFoundError:
-        log.say("  × 还没有账号数据（data/account.json）。先跑一次「扫描角色和练度」：模拟要知道账号里有哪些角色、练到什么程度。")
+        log.say("  × 还没有账号数据（data/account.json）。请扫描持有角色，或在「角色与练度」登记并填写。")
         return None
     except (OSError, ValueError, KeyError, TypeError) as e:
-        log.say(f"  × 账号数据读不了（{type(e).__name__}: {e}）。重新跑一次「扫描角色和练度」。")
+        log.say(f"  × 账号数据读不了（{type(e).__name__}: {e}）。请检查账号文件或恢复其备份。")
         return None
     if not acc.units:
-        log.say("  × 账号数据里一个角色都没有。重新跑一次「扫描角色和练度」。")
+        log.say("  × 账号数据里一个角色都没有。请扫描持有角色，或在「角色与练度」登记。")
         return None
     return acc
 
@@ -119,13 +119,6 @@ def start_sim(cfg: dict[str, Any], log: RunLog, account: Account) -> Simulator |
         log.say(f"  ! 热身里有 {sim.warm_failed} 场没打成（资源没下下来：{sim.net.why if sim.net else ''}）。"
                 "不挡着开打，真用到那几个角色时模拟程序会再下。")
     return sim
-
-
-def load_enemies(data_dir: Path) -> dict[str, Any]:
-    try:
-        return dict(json.loads((data_dir / "enemies.json").read_text(encoding="utf-8")).get("enemies") or {})
-    except (OSError, ValueError):
-        return {}
 
 
 def lap_limits(cfg: dict[str, Any]) -> Limits:
@@ -241,32 +234,58 @@ def main(argv: list[str] | None = None, soak: int = 0) -> int:
     console.setup()
     opts, rest = RunOptions.from_args(list(sys.argv[1:] if argv is None else argv))
     cfg = config.load()
-    log = RunLog("maze", keep=int((cfg.get("logs") or {}).get("keep_laps", 3) or 0))
+    action = "opening" if opts.opening_only else "maze"
+    title = "新龙娘pcr · 刷开局" if opts.opening_only else TITLE
+    log = RunLog.configured(action, cfg)
     log.brief = not bool(cfg.get("detail_output", False))
     if rest:
         log.say(f"  ! 这几个参数不认识，没有用上：{' '.join(rest)}")
-    intro(log, opts, cfg)
+    enemies = load_enemies(paths.PROJECT_ROOT / "data")
+    if opts.opening_only:
+        choices = opening_bosses(enemies)
+        if GD.canon(opts.opening_guild) not in GD.NAMES or any(set(getattr(opts, key)) - set(names)
+                                                              for key, names in choices.items()):
+            log.say("  × 公会或目标首领无法识别。")
+            log.close()
+            return 1
+        if not (opts.opening_dual or opts.opening_boss3 or opts.opening_boss5):
+            log.say("  × 请至少选一个刷开局条件。")
+            log.close()
+            return 1
+        opts = dataclasses.replace(opts, opening_guild=GD.canon(opts.opening_guild), spend=False, resume=False, equip=False, recover=False)
+        soak = 0
+        log.say(f"  {title}：{opts.opening_guild}，区域 3 首领 {'、'.join(opts.opening_boss3) or '任意'}，"
+                f"最终首领 {'、'.join(opts.opening_boss5) or '任意'}。")
+        log.say(f"  首层双角色格：{'要求' if opts.opening_dual else '不限'}；最多 {opts.opening_tries} 次。命中后保留地图。")
+    else:
+        intro(log, opts, cfg)
     if soak:
         log.say(f"  连跑测试：不用门票，十个公会轮着打，每一局走到最终首领跟前就「撤退（无报酬）」再开下一局；"
                 f"每个公会至少成一次、最后连着 {soak} 次不出问题才算完。")
-    account = load_account(log)
-    if account is None:
+    account = None if opts.opening_only else load_account(log)
+    if not opts.opening_only and account is None:
         log.close()
         return 1
     try:
-        sim = start_sim(cfg, log, account)
+        gd = gamedata_for_tools(cfg, log) if opts.opening_only else None
+        sim = start_sim(cfg, log, account) if account is not None else None
     except KeyboardInterrupt:
         log.say("\n  已停止（Ctrl+C）。")
         log.close()
         return 1
-    if sim is None:
+    if opts.opening_only and (gd is None or not ocr.available()):
+        log.say("  × 刷开局需要 PCRCalculator 的角色目录和可用的读字组件。")
+        log.close()
+        return 1
+    if not opts.opening_only and sim is None:
         log.close()
         return 1
     try:
         dev = Device.open(log)
     except DeviceError as e:
         log.say(f"  × 连不上模拟器：{e}")
-        sim.close()
+        if sim is not None:
+            sim.close()
         log.close()
         return 1
     d = dev.describe()
@@ -275,7 +294,8 @@ def main(argv: list[str] | None = None, soak: int = 0) -> int:
     if not dev.can_touch:
         log.say("  × MuMu 的触摸接口没连上，这一项做不了（工具只用这个接口点，不用别的办法）。")
         dev.close()
-        sim.close()
+        if sim is not None:
+            sim.close()
         log.close()
         return 1
     if tuple(d["size"]) != (1920, 1080):
@@ -295,7 +315,8 @@ def main(argv: list[str] | None = None, soak: int = 0) -> int:
     blind = recover_on and not ocr.available()   # 读字的组件不在：看不见「密码 / 验证码 / 支付」这些字，就不许它往回走
     recovery = AFK.Recovery(runner, on=recover_on and not blind, relaunch=bool(cfg["maze"].get("relaunch", True)))
     runner.recovery = recovery
-    runner.helper = dev_helper(runner, cfg, log)
+    if not opts.opening_only:
+        runner.helper = dev_helper(runner, cfg, log)
     hd = cfg.get("hands") if isinstance(cfg.get("hands"), dict) else {}
     hands = None
     if bool(hd.get("on", True)):
@@ -310,33 +331,43 @@ def main(argv: list[str] | None = None, soak: int = 0) -> int:
                          else "没勾「换日 / 掉线后自己走回迷宫」，遇到这类画面会停下")
             + ("；运行期间不让电脑自己睡眠（屏幕可以关）。" if awake else "。"))
 
-    cfg.setdefault("judge", {})["seconds"] = {**(cfg["judge"].get("seconds") or {}), **opts.judge_seconds()}   # 界面上的判断时间优先
-    level = PF.level_of(opts.perf)
-    ok, note = PF.apply(sim.status.pid, level)
-    if level != PF.DEFAULT or not ok:
-        log.say(f"  性能档位：{note if ok else '没设上（' + note + '），照原来的样子跑'}。")
-    if ok and level != PF.DEFAULT:
-        log.say(f"    这一档同样的时间里算得少：想算得和高性能下一样细，判断时间要放到约 {PF.equivalent(opts.think, level):.0f} 秒、"
-                f"首领判断时间约 {PF.equivalent(opts.boss_think, level):.0f} 秒（现在是 {opts.think} / {opts.boss_think} 秒）。"
-                "每道选择题最少要算两百来场，时间给得太短会超时一些。")
-    log.event("perf", level=level, ok=ok, note=note, pid=sim.status.pid, judge_seconds=opts.judge_seconds())
-    judge = Judge(sim, account, cfg, log)
+    judge = None
+    if sim is not None:
+        cfg.setdefault("judge", {})["seconds"] = {**(cfg["judge"].get("seconds") or {}), **opts.judge_seconds()}
+        level = PF.level_of(opts.perf)
+        ok, note = PF.apply(sim.status.pid, level)
+        if level != PF.DEFAULT or not ok:
+            log.say(f"  性能档位：{note if ok else '没设上（' + note + '），照原来的样子跑'}。")
+        if ok and level != PF.DEFAULT:
+            log.say(f"    这一档同样的时间里算得少：想算得和高性能下一样细，判断时间要放到约 {PF.equivalent(opts.think, level):.0f} 秒、"
+                    f"首领判断时间约 {PF.equivalent(opts.boss_think, level):.0f} 秒（现在是 {opts.think} / {opts.boss_think} 秒）。"
+                    "每道选择题最少要算两百来场，时间给得太短会超时一些。")
+        log.event("perf", level=level, ok=ok, note=note, pid=sim.status.pid, judge_seconds=opts.judge_seconds())
+        judge = Judge(sim, account, cfg, log)
     out, code, started = Outcome(), 0, time.time()
     judge_times: list[dict[str, Any]] = []
     faces = FaceBook(paths.PROJECT_ROOT / "data" / "learned" / "faces.json", seed=paths.PROJECT_ROOT / "data" / "faces.json")
     try:
-        judge.start()
-        log.say(f"  判断模块准备好了：账号 {len(account.units)} 个角色（{account.source}，{account.updated}），游戏资料认识 {len(judge.units)} 个角色、"
-                f"{len(judge.relics)} 件遗物，难度 {judge.difficulty}。"
-                f"头像库认识 {len(faces.known())} 个角色；读字的组件：{'可用' if ocr.available() else '没装好（名字读不了，只靠头像认）'}。")
-        eyes = Eyes(book, faces, NameBook(judge.units), load_enemies(paths.PROJECT_ROOT / "data"), load_buttons(paths.PROJECT_ROOT / "assets"))
-        eyes.relic_table = judge.relics
+        if judge is not None:
+            judge.start()
+            log.say(f"  判断模块准备好了：账号 {len(account.units)} 个角色（{account.source}，{account.updated}），游戏资料认识 {len(judge.units)} 个角色、"
+                    f"{len(judge.relics)} 件遗物，难度 {judge.difficulty}。"
+                    f"头像库认识 {len(faces.known())} 个角色；读字的组件：{'可用' if ocr.available() else '没装好（名字读不了，只靠头像认）'}。")
+            units = judge.units
+            pages = table.build(*FLOWS)
+        else:
+            units = {unit.id: unit.name for unit in gd.units.values() if unit.playable}
+            pages = table.build(depart, map)
+            del pages["dlg_move"]
+        eyes = Eyes(book, faces, NameBook(units), enemies, load_buttons(paths.PROJECT_ROOT / "assets"))
+        if judge is not None:
+            eyes.relic_table = judge.relics
         gbook = GD.GuildBook(paths.PROJECT_ROOT / "data" / "learned" / "guilds.json")
         shared = {"event_defaults": event.load_defaults(paths.PROJECT_ROOT / "data"), "soak": soak,
                   "soak_file": paths.PROJECT_ROOT / "logs" / "soak.json", "judge_times": judge_times}
         if opts.equip:
             opts = ex_exclude(opts, dev, human, log, stop)
-        session = Session(runner, table.build(*FLOWS), opts, cfg, judge, eyes, gbook, recovery, shared)
+        session = Session(runner, pages, opts, cfg, judge, eyes, gbook, recovery, shared)
         out = session.out
         log.say("")
         out = session.run()
@@ -368,13 +399,16 @@ def main(argv: list[str] | None = None, soak: int = 0) -> int:
         log.crash(e)
         log.say("  这一局还在进行中：不想要这一局，在地图上手动点「撤退（无报酬）」即可，门票不会少。")
     finally:
-        judge.close()
+        if judge is not None:
+            judge.close()
         # 性能档位跑完不改回「高」（2026-12-04 16:01 用户定）：模拟程序一直按选的这一档跑，下次开始跑时再按那时选的设
-        sim.close()
+        if sim is not None:
+            sim.close()
         faces.save()
         try:
-            lines = summary_lines(TITLE, started, out)
-            (log.root.parent / "summary.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+            lines = summary_lines(title, started, out)
+            summary_name = "opening_summary.txt" if opts.opening_only else "summary.txt"
+            (log.root.parent / summary_name).write_text("\n".join(lines) + "\n", encoding="utf-8")
             if len(out.rows) > 1:
                 log.say("")
                 log.say("  —— 小结 ——")
@@ -383,7 +417,7 @@ def main(argv: list[str] | None = None, soak: int = 0) -> int:
         except OSError:
             pass
         if out.ending and bool(cfg.get("notify", True)):
-            NT.toast(TITLE, out.ending)
+            NT.toast(title, out.ending)
         if awake:
             AFK.keep_awake(False)
         if hands is not None:

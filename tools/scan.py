@@ -1,20 +1,20 @@
-"""扫描角色和练度：读出账号里有哪些角色和练度、公主骑士强化，写成账号数据（data/account.json，PCRCalculator 的字段）。
+"""扫描持有角色、账号强化或 ★5 特别装备，写入账号数据（data/account.json）。
 怎么扫见 longniang_pcr/account/scan.py，怎么转成账号数据见 longniang_pcr/account/convert.py。
 
-请先把游戏停在「角色」列表（角色一览），或者某个角色的「角色强化」页。只翻页签、换角色、看强化详情。
-命令行：python tools/scan.py [--quick 只读等级品级好感度] [--account 只试公主骑士强化那一段] [数字 = 最多读几个角色，试的时候用]
-        [--alpha-all 阿尔法强化按全部点满写] [--alpha 只读阿尔法强化]
+请先把游戏停在「角色一览」。持有角色从「我的队伍编组」读取。
+命令行：python tools/scan.py [--account 只试公主骑士强化那一段] [数字 = 最多读几个角色，试的时候用]
+        [--enhancements 扫描账号强化] [--alpha-all 阿尔法强化按全部点满写] [--alpha 只读阿尔法强化] [--ex5 只扫描 ★5 特别装备]
 阿尔法强化（黎明界的强化树）要扫描自己去读（2026-12-02 用户定：不问）；那一页还没有样本截图、还读不出来，读出来之前沿用上一份。
 """
 import json
 import sys
-import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from longniang_pcr import config, paths  # noqa: E402
 from longniang_pcr.account import convert, knight, scan  # noqa: E402
+from longniang_pcr.account.roster_scan import RosterScan  # noqa: E402
 from longniang_pcr.account.store import Account  # noqa: E402
 from longniang_pcr.ops.device.device import Device, DeviceError  # noqa: E402
 from longniang_pcr.ops.faces import FaceBook  # noqa: E402
@@ -27,8 +27,6 @@ from longniang_pcr.ui import console  # noqa: E402
 from longniang_pcr.ui.runlog import RunLog  # noqa: E402
 
 ACCOUNT = paths.PROJECT_ROOT / "data" / "account.json"
-PROGRESS = paths.PROJECT_ROOT / "logs" / "scan_progress.json"     # 扫到一半停下时已经读过的角色（续扫用），扫完就删
-PROGRESS_HOURS = 2.0                                              # 进度只在这么久以内算数：隔太久练度可能变了，从头读
 
 
 def previous_account() -> Account | None:
@@ -36,26 +34,6 @@ def previous_account() -> Account | None:
         return Account.load(ACCOUNT)
     except (OSError, ValueError, KeyError, TypeError):
         return None
-
-
-def load_progress() -> dict[int, dict]:
-    try:
-        d = json.loads(PROGRESS.read_text(encoding="utf-8"))
-        if time.time() - float(d.get("when", 0)) > PROGRESS_HOURS * 3600:
-            return {}
-        return {int(k): v for k, v in (d.get("units") or {}).items() if isinstance(v, dict)}
-    except (OSError, ValueError):
-        return {}
-
-
-def save_progress(units: dict[int, dict]) -> None:
-    try:
-        PROGRESS.parent.mkdir(parents=True, exist_ok=True)
-        tmp = PROGRESS.with_suffix(".tmp")
-        tmp.write_text(json.dumps({"when": time.time(), "units": {str(k): v for k, v in units.items()}}, ensure_ascii=False), encoding="utf-8")
-        tmp.replace(PROGRESS)
-    except OSError:
-        pass
 
 
 def write_ex5_fit(gd, items: list, log: RunLog) -> None:
@@ -79,30 +57,27 @@ def write_ex5_fit(gd, items: list, log: RunLog) -> None:
 def main() -> int:
     console.setup()
     cfg = config.load()
-    log = RunLog("scan", keep=int((cfg.get("logs") or {}).get("keep_laps", 3) or 0))
+    ex_only = "--ex5" in sys.argv[1:]
+    enhancements = "--enhancements" in sys.argv[1:]
+    log = RunLog.configured("scan_ex5" if ex_only else "scan_enhancements" if enhancements else "scan", cfg)
     log.brief = not bool(cfg.get("detail_output", False))
     log.say("")
-    quick = "--quick" in sys.argv[1:]
     limit = next((int(a) for a in sys.argv[1:] if a.isdigit()), scan.MAX_CHARS)
     alpha_all: bool | None = True if ("--alpha-all" in sys.argv[1:] or (cfg.get("account") or {}).get("alpha_all")) else None
-    log.say("  新龙娘pcr · 扫描角色和练度")
+    log.say("  新龙娘pcr · " + ("扫描装备" if ex_only else "扫描账号强化" if enhancements else "扫描持有角色"))
     if "--alpha" in sys.argv[1:]:
         log.say("  只读黎明界的「阿尔法强化」：走到那一页从左拖到右，看每个节点的颜色。节点、「批量解锁」「前往可解锁地点」都不点。")
         log.say("  请先把游戏停在底下有导航栏的页面（主页、角色、冒险……），或者迷宫首页、阿尔法强化页。")
-    elif "--ex5" in sys.argv[1:]:
+    elif ex_only:
         log.say("  只读仓库里的 ★5 特别装备：主菜单 → 道具 → 特别装备，筛成只看 ★5，一件一件点开看名字和副属性。")
         log.say("  分解、卸下、强化、上限解锁、装备、一键分解、锁都不碰。请先把游戏停在底下有导航栏的页面。")
-    elif quick:
-        log.say("  到「角色强化」页一个一个往后翻，读每个角色的名字、头像、等级、品级、好感度。只点列表里的第一张卡和右边的 ▶，别的都不碰。")
+    elif enhancements or "--account" in sys.argv[1:]:
+        log.say("  读取公主骑士的属性等级、属性技能、大师技能和职能精通。请先停在底部有导航栏的页面，或公主骑士强化页。")
+        if enhancements:
+            log.say("  随后读取黎明界阿尔法强化。只查看现有强化，不操作升级。")
     else:
-        log.say("  到「角色强化」页一个一个往后翻：每个角色读等级、品级、好感度，再翻右边四个页签读星级、专武、技能等级、装备；")
-        log.say("  再进底下的「强化」读公主骑士强化：属性等级、属性技能（树从上到下看一遍 + 强化详情对账）、大师技能（看「任务」里写的个数）、")
-        log.say("  职能精通（八个职能每个槽都点开看）。只翻页签、拖图、看说明和强化详情，任何强化 / 装备 / 购买 / 扭蛋的按钮都不碰。")
-        log.say("  接着去「道具 → 特别装备」读仓库里全部 ★5 特别装备（筛成只看 ★5，一件一件看名字和副属性，分解、装备这些按钮都不碰）。")
-        log.say("  角色多的话要一个多小时（三百个角色大约一小时），中途可以随时停，停了这一次就不写账号数据。")
-        log.say("  最后再去黎明界读「阿尔法强化」（只拖图看颜色），读完停在迷宫首页。")
-    if not {"--alpha", "--ex5"} & set(sys.argv[1:]):
-        log.say("  请先把游戏停在「角色」列表，或者某个角色的强化页。")
+        log.say("  从「角色一览」打开「我的队伍编组」，清空临时选中角色，再逐行识别头像，结束时点击「取消」。")
+        log.say("  扫完整轮后，用确认持有的角色覆盖本地名单，仍持有的角色沿用原练度。")
     gd = gamedata_for_tools(cfg, log)
     if gd is None:
         log.say("  × 没有游戏资料：角色名单和编号都出自它（PCRCalculator 的国服数据）。先在设置里填好模拟程序在哪，让它开一次。")
@@ -123,30 +98,50 @@ def main() -> int:
         stop = StopFlag()
         watcher = HotkeyWatcher(stop, str(cfg.get("stop_key", "F12"))).start()
         human = Human(dev, HumanParams.from_dict(cfg.get("human")), stop)
-        whole = not quick and limit >= scan.MAX_CHARS and not {"--account", "--alpha", "--ex5"} & set(sys.argv[1:])    # 只有整个账号的全扫才续扫、才记进度
-        cache = load_progress() if whole else {}
-        if cache:
-            log.say(f"  上一次扫到一半停下了，读全了页签的角色这一次不重翻（只认一下是谁就点 ▶），上次记下了 {len(cache)} 个。")
-
-        def keep(seen: scan.Seen) -> None:
-            if whole:                            # 试几个 / 只读等级的那种不记：免得下一次全扫把试的时候读的当成刚读的
-                cache[seen.uid] = {k: getattr(seen, k) for k in scan.DETAIL_KEYS}
-                save_progress(cache)
-
-        sc = scan.Scan(dev, PageBook(paths.PROJECT_ROOT / "assets" / "pages"), human, log, stop, faces, units,
-                       max_chars=limit, full=not quick, account=not quick, cache=cache, on_unit=keep, gd=gd)
-        if "--ex5" in sys.argv[1:]:              # 只试特别装备那一段：读出来了就只改账号数据里的这一项
+        enhancement_probe = "--account" in sys.argv[1:] or "--alpha" in sys.argv[1:]
+        scan_type = scan.Scan if enhancements or ex_only or enhancement_probe else RosterScan
+        sc = scan_type(dev, PageBook(paths.PROJECT_ROOT / "assets" / "pages"), human, log, stop, faces, units,
+                       max_chars=limit, gd=gd)
+        if enhancements:
+            res = sc.run_enhancements(scan_alpha=not alpha_all)
+            try:
+                acc = Account.load(ACCOUNT)
+            except FileNotFoundError:
+                acc = Account()
+            al = res.alpha
+            ok, notes = convert.merge_enhancements(acc, gd, res.knight, None if al is None else al.nodes,
+                                                    "" if al is None else al.why, alpha_all)
+            for line in notes:
+                log.say("  " + line)
+            if not ok:
+                log.say("  ! 没有读到可写入的账号强化，保留原数据。")
+                return 1
+            acc.updated = ""
+            acc.save(ACCOUNT)
+            log.say(f"  账号强化已保存。用时 {res.seconds:.0f} 秒。")
+            return 0
+        if ex_only:
             res = sc.run_ex5()
-            items = [x.to_dict() for x in ((res.ex5 or {}).get("items") or []) if x.id is not None]
+            if res.ex5 is None or res.ex5.get("why"):
+                why = (res.ex5 or {}).get("why") or "没有读到特别装备列表"
+                log.say(f"  ! 特别装备扫描未完成：{why}。保留原有装备数据。")
+                return 1
+            read = res.ex5["items"]
+            if any(x.id is None for x in read):
+                log.say("  ! 有装备没认出来，保留原有装备数据。")
+                return 1
+            items = [x.to_dict() for x in read]
+            summary = convert.ex5_summary(gd, items)
+            try:
+                prev = Account.load(ACCOUNT)
+            except FileNotFoundError:
+                prev = Account()
             write_ex5_fit(gd, items, log)
-            prev = previous_account()
-            if prev is None or not items:
-                log.say("  " + ("还没有账号数据（先完整扫描一次），" if prev is None else "一件都没认出来，") + "这一次只报读到的，不写。")
-                return 0 if items else 1
             old_n = len(prev.ex5)
             prev.ex5 = items
+            prev.updated = ""
             prev.save(ACCOUNT)
-            log.say(f"  账号数据里的 ★5 特别装备改好了：{old_n} → {len(items)} 件。{convert.ex5_summary(gd, items)}。用时 {res.seconds:.0f} 秒。")
+            log.say(f"  账号数据里的 ★5 特别装备改好了：{old_n} → {len(items)} 件。{summary}。用时 {res.seconds:.0f} 秒。")
             return 0
         if "--alpha" in sys.argv[1:]:            # 只试阿尔法强化那一段：读到什么打出来；读出来了就只改账号数据里的这一项
             res = sc.run_alpha()
@@ -174,30 +169,37 @@ def main() -> int:
             return 0 if fit.pages is not None else 1
         res = sc.run()
         log.say("")
-        log.say(f"  一共看了 {len(res.seen)} 个角色，认出 {len(res.seen) - len(res.unknown)} 个，点了 {res.taps} 下，用时 {res.seconds / 60:.1f} 分钟。")
+        log.say(f"  一共看了 {len(res.seen)} 个角色，确认 {len(res.seen) - len(res.unknown)} 个，用时 {res.seconds:.0f} 秒。")
         if res.unknown:
-            log.say(f"  没认出来的 {len(res.unknown)} 个（画面存在记录文件夹里）：" + "、".join(s.text or "？" for s in res.unknown[:10]))
+            log.say(f"  有 {len(res.unknown)} 张头像待确认，详见上方的候选和头像截图。请在「角色与练度」筛选「未持有」核对并补登记。")
         if not res.done:
-            log.say("  ! 没有转完一圈，这一次不写账号数据（只读了一半的话，没读到的会被当成没有）。")
+            log.say("  名单未扫完，本次只补登记已确认的角色。")
+        if len(res.seen) == len(res.unknown):
+            log.say("  ! 没有确认任何持有角色，保留原名单。")
             return 1
-        prev = previous_account()
-        al = res.alpha
-        ex = res.ex5 or {}
-        items = [x.to_dict() for x in ex.get("items") or [] if x.id is not None]
-        acc, notes = convert.make_account(prev, res.seen, gd, res.knight, alpha_all=alpha_all,
-                                          alpha=None if al is None else al.nodes, alpha_why="" if al is None else al.why,
-                                          ex5=items if items else None,
-                                          ex5_why=ex.get("why", "") if res.ex5 is not None else "这一次没读")
-        if items:
-            write_ex5_fit(gd, items, log)
-        acc.save(ACCOUNT)
-        PROGRESS.unlink(missing_ok=True)         # 扫完了：续扫用的进度不要了，下一次从头读
-        log.say(f"  账号数据写好了：{ACCOUNT}" + ("（没扫的几项沿用上一份）" if prev else ""))
-        for line in notes:
-            log.say("  " + line)
-        log.event("account_saved", units=len(acc.units), notes=notes)
+        try:
+            acc = Account.load(ACCOUNT)
+        except FileNotFoundError:
+            acc = Account()
+        before = set(acc.units)
+        added, removed, replaced = convert.merge_owned(acc, gd, res.seen, complete=res.done)
+        added_ids = sorted(acc.units.keys() - before)
+        removed_ids = sorted(before - acc.units.keys())
+        if added or removed:
+            acc.save(ACCOUNT)
+        action = "已覆盖持有名单" if replaced else "已补登记持有名单"
+        log.say(f"  {action}，{len(before)} → {len(acc.units)} 人。")
+        for label, ids in (("新增持有", added_ids), ("从持有名单移出", removed_ids)):
+            names = "、".join(gd.units[uid].name if uid in gd.units else f"角色 #{uid}" for uid in ids)
+            log.say(f"  {label} {len(ids)} 人" + (f"　{names}。" if names else "。"))
+        if removed:
+            log.say("  如需找回移出角色的旧练度，可查看账号数据的上一份备份。")
+        log.event("account_saved", units=len(acc.units), added=added, removed=removed, replaced=replaced,
+                  exact=replaced and not res.unknown, scanned_all=res.done,
+                  added_units=added_ids, removed_units=removed_ids)
     except Stopped as e:
         log.say(f"\n  已停止：{e}。")
+        code = 1
     except (Halt, DeviceError) as e:
         log.say(f"\n  停下了：{e}")
         code = 1
@@ -210,8 +212,8 @@ def main() -> int:
             watcher.close()
         if dev is not None:
             dev.close()
-    log.say(f"  记录在：{log.dir}")
-    log.close()
+        log.say(f"  记录在：{log.dir}")
+        log.close()
     return code
 
 

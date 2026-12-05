@@ -39,11 +39,12 @@ KNIGHT_TABS = {"level": "属性等级", "tree": "属性技能", "master": "大�
 SAFE_TEXT = set(R.TABS.values()) | set(KNIGHT_TABS.values()) | set(R.KNIGHT_ELEMENTS) | {"强化详情", "关闭", "强化", "角色",
                                                                                      "冒险", "黎明界迷宫", "阿尔法强化",
                                                                                      "任务", "上一页", "下一页", "主菜单", "道具",
-                                                                                     "特别装备", "筛选中", "筛选", "重置筛选", "★5"}
+                                                                                     "特别装备", "全部", "筛选中", "筛选", "重置筛选", "★5"}
 TREE_DOWN = ((690, 600), (690, 330))              # 属性技能树往下看（图往上走）：在左、中两列节点中间拖
 TREE_UP = ((690, 300), (690, 600))                # 往上看
 TREE_SWIPES = 40                                  # 一页最多拖这么多下
-EX_FILTER_Y = (90, 130)                           # 特别装备列表左上「筛选中 / 筛选」按钮那一行
+EX_FILTER_Y = (90, 140)                           # 特别装备列表左上「全部 / 筛选中」按钮那一行
+EX_FILTER_LABELS = ("全部", "筛选中", "筛选")
 EX_ROWS = 3                                       # 列表里完整看得见的行数
 EX_MAX = 600                                      # ★5 特别装备最多读这么多件（防止一直读下去）
 EX_DRAG_MOVE = 272                                # 特别装备列表拖一下（按住再抬手）平常挪这么多像素（2026-12-04 真机量了三次都是 272～274）
@@ -344,11 +345,14 @@ class Pages:
 
     def ex5(self, gd: Any) -> dict[str, Any]:
         """主菜单 → 道具 → 特别装备：筛成只看 ★5，一格一格点开读右边的名字、主属性、副属性（词条和档次），往下拖到底。
-        只点导航栏、「道具」、页签、「筛选」和筛选框里的「重置筛选」「★5」「确认」、列表里的格子；
+        只点导航栏、「道具」、页签、左上角的筛选入口和筛选框里的「重置筛选」「★5」「确认」、列表里的格子；
         右边的「分解」「卸下」「强化」「上限解锁」「装备」、右上角的「一键分解」、锁（保护）一概不碰。
         返回 {"items": [ExRead…], "why": 读不下去的原因（读完了是空的）}。"""
         out: dict[str, Any] = {"items": [], "why": "", "rows": 0}
         names = EXS.star5_names(gd)
+        if not names:
+            out["why"] = "国服资料里没有 ★5 特别装备目录"
+            return out
         cur = self.look()
         in_items = any(t.replace(" ", "") == "道具一览" for t, b, _s in cur[2] if b[1] < 90)
         menu_item = lambda c: R.find_text(c[2], "道具", x0=300, x1=900, y0=110, y1=230)     # noqa: E731
@@ -363,14 +367,17 @@ class Pages:
         if ex_tab(cur) is None:
             out["why"] = "道具一览上面没读到「特别装备」页签"
             return out
-        cur = self._tap_until(cur, ex_tab, "页签「特别装备」", lambda c: self._filter_button(c[2]))
+        if self._filter_button(cur[2]) is None or not any("一键分解" in t.replace(" ", "") for t, _b, _s in cur[2]):
+            self.tap_text(ex_tab(cur), "页签「特别装备」")
+            cur = self._wait(lambda c: ex_tab(c) is not None and self._filter_button(c[2]) is not None)
         btn = self._filter_button(cur[2])
-        if btn is None:
-            out["why"] = "特别装备列表左上没读到「筛选」"
+        if ex_tab(cur) is None or btn is None:
+            out["why"] = "特别装备列表左上没读到「全部」或「筛选中」"
+            self.log.event("scan_ex5_filter_missing", text=[(t, b) for t, b, _s in cur[2] if b[1] < 180])
             return out
-        self.tap_text(btn, "「筛选」（只看 ★5）")
-        cur = self._wait(lambda c: any("特别装备筛选" in t for t, _b, _s in c[2]))
-        if not any("特别装备筛选" in t for t, _b, _s in cur[2]):
+        self.tap_text((self._filter_label(btn[0]), btn[1], btn[2]), f"「{btn[0]}」（打开特别装备筛选）")
+        cur = self._wait(lambda c: self._ex_filter_open(c[2]))
+        if not self._ex_filter_open(cur[2]):
             out["why"] = "点了「筛选」没出来筛选框"
             return out
         reset = R.find_text(cur[2], "重置筛选", x0=900, y1=160)
@@ -388,15 +395,19 @@ class Pages:
         self.sleep(0.8)
         cur = self.look()
         ok = R.find_text(cur[2], "确认", x0=640, x1=900, y0=600, y1=680)
-        if ok is None or not any("特别装备筛选" in t for t, _b, _s in cur[2]):
+        if ok is None or not self._ex_filter_open(cur[2]):
             out["why"] = "筛选框里没读到「确认」"
             self._cancel_filter(cur)
             return out
         x, y, w, h = ok[1]
         self.tap((x + w * 0.2, y + h * 0.2, w * 0.6, h * 0.6), "筛选框里的「确认」（只看 ★5）")
-        cur = self._wait(lambda c: not any("特别装备筛选" in t for t, _b, _s in c[2]))
+        cur = self._wait(lambda c: not self._ex_filter_open(c[2]) and self._filter_button(c[2]) is not None)
         self.sleep(0.6)
         cur = self.look()
+        button = self._filter_button(cur[2])
+        if ex_tab(cur) is None or button is None or self._filter_label(button[0]) == "全部" or self._ex_filter_open(cur[2]):
+            out["why"] = "确认后没有读到已筛选的特别装备列表"
+            return out
         offset = 0.0                                   # 列表一共往上挪了多少（1280×720 的像素）
         done_rows = 0                                  # 前这么多行读完了
         x0, y0, x1, y1 = EXS.LIST
@@ -440,7 +451,7 @@ class Pages:
             if moved is None:
                 self.log.shot(before, "ex5_drag_before", png=True)
                 self.log.shot(cur[1], "ex5_drag_after", png=True)
-                out["why"] = "往下拖了以后对不上挪了多少，停下（已经读到的照样写）"
+                out["why"] = "往下拖了以后对不上挪了多少，停下"
                 return out
             if moved < 20:
                 out["rows"] = done_rows
@@ -464,8 +475,17 @@ class Pages:
         return cur
 
     def _filter_button(self, items: list[R.Item]) -> R.Item | None:
-        return next((i for i in items if i[0].replace(" ", "") in ("筛选中", "筛选") and i[1][0] < 320
-                     and EX_FILTER_Y[0] <= i[1][1] + i[1][3] / 2 <= EX_FILTER_Y[1]), None)
+        candidates = [i for i in items if self._filter_label(i[0]) in EX_FILTER_LABELS and i[1][0] < 320
+                      and EX_FILTER_Y[0] <= i[1][1] + i[1][3] / 2 <= EX_FILTER_Y[1]]
+        return min(candidates, key=lambda item: item[1][0], default=None)
+
+    @staticmethod
+    def _filter_label(text: str) -> str:
+        return text.replace(" ", "").rstrip("▼▽▾⌄")
+
+    @staticmethod
+    def _ex_filter_open(items: list[R.Item]) -> bool:
+        return any("特别装备筛选" in t.replace(" ", "") for t, _b, _s in items)
 
     def _cancel_filter(self, cur: tuple) -> None:
         no = R.find_text(cur[2], "取消", x0=380, x1=640, y0=600, y1=680)

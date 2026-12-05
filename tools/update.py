@@ -11,7 +11,7 @@
 其余照 V1.14：
 - 只连 GitHub（api.github.com 查版本，下载会被它带到 codeload.github.com），只认 REPO 这一个仓库。
 - 版本看的是仓库里的标签（v2.0、v2.0.1 ……），和本机的 longniang_pcr.__version__ 比。
-- 换的只是程序本身：新龙娘pcr.exe、README 这些最外层的文件，longniang_pcr、tools、assets、data 这几个文件夹里随版本发的文件。
+- 更新程序、文档和设置示例，以及 longniang_pcr、tools、assets、data 中随版本分发的文件。
   你的东西不动：config/settings.json、账号数据（data/account*）、游戏资料快照（data/gamedata）、data/learned、logs、tools/dev；
   PCRCalculator 的模拟程序和它下载的资源在运行目录里，也不动。
 - 换之前先把整包检查一遍（该有的文件在不在、版本号对不对、每个 .py 有没有语法错误），不对就不换；
@@ -40,7 +40,7 @@ from typing import Any, Callable
 
 TOOLS = Path(__file__).resolve().parent
 ROOT = TOOLS.parent
-REPO = "bwxnQAQ/xinlongniang-pcr"          # 只认这一个仓库（2026-12-05 正式版 V1.0 发布在这里）
+REPO = "beast27/xinlongniang-pcr"
 API = "https://api.github.com"
 UA = "xinlongniang-pcr-updater"
 EXE = "新龙娘pcr.exe"
@@ -292,7 +292,7 @@ def plan(pkg: Path, root: Path) -> tuple[list[str], list[str]]:
         elif rel in ONLY_IF_MISSING:
             if (root / rel).exists():
                 continue
-        elif rel.split("/")[0] not in DIRS:
+        elif rel != "config/settings.example.json" and rel.split("/")[0] not in DIRS:
             continue
         new.add(rel)
         old = root / rel
@@ -391,7 +391,7 @@ def notes(pkg: Path, have: tuple[int, ...] | None, limit: int = 40) -> list[str]
 # ---------- 入口 ----------
 
 def runtime_dir() -> Path:
-    base = os.environ.get("LNPCR_RUNTIME") or os.path.join(os.environ.get("LOCALAPPDATA", str(Path.home() / ".cache")), "xinlongniang-pcr")
+    base = os.environ.get("LNPCR_RUNTIME") or os.path.join(os.environ.get("LOCALAPPDATA", str(Path.home() / ".cache")), "xinlongniang-pcr-beast27")
     return Path(base)
 
 

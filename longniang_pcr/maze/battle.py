@@ -64,6 +64,9 @@ def on_ready(ctx: Ctx, seen: Seen) -> None:
     if s.retreat:                                # 已经决定撤退：不打这一场，回地图撤
         tap_key(ctx, seen, "ready.map", "查看地图（不打这一场，回地图撤退）")
         return
+    if s.took_over and not ctx.services.get("resume_checked") and s.fight is None:
+        tap_key(ctx, seen, "ready.map", "查看地图（核对本局续打记录）")
+        return
     f = s.fight
     if f is None or f.result is True:            # 不是从地图上走过来的（事件里打起来的那种）：从画面上的敌人看是哪种战斗
         f = s.fight = _guess_fight(ctx, seen)
@@ -73,8 +76,9 @@ def on_ready(ctx: Ctx, seen: Seen) -> None:
     if not s.relics_trusted():                   # 走到这里遗物清单还拿不准（正常情况下地图上已经重读过了）：不带着它问判断模块
         halt(ctx, seen, "relics_unsure", f"要开打了，但遗物清单拿不准（地图上写着 {s.hud.relics} 件，我记的是 {len(s.relics)} 件"
              + ("，接手以后还没核对过" if s.took_over and not s.relics_seen else "") + "），停下")
-    team.reset(ctx)
-    tap_key(ctx, seen, "ready.fight", "挑战")
+    reopening = "team_reopen" in ctx.services
+    team.reset(ctx, preserve_reopens=reopening or bool(ctx.services.get("team_reopens")))
+    tap_key(ctx, seen, "ready.fight", "挑战（重新编队）" if reopening else "挑战")
 
 
 def _guess_fight(ctx: Ctx, seen: Seen) -> Fight:
@@ -92,7 +96,10 @@ def _guess_fight(ctx: Ctx, seen: Seen) -> Fight:
             kind, how = hint, "地图上那一格的样子"
     ctx.log.say(f"      到了「战斗准备」，但没看到是从哪一格走过来的：按{how}当作{BATTLE_CN[kind]}。")
     ctx.log.event("fight_guessed", battle=kind, enemy=got.get("name"))
-    return Fight(kind=kind)
+    t = ctx.state.tmp
+    m = ctx.state.area_map
+    mapped = m.kind(ctx.state.col + 1, t.pending_ly) if m is not None and t.pending_ly is not None else None
+    return Fight(kind=kind, score_tile=kind in ctx.state.score_wins and kind in (mapped, t.pending_kind))
 
 
 def _read_enemy(ctx: Ctx, seen: Seen, f: Fight) -> bool:
@@ -335,6 +342,8 @@ def _finish(ctx: Ctx, f: Fight, won: bool, real: float, game: int | None, waived
     if won:
         if f.kind in s.wins:
             s.wins[f.kind] += 1
+        if f.score_tile and f.kind in s.score_wins:
+            s.score_wins[f.kind] += 1
         if f.kind != "normal" and ctx.judge is not None:         # 打赢了：后台不用再为这一场算了，换回平时提前算的那几关
             ctx.judge.precompute(s, single=ctx.opts.boss3)
         elif ctx.judge is not None:                               # 普通战斗打赢了：战斗时跑的正常判断不用再算了

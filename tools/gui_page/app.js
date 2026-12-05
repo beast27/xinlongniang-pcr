@@ -121,27 +121,65 @@ async function runMaze(resume){
   if (o.spend && !await askBox('注意：这一次会真实使用门票。\n\n勾了「使用门票」：每成功打完一局（打掉最终首领、结算）用 1 张门票，排队表一共 ' + laps + ' 局，最多用 ' + laps + ' 张。' +
       (o.settle > 0 ? '\n估分没到 ' + o.settle + ' 的局会撤退重打，不用门票、不算一局。' : '') + '\n确定开始吗？')) return;
   if (o.resume && !await askBox('接着打进行中的一局。\n\n游戏里如果有一局打到一半，工具会从那一局的地图接手往下打；该撤退重开的时候（某一场打了几次都没过、勾了的重开选项不满足）会把那一局撤退掉。' +
-      '\n中途接手的局不估分（接手以前打了几场看不到）' + (o.spend ? '，走到最终首领跟前也不按分数线撤退，直接打。' : '。') +
+    '\n续打会先核对进度记录和当前地图。完整记录可以恢复估分' + (o.spend ? '，缺少开头记录时沿用直接打首领的规则。' : '。') +
       (o.spend ? '' : '\n没勾「使用门票」：走到最终首领跟前就停下，不打它。') + '\n确定开始吗？')) return;
   const r = await api('/api/run', {key: 'maze', opts: o});
   if (!r.ok && r.msg) await tellBox(r.msg);
   poll();
 }
 
-// ---- 首次设置：没做过的时候最上面出这一栏（模拟程序准备好了才点得了：扫描要用它的国服数据）----
+function drawOpening(){
+  const o = menu.opening;
+  if (!o?.ready) return;
+  const controls = $('opening-controls');
+  const select = (key, label, choices) => `<label>${label}<select id="${key}">${choices.map(([value, caption]) =>
+    `<option value="${esc(value)}" ${value === o.settings[key] ? 'selected' : ''}>${esc(caption)}</option>`).join('')}</select></label>`;
+  const bosses = (key, label) => `<fieldset id="${key}" class="opening-bosses"><legend>${label}</legend>
+    ${(o.bosses[key] || []).map(name => `<label><input type="checkbox" value="${esc(name)}"
+      ${o.settings[key].includes(name) ? 'checked' : ''}>${esc(name)}</label>`).join('')}</fieldset>`;
+  const tries = spec('opening_tries');
+  controls.innerHTML = `<div class="training-grid">${select('opening_guild', '公会', o.guilds.map(g => [g, g]))}
+    <label>最多尝试<input id="opening_tries" type="number" min="${tries.lo}" max="${tries.hi}" value="${o.settings.opening_tries}"></label>
+    ${bosses('opening_boss3', '区域 3 首领')}${bosses('opening_boss5', '最终首领')}</div>
+    <p class="note">同一层命中任一勾选项即可。某层全不勾表示任意。</p>
+    <label class="opening-check"><input id="opening_dual" type="checkbox" ${o.settings.opening_dual ? 'checked' : ''}>首层能走到双角色格</label>
+    <label class="opening-check"><input id="opening_replace" type="checkbox">允许放弃开始前已存在的一局</label>
+    <p class="note">按游戏当前难度出发，命中后停在区域 1 地图。</p>
+    <button type="button" class="primary" data-key="opening" onclick="runOpening()">开始刷开局</button>`;
+  $('opening-panel').hidden = false;
+}
+async function runOpening(){
+  const opts = {};
+  opts.opening_guild = $('opening_guild').value;
+  for (const key of ['opening_boss3', 'opening_boss5'])
+    opts[key] = Array.from($(key).querySelectorAll('input:checked'), input => input.value);
+  for (const key of ['opening_dual', 'opening_replace']) opts[key] = $(key).checked;
+  const tries = $('opening_tries');
+  if (!tries.value || !tries.reportValidity()) return;
+  opts.opening_tries = Number(tries.value);
+  if (!opts.opening_dual && !opts.opening_boss3.length && !opts.opening_boss5.length){ await tellBox('请至少选一个刷开局条件。'); return; }
+  const replace = opts.opening_replace ? '\n开始前已经存在的一局会被撤退，原进度会丢失。' : '';
+  if (!await askBox('请把游戏停在迷宫首页，并确认当前难度。\n会检查首领和首层路线，对不符合的开局使用无报酬撤退。' + replace + '\n最多尝试 ' + opts.opening_tries + ' 次。开始吗？')) return;
+  const r = await api('/api/run', {key: 'opening', opts});
+  if (!r.ok){ await tellBox(r.msg); return; }
+  detail(true);
+  poll();
+}
+
+// ---- 首次设置 ----
 let firstRun = false;
 function drawFirst(){
   const el = $('first');
   if (!firstRun){ el.style.display = 'none'; el.innerHTML = ''; return; }
   el.innerHTML = '<h2>首次设置 <small>只在第一次用的时候做一遍</small></h2>' +
-    '<div class="note">看运行环境、MuMu、挂机要用的几样行不行（不点游戏，约一分钟），提醒你改游戏里的一项设置，最后扫描一次角色和练度。先把 MuMu 和游戏开起来。</div>' +
+    '<div class="note">看运行环境、MuMu、挂机要用的几样行不行（不点游戏，约一分钟），提醒你改游戏内设置。角色与练度可以直接填写。</div>' +
     '<div class="gorow"><button class="primary" data-key="first_run" onclick="run(\'first_run\')">开始首次设置</button>' +
     '<button class="ghost" onclick="skipFirst()">不用了</button></div>';
   el.style.display = '';
   setButtons();
 }
 async function skipFirst(){
-  if (!await askBox('不做首次设置了吗？\n\n以后这一栏不再出现。要扫描角色和练度，在「其他」里点「扫描角色和练度」。')) return;
+  if (!await askBox('不做首次设置了吗？\n\n以后这一栏不再出现。你仍可用「角色与练度」手动设置账号。')) return;
   const r = await api('/api/first_skip', {});
   if (!r.ok && r.msg){ await tellBox(r.msg); return; }
   firstRun = false; drawFirst();
@@ -164,8 +202,8 @@ function btnHtml(it){
   return '<button data-key="' + esc(it.key) + '" title="' + esc(it.desc || '') + '" onclick="run(\'' + esc(it.key) + '\')">' + esc(it.title) + '</button>';
 }
 function drawLists(){
-  $('grid').innerHTML = menu.other.map(btnHtml).join('');
-  $('simcard').style.display = menu.devmode ? '' : 'none';     // 「模拟和账号」只在开发版有
+  $('grid').innerHTML = '<button type="button" onclick="openAccount()">角色与练度</button>' +
+    '<button type="button" onclick="openEnhancements()">账号强化</button>' + menu.other.map(btnHtml).join('');
   $('tests').style.display = menu.test.length ? '' : 'none';
   const c = menu.dev && menu.dev.claude;
   $('testgrid').innerHTML = menu.test.map(btnHtml).join('') + (c ?
@@ -208,18 +246,19 @@ function featNeedsSim(key){
 function simWhy(key){
   const b = simBrief;
   if (!b || !b.blocked) return '';
+  if (b.job === 'warm' && ['scan', 'scan_ex5', 'scan_enhancements', 'opening'].includes(key)) return '';
   if (!featNeedsSim(key) && b.state === '没接模拟' && !b.missing && !b.job) return '';
   return b.blocked;
 }
 function simStatus(b){            // 没有在跑的功能、模拟程序又没好的时候，最上面那一栏写什么
   if (!b || !b.blocked) return null;
   if (b.job === 'download' || b.job === 'sync') return {cls: 'run', what: '正在下载模拟程序', doing: b.text + '，下完才能操作'};
-  if (b.missing) return {cls: 'ask', what: '还没有模拟程序', doing: '先下载 PCRCalculator 的模拟程序才能用——点下面「模拟」那一行'};
+  if (b.missing) return {cls: 'ask', what: '还没有模拟程序', doing: '点下方「模拟」，填入已有的 PCRCalculator 路径或下载安装'};
   if (b.job === 'start' || b.state === '模拟正在准备')
     return {cls: 'run', what: '模拟正在准备', doing: 'PCRCalculator 在加载数据（' + (b.waited || 0) + ' 秒），好了以后热身，热完才能操作'};
   if (b.job === 'warm'){
     const w = b.warm || [0, 0];
-    return {cls: 'run', what: '正在热身', doing: '模拟程序在读角色和关卡的资源' + (w[1] ? '（' + w[0] + '/' + w[1] + ' 场）' : '') + '，热完才能操作'};
+    return {cls: 'run', what: '正在热身', doing: '模拟程序在读角色和关卡的资源' + (w[1] ? '（' + w[0] + '/' + w[1] + ' 场）' : '') + '，可扫描账号数据'};
   }
   return {cls: 'bad', what: '没接模拟', doing: (b.reason || '模拟程序没接上') + '——点下面「模拟」那一行重新启动'};
 }
@@ -304,39 +343,19 @@ async function loadStats(){          // 统计：各公会的成绩、运行记�
   } catch (e) {}
 }
 
-// ---- 模拟：状态下面那一行（两个版本都有）和「模拟和账号」那一栏（只在开发版有） ----
-// 正式版没有那一栏：首次设置的下载、同步到新版、没接上时重启，都是点「模拟」那一行；开发版点那一行打开那一栏。
+// ---- PCRCalculator 设置 ----
 let simInfo = null, simBrief = null;
-function simAction(b){
-  if (menu && menu.devmode) return 'open';
-  if (!b || b.job) return '';
-  if (b.missing) return 'download';
-  if (b.newer) return 'sync';
-  if (b.state === '没接模拟') return 'restart';
-  return '';
-}
 function drawSimLine(b){
   if (!b) return;
   simBrief = b;
-  const act = simAction(b), dev = !!(menu && menu.devmode);
-  const cls = b.job ? 'wait' : b.state === '在' ? 'ok' : b.state === '模拟正在准备' ? 'wait' : 'bad';     // 热身、下载时也是黄的：还没好
-  $('simline').className = cls + (act ? ' act' : '');
-  let t;
-  if (b.missing && !b.job) t = '没接模拟：还没有 PCRCalculator 的模拟程序——' + (dev ? '在「模拟和账号」里下载' : '点这里下载');
-  else if (b.state === '没接模拟' && !b.job) t = '没接模拟：' + (b.reason || b.text) + (act === 'restart' ? '——点这里重新启动' : '');
-  else t = '模拟：' + b.text;
-  if (b.newer && !b.missing && b.job !== 'sync') t += '（有新版 ' + b.latest + (b.auto === 'on' ? '，会自动同步' : act === 'sync' ? '，点这里同步' : '') + '）';
-  $('simtxt').textContent = t;
-  const si = (menu && menu.sim) || {};
-  $('simline').title = (b.reason ? b.reason + '\n' : '') + '战斗模拟由 PCRCalculator 提供' +
-    (si.source ? '（' + si.source + '，许可证 ' + si.license_name + '）' : '') + '。新龙娘pcr 只通过它的接口调用，不改它的程序。';
+  const cls = b.job ? 'wait' : b.state === '在' ? 'ok' : 'bad';
+  $('simline').className = cls + ' act';
+  $('simline').title = '配置 PCRCalculator 路径、下载或重启';
+  $('simtxt').textContent = b.missing && !b.job ? '模拟：点此选择本地路径或下载安装' : '模拟：' + b.text;
   $('cn').textContent = b.cn ? '当前版本：国服 ' + b.cn : '';
   $('simsum').textContent = b.newer ? '有新版' : '';
+  updateSimControls();
 }
-// ---- 一打开就要处理的几件事，一件一件来（这一次打开里问过的不再问）：
-// ① 新龙娘pcr 有新版本 → ② 还没有模拟程序（首次下载）→ ③ PCRCalculator 有新版本。每次打开界面都查（2026-12-02 用户定），没有手动「检查更新」。
-// 有新版本就自动更新（2026-12-05 用户定）：① 和 ③ 由后台自己换，这里只把输出打开给你看；后台说要问的（设置里关了自动更新、
-// PCRCalculator 新版的许可证变了、用的是你自己装的那一份）才弹窗。② 首次下载要你看过许可证、自己点同意，照旧弹窗。
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 async function until(ok, sec){ const end = Date.now() + sec * 1000; while (Date.now() < end){ if (ok()) return true; await sleep(400); } return ok(); }
 let popped = false;
@@ -359,17 +378,9 @@ async function startupPopups(){
       if (r.msg) await tellBox(r.msg);
     }
   }
-  await until(() => simBrief && (simBrief.missing || simBrief.job || simBrief.state !== '没接模拟'), 15);
-  if (simBrief && simBrief.missing && !simBrief.job){
-    await until(() => $('dlg').hidden, 600);
-    await simDownload(false);
-    return;
-  }
-  await until(() => simBrief && simBrief.checked && simBrief.auto !== 'pending', 120);
-  if (simBrief && simBrief.newer && simBrief.auto === 'ask' && !simBrief.missing && !(simBrief.job === 'download' || simBrief.job === 'sync')){
-    await until(() => $('dlg').hidden, 600);
-    await simDownload(true);
-  }
+  await until(() => simBrief && (simBrief.missing || simBrief.state !== '没接模拟'), 15);
+  if (simBrief?.missing && !simBrief.job) simClick();
+
 }
 async function restartNow(){         // 新龙娘pcr 换上了新版本：这个窗口关掉，后台会重新打开一个新的
   if (gone) return;
@@ -378,39 +389,35 @@ async function restartNow(){         // 新龙娘pcr 换上了新版本：这个
   document.body.innerHTML = '<div style="padding:28px;font-size:14px">更新好了，新的界面窗口马上打开；这个窗口可以关了。</div>';
   setTimeout(() => { try { window.close(); } catch (e) {} }, 400);
 }
-async function simClick(){
-  const b = simBrief, act = simAction(b);
-  if (act === 'open') openSim();
-  else if (act === 'download') simDownload(false);
-  else if (act === 'sync') simSync();
-  else if (act === 'restart' && await askBox('模拟程序没接上：' + (b.reason || b.text) + '\n\n重新启动它吗？（要等它加载、热身，一般一两分钟）')) simRestart();
+function simClick(){
+  detail(false);
+  const card = $('simcard');
+  card.open = true;
+  card.scrollIntoView({block: 'nearest'});
+  $('simfolder').focus({preventScroll: true});
 }
-function simRefresh(){ if (menu && menu.devmode && $('simcard').open) loadSim(); }
-function openSim(){ const c = $('simcard'); c.open = true; loadSim(); c.scrollIntoView({block: 'nearest'}); }
+function updateSimControls(){
+  const info = simInfo || menu?.sim || {};
+  const locked = running || !!simBrief?.job;
+  $('simuse').disabled = $('simclear').disabled = $('simdownload').disabled = $('simrestart').disabled = locked;
+  $('simclear').hidden = !!(!info.own);
+  $('simdownload').hidden = !!info.own;
+  $('simdownload').textContent = simBrief?.newer ? '同步新版' : '下载安装';
+  $('simrestart').hidden = !info.folder;
+  const path = info.folder ? (info.own ? '本地安装 · ' : '已下载 · ') + info.folder : '';
+  $('simcurrent').textContent = [path, simBrief?.reason].filter(Boolean).join('\n');
+}
 async function loadSim(){
-  try { simInfo = await api('/api/sim'); } catch (e) { return; }
-  const i = simInfo, u = i.update || {}, a = i.account;
-  const mem = i.memory_mb ? '　内存 ' + (i.memory_mb / 1024).toFixed(1) + ' GB' : '';
-  const rows = [];
-  rows.push('<div><b>' + esc(i.text) + '</b>' + mem + '</div>');
-  if (i.reason && i.state === '没接模拟') rows.push('<div class="warn">' + esc(i.reason) + '</div>');
-  rows.push('<div>模拟程序：' + (i.folder ? esc(i.folder) + (i.version ? '（' + esc(i.version) + '）' : '') + (i.own ? '　你自己装的' : '　下载的') : '还没有') + '</div>');
-  if (i.cn) rows.push('<div>国服数据：' + esc(i.cn) + '</div>');
-  if (u.newer) rows.push('<div class="warn">有新版 ' + esc(u.latest) + '（你现在是 ' + esc(u.have || '？') + '）<button onclick="simSync()">同步</button></div>');
-  else if (u.error) rows.push('<div>新版：' + esc(u.error) + '</div>');
-  else if (u.latest) rows.push('<div>新版：没有（GitHub 上最新是 ' + esc(u.latest) + '，' + esc(u.checked || '') + ' 查的）</div>');
-  if (!i.folder || (!i.installed && !i.own)) rows.push('<div><button class="primary" onclick="simDownload()">下载 PCRCalculator 的模拟程序</button></div>');
-  rows.push('<div class="keyrow"><input id="simfolder" placeholder="或者填你自己装好的 PCRCalculator 文件夹" value="' + esc(i.own ? i.folder : '') + '"><button onclick="simFolder()">用这个</button></div>');
-  rows.push('<div><button onclick="simRestart()">重新启动模拟程序</button></div>');
-  rows.push('<div>它自己下载的游戏数据和资源放在：' + esc(i.cache_dir) + '</div>');
-  if (i.error) rows.push('<div class="warn">上一次出错：' + esc(i.error) + '</div>');
-  rows.push('<h4>账号数据</h4>');
-  rows.push(a ? '<div>' + a.units + ' 个角色（' + esc(a.source) + '，' + esc(a.updated) + '）；阿尔法强化 ' + a.alpha + ' 个节点（扫描时问的）</div>'
-              : '<div class="warn">还没有：点下面「其他」里的「扫描角色和练度」。</div>');
-  rows.push('<div class="fine">战斗模拟由 PCRCalculator 提供（' + esc(i.source) + '，许可证 ' + esc(i.license_name) + '）。新龙娘pcr 只通过它的接口调用，不改它的程序。</div>');
-  $('simbody').innerHTML = rows.join('');
+  try {
+    simInfo = await api('/api/sim');
+    $('simfolder').value = simInfo.own ? simInfo.folder : '';
+    updateSimControls();
+  } catch {
+    $('simmessage').textContent = '读取模拟设置失败。';
+  }
 }
-async function simDownload(sync){
+async function simDownload(){
+  const sync = !!simBrief?.newer;
   const r = await api('/api/sim/release');
   if (!r.ok){ await tellBox((r.msg || '查不到发布页') + '\n\n连上网以后，点状态下面「模拟」那一行再试。'); return; }
   const have = (simBrief && simBrief.have) || '';
@@ -422,11 +429,362 @@ async function simDownload(sync){
   if (!await askBox(text)) return;
   const x = await api(sync ? '/api/sim/sync' : '/api/sim/download', {});
   if (!x.ok && x.msg) await tellBox(x.msg);
-  simRefresh();
+  if (x.ok) poll();
 }
-function simSync(){ return simDownload(true); }
-async function simFolder(){ const r = await api('/api/sim/folder', {path: $('simfolder').value}); if (r.msg) await tellBox(r.msg); loadSim(); }
-async function simRestart(){ const r = await api('/api/sim/restart', {}); if (!r.ok && r.msg) await tellBox(r.msg); simRefresh(); }
+async function simFolder(clear = false){
+  const path = clear ? '' : $('simfolder').value.trim();
+  if (!clear && !path){ $('simmessage').textContent = '请填写本地路径。'; return; }
+  try {
+    const r = await api('/api/sim/folder', {path});
+    $('simmessage').textContent = r.msg || '已保存，正在启动模拟程序。';
+    if (r.ok){ await loadSim(); poll(); }
+  } catch { $('simmessage').textContent = '保存模拟设置失败。'; }
+}
+async function simBrowse(){
+  const button = $('simbrowse'), input = $('simfolder'), status = $('simmessage');
+  button.disabled = true;
+  status.textContent = '请在目录选择窗口中选择 PCRCalculator 安装目录。';
+  try {
+    const result = await api('/api/sim/browse', {path: input.value});
+    status.textContent = result.ok ? (result.folder ? '已选择目录。点「使用路径」生效。' : '') : result.msg;
+    if (result.ok && result.folder) input.value = result.folder;
+  } catch { status.textContent = '目录选择失败，请重试。'; }
+  finally { button.disabled = false; }
+}
+async function simRestart(){
+  const r = await api('/api/sim/restart', {});
+  $('simmessage').textContent = r.ok ? '正在重启模拟程序。' : r.msg;
+  poll();
+}
+
+let accountEditor = null;
+const basicTraining = [
+  ['level', '等级', 1, 999], ['rank', '品级 / Rank', 1, 99], ['rarity', '星级', 1, 6],
+  ['love', '好感度', 0, 12], ['uniqueEqLv', '专武 1（0 未装备）', 0, 999], ['uniqueEq2Lv', '专武 2（-1 未装备）', -1, 5],
+];
+const talentNames = ['', '火', '水', '风', '光', '暗'];
+const skillNames = ['UB', '技能 1', '技能 2', 'EX 技能'];
+const defaultTraining = () => ({level: 1, rank: 1, rarity: 3, love: 0, uniqueEqLv: 0, uniqueEq2Lv: -1,
+  equipLevel: Array(6).fill(-1), skillLevel: Array(4).fill(1)});
+
+async function openAccount(){
+  if ($('account-editor').open) return;
+  try {
+    const data = await api('/api/account');
+    if (!data.ok){ await tellBox(data.msg); return; }
+    accountEditor = {...data, byId: new Map(data.rows.map(row => [row.id, row])), changed: new Map(), busy: false};
+    $('account-search').value = '';
+    $('account-element').value = '';
+    setRosterFilter('all');
+    $('account-filter').querySelector('[value="training"]').disabled = !data.limits?.level;
+    showRoster();
+    $('account-editor').showModal();
+    $('account-search').focus();
+  } catch { await tellBox('读取角色与练度失败。'); }
+}
+function closeAccount(){
+  if (accountEditor.busy) return;
+  if ((accountEditor.changed.size || !$('account-training').hidden) && !window.confirm('放弃本次未保存的编辑？')) return;
+  $('account-editor').close();
+}
+$('account-editor').addEventListener('cancel', e => { e.preventDefault(); closeAccount(); });
+$('account-search').addEventListener('input', drawRoster);
+$('account-element').addEventListener('change', drawRoster);
+$('account-filter').addEventListener('click', e => {
+  const button = e.target.closest('button');
+  if (button && !button.disabled){ setRosterFilter(button.value); drawRoster(); }
+});
+
+function setRosterFilter(filter){
+  accountEditor.filter = filter;
+  for (const button of $('account-filter').querySelectorAll('button')) button.setAttribute('aria-pressed', String(button.value === filter));
+}
+
+function currentTraining(row){
+  return accountEditor.changed.has(row.id) ? accountEditor.changed.get(row.id) : row.training;
+}
+function setTraining(row, build){
+  if (JSON.stringify(build) === JSON.stringify(row.training)) accountEditor.changed.delete(row.id);
+  else accountEditor.changed.set(row.id, build);
+}
+function matchingRows(){
+  const query = $('account-search').value.trim().toLowerCase();
+  const element = $('account-element').value;
+  return accountEditor.rows.filter(row => (String(row.id).includes(query) || row.name.toLowerCase().includes(query)) &&
+    (element === '' || row.talent === Number(element)) &&
+    matchesTrainingFilter(row, currentTraining(row)));
+}
+function matchesTrainingFilter(row, build){
+  const {filter, limits} = accountEditor;
+  if (filter === 'owned') return !!build;
+  if (filter === 'unowned') return !build;
+  if (filter === 'unique') return !!build && ((row.ue1 && build.uniqueEqLv <= 0) || (row.ue2 && build.uniqueEq2Lv < 0));
+  if (filter !== 'training') return true;
+  if (!build || !limits?.level || row.maxRank == null) return false;
+  return build.level < limits.level || build.rank < row.maxRank || build.rarity < (row.six ? 6 : 5) ||
+    build.love < (row.six ? 12 : 8) || build.skillLevel.some(v => v < limits.level) ||
+    (row.ue1 && build.uniqueEqLv < limits.uniqueEqLv) || (row.ue2 && build.uniqueEq2Lv < limits.uniqueEq2Lv) ||
+    (build.rank === row.maxRank && row.maxGear?.some((v, i) => build.equipLevel[i] < v));
+}
+function drawRoster(){
+  const list = $('account-list'), top = list.scrollTop;
+  const rows = matchingRows();
+  list.innerHTML = rows.map(row => {
+    const build = currentTraining(row);
+    const summary = [talentNames[row.talent], build ? `Lv.${build.level} · R${build.rank} · ${build.rarity}★` : ''].filter(Boolean).join(' · ');
+    return `<div class="account-row"><label><input type="checkbox" ${build ? 'checked' : ''} onchange="toggleOwned(${row.id},this.checked)">
+      <span>${esc(row.name)}<small>${esc(summary)}</small></span></label>
+      <button type="button" ${build ? '' : 'disabled'} onclick="editTraining(${row.id})" aria-label="编辑${esc(row.name)}练度">编辑</button></div>`;
+  }).join('') || '<p class="note">没有符合条件的角色。</p>';
+  list.scrollTop = top;
+  const count = accountEditor.rows.filter(currentTraining).length;
+  $('account-count').textContent = `自有 ${count} 人`;
+  $('account-save').disabled = !accountEditor.changed.size || accountEditor.busy;
+}
+function toggleOwned(id, checked){
+  const row = accountEditor.byId.get(id);
+  setTraining(row, checked ? (row.training || defaultTraining()) : null);
+  drawRoster();
+}
+function selectMatching(){
+  for (const row of matchingRows()) if (!currentTraining(row)) setTraining(row, defaultTraining());
+  drawRoster();
+}
+function showRoster(message){
+  $('account-title').textContent = '角色与练度';
+  $('account-overview').hidden = false;
+  $('account-training').hidden = true;
+  $('account-save').hidden = false;
+  $('account-message').textContent = message || (accountEditor.catalog ? '' : '角色目录尚未就绪。选好 PCRCalculator 并加载国服数据后，可在这里添加角色。');
+  drawRoster();
+}
+function trainingInput([key, label, min, max], value, disabled = false, required = false){
+  return `<label>${label}<input type="number" name="${key}" min="${min}" max="${max}" step="1" value="${value ?? ''}"
+    ${disabled ? 'disabled' : ''} ${required && !disabled ? 'required' : ''}></label>`;
+}
+function editTraining(id){
+  const row = accountEditor.byId.get(id), build = row ? currentTraining(row) : null;
+  const bulk = id === null;
+  const count = accountEditor.rows.filter(currentTraining).length;
+  if (bulk && !count){ $('account-message').textContent = '请先勾选自有角色。'; return; }
+  if (!bulk && !build) return;
+  $('account-overview').hidden = true;
+  $('account-save').hidden = true;
+  $('account-message').textContent = '';
+  $('account-title').textContent = bulk ? `批量设置 · ${count} 人` : row.name;
+  const form = $('account-training');
+  const limits = accountEditor.limits || {};
+  const basic = basicTraining.map(spec => {
+    const [key, label, min, max] = spec;
+    const currentMax = (key === 'rank' ? row?.maxRank : null) ?? limits[key] ?? max;
+    const cap = Math.max(key === 'rarity' && row && !row.six ? 5 : currentMax, build?.[key] ?? min);
+    const disabled = (key === 'uniqueEqLv' && row?.ue1 === false) || (key === 'uniqueEq2Lv' && row?.ue2 === false);
+    return trainingInput([key, label, min, cap], build?.[key], disabled, !bulk);
+  });
+  const details = bulk
+    ? `${trainingInput(['equip', '装备强化（-1 未装备）', -1, 5])}<label class="account-check"><input type="checkbox" name="matchSkills" checked>技能等级随角色等级</label>`
+    : `<fieldset><legend>技能等级</legend><div class="training-grid">${skillNames.map((name, i) => trainingInput(['skill' + i, name, 1, 999], build.skillLevel[i], false, true)).join('')}</div></fieldset>
+       <fieldset><legend>普通装备（-1 未装备，0～5 强化星）</legend><div class="training-grid">${build.equipLevel.map((value, i) => trainingInput(['equip' + i, '槽 ' + (i + 1), -1, 5], value, false, true)).join('')}</div></fieldset>`;
+  form.innerHTML = `${bulk ? `<p class="note">填写的项目应用到所有自有角色，留空保留原值。</p>
+    <div class="account-actions"><button type="button" onclick="fillMaxTraining()" ${limits.level && limits.rank ? '' : 'disabled'}>填入当前版本满练</button>
+    <small>${limits.level ? '国服 ' + esc(accountEditor.version) : '等待 PCRCalculator 加载版本资料'}</small></div>` : ''}
+    <div class="training-grid">${basic.join('')}${bulk ? details : ''}</div>
+    ${bulk ? `<fieldset><legend>应用装备强化的槽位</legend><div class="account-actions">${Array.from({length: 6}, (_, i) =>
+      `<label><input type="checkbox" name="gearSlot" value="${i}" checked>${i + 1}</label>`).join('')}</div></fieldset>` : details}
+    <div class="account-actions"><button type="button" onclick="showRoster()">返回</button>
+    <button type="submit" class="primary">${bulk ? '应用到所有自有角色' : '应用到此角色'}</button></div>`;
+  form.onsubmit = e => { e.preventDefault(); applyTraining(row, new FormData(form)); };
+  form.dataset.maxTemplate = '';
+  form.hidden = false;
+  form.scrollTop = 0;
+  form.elements.level.focus({preventScroll: true});
+}
+function fillMaxTraining(){
+  const limits = accountEditor.limits, form = $('account-training');
+  if (!limits.level || !limits.rank) return;
+  for (const [key, value] of Object.entries({...limits, rarity: 6, love: 12})){
+    if (form.elements.namedItem(key)) form.elements[key].value = value;
+  }
+  form.elements.matchSkills.checked = true;
+  form.querySelectorAll('[name="gearSlot"]').forEach(input => { input.checked = true; });
+  form.dataset.maxTemplate = '1';
+  $('account-message').textContent = '已填入当前版本上限。应用时会按角色适配星级、好感、专武和可用装备槽。';
+}
+function applyTraining(row, values){
+  const selected = row ? [row] : accountEditor.rows.filter(currentTraining);
+  const bulk = !row;
+  const maxTemplate = bulk && $('account-training').dataset.maxTemplate === '1';
+  const gearSlots = new Set(values.getAll('gearSlot').map(Number));
+  const draft = [];
+  for (const unit of selected){
+    const build = {...currentTraining(unit)};
+    for (const [key] of basicTraining){
+      const value = values.get(key);
+      if (value === null || value === '') continue;
+      if ((key === 'uniqueEqLv' && !unit.ue1) || (key === 'uniqueEq2Lv' && !unit.ue2)) continue;
+      build[key] = bulk && key === 'rarity' && !unit.six ? Math.min(5, Number(value)) : Number(value);
+    }
+    if (bulk){
+      if (unit.maxRank && values.get('rank')) build.rank = Math.min(build.rank, unit.maxRank);
+      if (maxTemplate && values.get('love') && !unit.six) build.love = Math.min(build.love, 8);
+      if (values.get('equip') !== '') build.equipLevel = build.equipLevel.map((value, i) => gearSlots.has(i) ? Number(values.get('equip')) : value);
+      if (unit.maxGear && build.rank === unit.maxRank){
+        const changedRank = currentTraining(unit).rank !== build.rank;
+        build.equipLevel = build.equipLevel.map((value, i) => (values.get('equip') !== '' && gearSlots.has(i)) || changedRank
+          ? Math.min(value, unit.maxGear[i]) : value);
+      }
+      if (values.has('matchSkills') && values.get('level') !== '') build.skillLevel = Array(4).fill(build.level);
+    } else {
+      build.equipLevel = Array.from({length: 6}, (_, i) => Number(values.get('equip' + i)));
+      build.skillLevel = Array.from({length: 4}, (_, i) => Number(values.get('skill' + i)));
+    }
+    if (build.skillLevel.some(level => level > build.level)){
+      $('account-message').textContent = `${unit.name}的技能等级不能高于角色等级。`;
+      return;
+    }
+    draft.push([unit, build]);
+  }
+  for (const [unit, build] of draft) setTraining(unit, build);
+  showRoster(`已应用到 ${draft.length} 个角色。点击「保存账号」写入练度。`);
+}
+async function saveAccount(){
+  if (!accountEditor.changed.size || accountEditor.busy) return;
+  accountEditor.busy = true;
+  $('account-save').disabled = true;
+  try {
+    const {revision, version, changed} = accountEditor;
+    const r = await api('/api/account', {revision, version, changes: Object.fromEntries(changed)});
+    if (!r.ok){ $('account-message').textContent = r.msg; return; }
+    $('account-editor').close();
+    await tellBox(r.msg);
+  } catch { $('account-message').textContent = '保存账号失败，请重试。'; }
+  finally { accountEditor.busy = false; $('account-save').disabled = !accountEditor.changed.size; }
+}
+
+let enhancements = null;
+async function openEnhancements(){
+  if ($('enhancement-editor').open) return;
+  try {
+    const data = await api('/api/enhancements');
+    if (!data.ok){ await tellBox(data.msg); return; }
+    enhancements = {...data, edits: {}, busy: false};
+    drawEnhancements();
+    $('enhancement-message').textContent = '';
+    $('enhancement-editor').showModal();
+  } catch { await tellBox('读取账号强化失败。'); }
+}
+function closeEnhancements(){
+  if (enhancements.busy) return;
+  if (Object.keys(enhancements.edits).length && !window.confirm('放弃未保存的账号强化？')) return;
+  $('enhancement-editor').close();
+}
+$('enhancement-editor').addEventListener('cancel', e => { e.preventDefault(); closeEnhancements(); });
+
+function boostInput(name, caption, max, value = '', min = 0){
+  return trainingInput([name, caption, min, max], value);
+}
+function drawEnhancements(){
+  const d = enhancements;
+  $('enhancement-form').innerHTML = `<p class="note">国服 ${esc(d.version)}</p>
+    <fieldset><legend>属性等级</legend><div class="training-grid">${d.attributes.map(a => boostInput('attr' + a.id, a.name, Math.max(d.attributeMax, a.level), a.level)).join('')}</div></fieldset>
+    <fieldset><legend>属性技能和大师技能</legend><div class="training-grid">
+      ${boostInput('pages', '属性技能已点满页数', d.pages, d.completedPages)}
+      ${boostInput('masters', '大师技能已点满个数', d.masters, d.masterCount)}
+    </div>${d.pages ? `<details class="boost-details"><summary>逐节点调整属性技能</summary>
+      <label>页 <select id="boost-page">${Array.from({length: d.pages}, (_, i) => `<option value="${i + 1}">${i + 1}</option>`).join('')}</select></label>
+      <div id="boost-nodes" class="training-grid boost-nodes"></div></details>` : ''}</fieldset>
+    <fieldset><legend>职能精通</legend><div class="training-grid">
+      ${boostInput('roleLevel', '统一槽位等级', Math.max(0, ...d.roles.flatMap(r => r.slots.map(s => s.limits[0]))))}
+      ${boostInput('roleStars', '统一强化星数', Math.max(0, ...d.roles.flatMap(r => r.slots.map(s => s.limits[1]))))}</div>
+      <div class="account-actions"><button type="button" onclick="fillMastery()" ${d.roles.length ? '' : 'disabled'}>应用到全部槽位</button></div>
+      ${d.roles.map(r => `<details class="boost-details"><summary>${esc(r.name)}</summary><div class="training-grid">${r.slots.map(s =>
+        boostInput('slotLevel' + s.id, '槽 ' + s.label + ' 等级', Math.max(s.limits[0], s.value[0]), s.value[0]) +
+        boostInput('slotStars' + s.id, '槽 ' + s.label + ' 强化', Math.max(s.limits[1], s.value[1]), s.value[1])).join('')}</div></details>`).join('')}
+    </fieldset>
+    <fieldset><legend>黎明界阿尔法强化</legend><details class="boost-details"><summary>选择已解锁的节点</summary>
+      <div class="account-actions"><button type="button" onclick="selectAlpha(true)">全选</button><button type="button" onclick="selectAlpha(false)">清空</button></div>
+      <div class="training-grid boost-nodes">${d.alpha.map(n => `<label><input type="checkbox" name="alpha" value="${n.id}" ${n.active ? 'checked' : ''}>${esc(n.label)}</label>`).join('')}</div>
+    </details></fieldset>
+    <div class="account-actions"><button id="enhancement-save" class="primary" type="submit">保存强化</button></div>`;
+  $('enhancement-form').oninput = updateBoostDraft;
+  if ($('boost-page')){
+    $('boost-page').onchange = drawBoostNodes;
+    drawBoostNodes();
+  }
+}
+function drawBoostNodes(){
+  const d = enhancements;
+  const page = Number($('boost-page').value);
+  $('boost-nodes').innerHTML = d.talentNodes.filter(n => n.page === page).map(n => {
+    const baseline = d.edits.pages === undefined ? n.level : n.page <= d.edits.pages ? n.max : 0;
+    return boostInput('node' + n.id, '节点 ' + n.id, n.max, d.edits.talentNodes?.[n.id] ?? baseline);
+  }).join('');
+}
+function updateBoostDraft(event){
+  const {name, value} = event.target;
+  const d = enhancements, form = $('enhancement-form'), edits = d.edits;
+  if (name === 'alpha'){
+    edits.alpha = new FormData(form).getAll('alpha').map(Number);
+    return;
+  }
+  if (name === 'pages' || name === 'masters'){
+    if (value === '') delete edits[name];
+    else edits[name] = Number(value);
+    if (name === 'pages' && $('boost-page')) drawBoostNodes();
+    return;
+  }
+  const attribute = /^attr(\d+)$/.exec(name);
+  const node = /^node(\d+)$/.exec(name);
+  const slot = /^slot(?:Level|Stars)(\d+)$/.exec(name);
+  if (attribute) (edits.attributes ??= {})[attribute[1]] = value === '' ? null : Number(value);
+  if (node) (edits.talentNodes ??= {})[node[1]] = value === '' ? null : Number(value);
+  if (slot){
+    const id = slot[1];
+    (edits.roles ??= {})[id] = ['slotLevel', 'slotStars'].map(prefix => {
+      const v = form.elements[prefix + id].value;
+      return v === '' ? null : Number(v);
+    });
+  }
+}
+function fillMastery(){
+  const form = $('enhancement-form');
+  const level = form.elements.roleLevel, stars = form.elements.roleStars;
+  if (!level.reportValidity() || !stars.reportValidity() || level.value === '' || stars.value === ''){
+    $('enhancement-message').textContent = '请填写槽位等级和强化星数。';
+    return;
+  }
+  if (Number(level.value) === 0 && Number(stars.value) > 0){
+    $('enhancement-message').textContent = '未解锁的槽位强化须为 0。';
+    return;
+  }
+  const roles = enhancements.edits.roles ??= {};
+  for (const slot of enhancements.roles.flatMap(r => r.slots)){
+    const values = [Math.min(+level.value, slot.limits[0]), Math.min(+stars.value, slot.limits[1])];
+    roles[slot.id] = values;
+    form.elements['slotLevel' + slot.id].value = values[0];
+    form.elements['slotStars' + slot.id].value = values[1];
+  }
+  $('enhancement-message').textContent = '已填写全部职能槽位，保存后生效。';
+}
+function selectAlpha(on){
+  const inputs = Array.from($('enhancement-form').querySelectorAll('[name="alpha"]'));
+  for (const input of inputs) input.checked = on;
+  enhancements.edits.alpha = on ? inputs.map(input => Number(input.value)) : [];
+}
+async function saveEnhancements(event){
+  event.preventDefault();
+  const d = enhancements;
+  if (d.busy) return;
+  if (!Object.keys(d.edits).length){ $('enhancement-editor').close(); return; }
+  d.busy = $('enhancement-save').disabled = true;
+  try {
+    const r = await api('/api/enhancements', {revision: d.revision, version: d.version, changes: d.edits});
+    if (!r.ok){ $('enhancement-message').textContent = r.msg; return; }
+    $('enhancement-editor').close();
+    await tellBox(r.msg);
+  } catch { $('enhancement-message').textContent = '保存账号强化失败，请重试。'; }
+  finally { d.busy = $('enhancement-save').disabled = false; }
+}
 
 // ---- 每隔一会儿问后台一次 ----
 async function poll(){
@@ -455,7 +813,6 @@ async function poll(){
   drawSimLine(s.sim);
   if (s.restart){ restartNow(); return; }
   if (!!s.first !== firstRun){ firstRun = !!s.first; drawFirst(); }
-  if ($('simcard').open && s.sim && (s.sim.job || s.sim.state !== (simInfo || {}).state)) loadSim();
   if (wasRunning && !running) loadStats();
   wasRunning = running;
   setButtons();
@@ -464,10 +821,9 @@ window.addEventListener('pagehide', () => { if (!gone) navigator.sendBeacon('/ap
 (async () => {
   const u = '/logo.png?t=' + encodeURIComponent(T);
   $('logo').src = u;
-  const l = document.createElement('link'); l.rel = 'icon'; l.type = 'image/png'; l.href = u; document.head.appendChild(l);
   try { if (localStorage.getItem('xlnpcr_detail') === '1') detail(true); } catch (e) {}
   menu = await api('/api/menu');
   firstRun = !!menu.first_run;
-  drawFirst(); drawHero(); drawLists(); loadStats(); drawSimLine(menu.sim); poll(); setInterval(poll, 450);
+  drawFirst(); drawHero(); drawOpening(); drawLists(); loadStats(); drawSimLine(menu.sim); poll(); setInterval(poll, 450);
   startupPopups();
 })();

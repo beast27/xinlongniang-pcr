@@ -1,7 +1,7 @@
 """项目路径与运行环境目录。
 
 项目本体放在用户指定的文件夹（路径里有中文）。界面记住的选择、临时文件放在纯英文目录
-（Windows 上是 %LOCALAPPDATA%\\xinlongniang-pcr），绕开第三方库对中文路径的各种坑，也不和龙娘pcr、龙娘pcr2 的混在一起。
+（Windows 上是 %LOCALAPPDATA%\\xinlongniang-pcr-beast27），和原版分开。
 """
 from __future__ import annotations
 
@@ -10,18 +10,16 @@ import time
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-RUNTIME_NAME = "xinlongniang-pcr"
+RUNTIME_NAME = "xinlongniang-pcr-beast27"
 
 
 def runtime_dir() -> Path:
     """纯英文的目录（界面记住的选择、临时文件）。"""
-    env = os.environ.get("LNPCR_RUNTIME")
-    if env:
-        p = Path(env)
-    elif os.environ.get("LOCALAPPDATA"):
-        p = Path(os.environ["LOCALAPPDATA"]) / RUNTIME_NAME
-    else:  # 非 Windows（只在开发自测时用到）
-        p = Path.home() / ".cache" / RUNTIME_NAME
+    base = Path(os.environ["LOCALAPPDATA"]) if os.environ.get("LOCALAPPDATA") else Path.home() / ".cache"
+    override = os.environ.get("LNPCR_RUNTIME")
+    p = Path(override) if override else base / RUNTIME_NAME
+    if p == base / "xinlongniang-pcr":  # 随源码附带的原版启动器会传入旧的默认目录
+        p = base / RUNTIME_NAME
     p.mkdir(parents=True, exist_ok=True)
     return p
 
