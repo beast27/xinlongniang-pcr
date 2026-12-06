@@ -37,6 +37,7 @@ SORT_TAPS = 3
 IME_TAPS = 2
 EMPTY_WAITS = 3
 WIPE_WAITS = 6              # 翻队伍页签：点了以后最多等这么多眼
+KEEP_LOOKS = 2              # 普通战斗不换队时，给五人队的成员栏留出渲染时间
 
 
 @dataclass
@@ -66,6 +67,9 @@ class Edit:
     full_tabs: set[str] = field(default_factory=set)
     empty_waits: int = 0
     added: int = 0
+    keep_checked: bool = False
+    keep_scan: bool = False
+    keep_looks: int = 0
 
 
 def _edit(ctx: Ctx, boss_tab: int) -> tuple[Edit, bool]:
@@ -141,6 +145,8 @@ def on_team(ctx: Ctx, seen: Seen) -> None:
         ed, fresh = _edit(ctx, ts.boss_tab)
         if fresh:
             ts = ctx.eyes.team(seen.img)         # 重新取刚重置后的卡片编号
+        if not ed.keep_checked and not _check_keep(ctx, ts, ed):
+            return None
         n_teams = _teams_wanted(ctx)
         fill = ts.boss_tab == 0 or n_teams is None or ts.boss_tab <= n_teams
         if ed.phase == "clear" and not _clear_members(ctx, seen, ts, ed, fill):
@@ -156,6 +162,9 @@ def on_team(ctx: Ctx, seen: Seen) -> None:
         if ctx.services.get("team_reopens", 0) >= MAX_REOPENS:
             halt(ctx, seen, "team_retry_exhausted", f"重新进入编组后仍未恢复：{error}。保留当前局")
         ctx.services["team_reopens"] = 1
+        if s.fight.kept:
+            s.fight.teams, s.fight.kept = [], False
+            s.team_now = None
         ctx.services["team_reopen"] = {"tab": None, "taps": 0, "at": 0.0}
         ctx.log.shot(seen.img, "team_retry", png=True)
         ctx.log.event("team_reopen", reason=str(error), tab=ts.boss_tab)
@@ -323,6 +332,48 @@ def _scan(ctx: Ctx, seen: Seen, ts: TeamScreen, ed: Edit) -> bool:
     return True
 
 
+# ---------------------------------------------------------------- 普通战斗不换队
+def _hands(ctx: Ctx) -> int:
+    return len(getattr(getattr(ctx.r, "hands", None), "waits", None) or []) + len(getattr(ctx.r, "hand_asks", None) or [])
+
+
+def _check_keep(ctx: Ctx, ts: TeamScreen, ed: Edit) -> bool:
+    f = ctx.state.fight
+    if (not ctx.opts.keep_team or ts.boss_tab or f.kind != "normal" or f.attempt or f.lost or f.teams
+            or ctx.services.get("team_reopens")):
+        ed.keep_checked = True
+        return True
+    members = sum(m is not None for m in ts.members)
+    if members < 5 and ed.keep_looks < KEEP_LOOKS:
+        ed.keep_looks += 1
+        ctx.r.pause(0.4)
+        return False
+    ed.keep_checked = True
+    if members != 5:
+        ctx.log.event("team_keep", result="short", members=members)
+        return True
+    read = [u for u in ts.member_units if u is not None]
+    known = ctx.state.team_now
+    if len(set(read)) == 5:
+        _keep_lineup(ctx, ed, read, "成员栏")
+    elif known and len(known) == 5 and set(read).issubset(known) and ctx.state.team_now_hands == _hands(ctx):
+        _keep_lineup(ctx, ed, known, "上一场的单队编组")
+    else:
+        ed.keep_scan = True
+    return True
+
+
+def _keep_lineup(ctx: Ctx, ed: Edit, units: list[int], source: str) -> None:
+    s, f = ctx.state, ctx.state.fight
+    f.teams, f.predicted, f.sims, f.kept = [list(units)], {}, None, True
+    f.reason = f"普通战斗不换队（{source}）"
+    ed.phase = "done"
+    ed.changed = bool(ctx.opts.equip and s.ex_moved)
+    ctx.log.say(f"      普通战斗沿用五人队伍：{names(ctx, units)}。"
+                + ("先补装特别装备，再开打。" if ed.changed else "直接开打。"))
+    ctx.log.event("team_keep", result="kept", source=source, team=units, area=s.area, reequip=ed.changed)
+
+
 # ---------------------------------------------------------------- 问判断模块
 def _plan(ctx: Ctx, seen: Seen, ts: TeamScreen, ed: Edit) -> None:
     """名单看全了：记下这一局现在有哪些人，问判断模块派谁（一场战斗的一次尝试只问一次），排出要点哪些卡。"""
@@ -337,6 +388,17 @@ def _plan(ctx: Ctx, seen: Seen, ts: TeamScreen, ed: Edit) -> None:
     if ed.boss_tab <= 1:                         # 名单以这里看到的为准（首领战第 2、3 队的名单和第 1 队是同一份）
         s.roster, s.unknown_joins = sorted(units), unknown
         s.borrowed = sorted(set(lent) - set(own))
+    if ed.keep_scan and not f.teams:
+        ed.keep_scan = False
+        by_card = {cid: uid for _tab, _k, cid, uid in ed.pool if uid is not None}
+        selected = [by_card[cid] for cid in sorted(ed.selected - ed.busy) if cid in by_card]
+        verified = {uid for uid in ts.member_units if uid is not None}
+        if (sum(m is not None for m in ts.members) == 5 and len(ed.selected - ed.busy) == len(set(selected)) == 5
+                and verified.issubset(selected)):
+            _keep_lineup(ctx, ed, selected, "名单勾选")
+            return
+        ctx.log.say("      看不全队里的五名角色，这一场照常编队。")
+        ctx.log.event("team_keep", result="unknown", selected=len(selected))
     if not f.teams:
         if not s.roster:
             raise EditStuck("未能读出编组名单")
@@ -631,7 +693,8 @@ def _finish(ctx: Ctx, seen: Seen, ts: TeamScreen, ed: Edit, fill: bool) -> None:
             raise EditStuck("成员栏与目标阵容不一致")
     back = ed.boss_tab > 0 and ctx.opts.equip and (_teams_wanted(ctx) or 0) > 1   # 几队接力：编队 1→2→3，EX 倒着装 3→2→1（后装的会拿走前面队伍身上的 EX，队伍 1 最后装、装备最好）
     if fill and ed.changed and not ed.equipped and ctx.opts.equip and not back:
-        tap_key(ctx, seen, "team.equip", "特别装备（队伍换过人，重新自动装备一次）")
+        why = "首领编队用过特别装备" if f.kept else "队伍换过人"
+        tap_key(ctx, seen, "team.equip", f"特别装备（{why}，重新自动装备一次）")
         return
     if back and fill and ed.changed and members:
         eb = ctx.services.get("equip_back")
@@ -665,6 +728,10 @@ def _start_battle(ctx: Ctx, seen: Seen, boss_tab: int, members: int) -> None:
         return
     label = f"战斗开始（首领战，队伍 3：{members} 人）" if boss_tab else f"战斗开始（{members} 人）"
     if ctx.r.tap(seen, BOX["team.start"], label) != "changed":
+        if not boss_tab and ctx.opts.keep_team:
+            units = f.teams[0] if f.teams else []
+            ctx.state.team_now = list(units) if len(units) == members == 5 else None
+            ctx.state.team_now_hands = _hands(ctx)
         f.started = time.time()
         reset(ctx)
         ctx.r.wait_leave(seen.page)
@@ -750,22 +817,21 @@ def on_equip(ctx: Ctx, seen: Seen) -> None:
         ctx.services.pop("auto_equipped", None)
         if ed is not None:
             ed.equipped = True
+        if ctx.opts.keep_team:
+            boss = (ed is not None and ed.boss_tab > 0) or ctx.services.get("equip_back") is not None
+            if lit or not boss:
+                ctx.state.ex_moved = boss
 
 
 def on_autoequip(ctx: Ctx, seen: Seen) -> None:
-    """「自动特别装备设定」：每次运行第一次见到时核对四个优先属性值和那个勾（2026-12-02 14:19 用户定），不对就停，不自己改。"""
+    """按游戏内选择确认自动装备设定。每次运行首次见到时记录玩家选项。"""
     if not ctx.services.get("autoequip_checked"):
-        if not ocr.available():
-            halt(ctx, seen, "autoequip_noocr", "读字的组件没装好，核对不了「自动特别装备设定」，停下（不勾「编完队自动装备特别装备」就不会走到这里）")
-        norm = to_norm(seen.img)
-        items = [(str(t), tuple(int(v) for v in b), float(sc)) for t, b, sc in ocr.read_items(norm) if float(sc) >= 0.5]
-        why = EXS.autoequip_problem(norm, items)
-        if why:
-            halt(ctx, seen, "autoequip_settings", f"「自动特别装备设定」不是工具要的样子：{why}。请在这个框里把四个优先属性值都选「稀有度」、"
-                 "勾上「选择其他角色装备中的特别装备」，点「确认」以后再点「接着打」")
         ctx.services["autoequip_checked"] = True
-        ctx.log.say("      核对过「自动特别装备设定」：四个优先属性值都是「稀有度」，勾着「选择其他角色装备中的特别装备」。")
-        ctx.log.event("autoequip_settings", ok=True)
+        norm = to_norm(seen.img)
+        items = [(str(t), tuple(int(v) for v in b), float(sc)) for t, b, sc in ocr.read_items(norm) if float(sc) >= 0.5] if ocr.available() else []
+        settings = EXS.autoequip_settings(norm, items)
+        ctx.log.say(f"      按游戏内选择自动装备：{EXS.describe_autoequip(settings)}。")
+        ctx.log.event("autoequip_settings", **settings)
     if tap_key(ctx, seen, "autoequip.ok", "确认（自动装备）") != "changed":
         ctx.services["auto_equipped"] = True
 

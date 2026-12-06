@@ -15,15 +15,16 @@ from longniang_pcr import config, paths
 from longniang_pcr.account.store import Account
 from longniang_pcr.sim import install
 from longniang_pcr.sim.server import find_exe
-from longniang_pcr.sim.simulator import OFF, PREPARING, READY, SimDown, Simulator, cn_time_text
+from longniang_pcr.sim.simulator import OFF, PREPARING, READY, SimDown, Simulator, cache_dir, cn_time_text
 
 ACCOUNT = "data/account.json"
 
 
 class SimKeeper:
     def __init__(self, root: Path, note: Callable[[str], None] = print, busy: Callable[[], bool] = lambda: False,
-                 cfg_loader: Callable[[], dict] = config.load):
+                 cfg_loader: Callable[[], dict] = config.load, account_path: Callable[[], Path] | None = None):
         self.root, self._say, self.busy, self.cfg_loader = Path(root), note, busy, cfg_loader
+        self.account_path = account_path or (lambda: self.root / ACCOUNT)
         self.sim: Simulator | None = None
         self.lock = threading.RLock()
         self.phase = "还没启动"                    # 给界面看的一句话
@@ -116,7 +117,7 @@ class SimKeeper:
 
     def account(self) -> Account | None:
         try:
-            return Account.load(self.root / ACCOUNT)
+            return Account.load(self.account_path())
         except (OSError, ValueError, KeyError, TypeError):
             return None
 
@@ -207,7 +208,8 @@ class SimKeeper:
                 info = find_exe(folder)
                 if folder and info is None:
                     return False, "找不到 PCRCalculatorServer.exe。请填写安装目录、server 子目录或 exe 的完整路径。"
-                config.save_patch({"sim": {"server_dir": str(info.folder) if info else ""}})
+                local = install.import_server(info).folder.relative_to(paths.PROJECT_ROOT) if info else ""
+                config.save_patch({"sim": {"server_dir": str(local)}})
             except (OSError, ValueError, RuntimeError) as e:
                 return False, f"保存模拟程序路径失败：{e}"
             return self.restart()
@@ -403,15 +405,16 @@ class SimKeeper:
             return "热身好了"
         if self.warm_error:
             return f"热身没做完（{self.warm_error[:60]}），点开始时会接着热"
-        if not (self.root / ACCOUNT).is_file():
+        if not self.account_path().is_file():
             return "还没热身（先登记持有角色，再设置练度）"
         return "还没热身（点开始时会先热身）"
 
     def shared_warm(self, sim: Simulator) -> bool:
         """这个模拟程序是不是已经按现在的账号数据热身过（界面自己热的，或者跑迷宫的程序热的）。"""
         try:
+            account_path = self.account_path()
             stamp = (sim.state_file.stat().st_mtime_ns if sim.state_file.is_file() else 0,
-                     (self.root / ACCOUNT).stat().st_mtime_ns if (self.root / ACCOUNT).is_file() else 0, sim.status.port)
+                     account_path, account_path.stat().st_mtime_ns if account_path.is_file() else 0, sim.status.port)
         except OSError:
             return bool(sim.status.warm)
         if self._warm_seen and self._warm_seen[0] == stamp:
@@ -436,8 +439,7 @@ class SimKeeper:
         mem = sim.memory_mb() if sim is not None else None
         return dict(self.brief(), folder=where, own=bool((cfg.get("sim") or {}).get("server_dir")),
                     version=install.version_of(where), installed=bool(install.current()), memory_mb=mem,
-                    update=self.update, error=self.last_error, cache_dir=str((cfg.get("sim") or {}).get("persistent_data_path") or
-                                                                         paths.runtime_dir() / "pcrcalc_data"),
+                    update=self.update, error=self.last_error, cache_dir=str(cache_dir(cfg.get("sim") or {})),
                     account={"units": len(acc.units), "source": acc.source, "updated": acc.updated, "alpha": len(acc.alpha_nodes)}
                     if acc is not None else None,
                     source=install.SOURCE_URL, license_name=install.LICENSE_NAME)

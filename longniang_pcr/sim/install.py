@@ -1,7 +1,7 @@
 """PCRCalculator 的模拟程序：首次设置时下载、检查有没有新版、同步到新版、体检。
 
 - 下载：从它在 GitHub 的官方发布页（cc004/PCRCalculator）下 Windows 完整包（约 142 MB），只取出里面的 server 文件夹，
-  放进新龙娘pcr 自己的运行目录（%LOCALAPPDATA%\\xinlongniang-pcr\\pcrcalc\\versions\\<版本>）。下载前界面上写明来源、大小、
+  放进新龙娘pcr 自己的运行目录（runtime/pcrcalc/versions/<版本>）。下载前界面上写明来源、大小、
   它的许可证和源码地址，你同意了才下。下来的程序原样使用，不改、不重新打包。
 - 检查新版：每天最多问一次 GitHub。有新版只提示，你点「同步」才下载。
 - 同步：下到新文件夹，跑一遍体检，通过了才换过去；旧版留着，不通过就继续用旧版。
@@ -9,6 +9,7 @@
 """
 from __future__ import annotations
 
+from hashlib import sha256
 import json
 import re
 import shutil
@@ -76,18 +77,26 @@ def _write(path: Path, d: dict[str, Any]) -> None:
 # ---------------------------------------------------------------- 本机装了哪一份
 def current() -> dict[str, Any]:
     """首次设置下载的、正在用的那一份：{"tag", "server_dir"}；没有就是空的。"""
-    d = _read(home() / "current.json")
-    return d if d.get("server_dir") and Path(d["server_dir"]).is_dir() else {}
+    root = home()
+    d = _read(root / "current.json")
+    if not d.get("server_dir"):
+        return {}
+    folder = (root / d["server_dir"]).resolve()
+    if not folder.is_relative_to(root) or not folder.is_dir():
+        return {}
+    return dict(d, server_dir=str(folder))
 
 
 def set_current(tag: str, server_dir: Path) -> None:
-    _write(home() / "current.json", {"tag": tag, "server_dir": str(server_dir), "since": time.strftime("%Y-%m-%d %H:%M:%S")})
+    root = home()
+    _write(root / "current.json", {"tag": tag, "server_dir": str(server_dir.relative_to(root)),
+                                   "since": time.strftime("%Y-%m-%d %H:%M:%S")})
 
 
 def server_dir(cfg: dict[str, Any]) -> str:
     """模拟程序在哪：设置里写了就用设置的（你自己装好的那一份），没写就用首次设置下载的那一份。"""
     own = str((cfg.get("sim") or {}).get("server_dir") or "")
-    return own or str(current().get("server_dir") or "")
+    return str(paths.PROJECT_ROOT / own) if own else str(current().get("server_dir") or "")
 
 
 def version_of(folder: str | Path | None) -> str:
@@ -240,10 +249,37 @@ def has_rainbow(server: Path) -> bool:
         return False
 
 
-def reuse_local_resources(server: Path) -> None:
+def import_server(info):
+    """外部安装只作为导入来源，之后运行程序目录内的副本。"""
+    from longniang_pcr.sim.server import find_exe
+
+    if info.folder.is_relative_to(paths.PROJECT_ROOT):
+        return info
+    signature = sha256(f"{info.folder}|{info.identity}".encode()).hexdigest()[:16]
+    version = version_of(info.folder) or "local"
+    dest = home() / "imports" / version / signature / "server"
+    if copied := find_exe(dest):
+        return copied
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=dest.parent) as tmp:
+        stage = Path(tmp) / "server"
+        shutil.copytree(info.folder, stage)
+        reuse_local_resources(stage, info.folder)
+        try:
+            stage.rename(dest)
+        except FileExistsError:
+            if not find_exe(dest):
+                raise
+    copied = find_exe(dest)
+    if copied is None:
+        raise OSError("导入的模拟程序不完整")
+    return copied
+
+
+def reuse_local_resources(server: Path, source_server: Path | None = None) -> None:
     """补齐完整 Windows 发行包中只随客户端附带的初始化资源。"""
     assets = Path("StreamingAssets")
-    client = server.parent / "PCRGuildCalculator_Data" / assets
+    client = (source_server or server).parent / "PCRGuildCalculator_Data" / assets
     required = ((Path("Datas/rainbow.json"), RAINBOW_MIN), (Path("AB/all_battleunit_170301.unity3d"), 1))
     for rel, min_size in required:
         source, target = client / rel, server / "Data" / assets / rel

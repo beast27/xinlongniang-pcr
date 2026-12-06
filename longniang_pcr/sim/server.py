@@ -18,6 +18,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
+from longniang_pcr import paths
+
 EXE_NAMES = ("PCRCalculatorServer.exe", "PCRCalculatorServer")
 # 模拟程序日志里写着这次用的数据版本（日服角色、日服首领、国服）。有缓存时写「manifest version X loaded from cache」；
 # 第一次启动、数据要现下时写的是「asset manager load cache failed for manifest version X」（接着下载）。两种都认。
@@ -101,7 +103,7 @@ class Server:
         return f"http://{self.host}:{self.port}"
 
     def start(self) -> None:
-        env = dict(os.environ)
+        env = paths.portable_env()
         if self.version_data:
             env["PCRCALC_VERSION_DATA"] = json.dumps(self.version_data, separators=(",", ":"))
         if self.persistent_path:
@@ -112,7 +114,8 @@ class Server:
         cmd = list(self.info.cmd or [str(self.info.exe)]) + ["--server", "--host", self.host, "--port", str(self.port)]
         flags = 0x08000000 if os.name == "nt" else 0          # CREATE_NO_WINDOW：后台运行，不弹黑框
         self.started_at = time.time()
-        self.proc = subprocess.Popen(cmd, cwd=str(self.info.folder), env=env, stdout=log, stderr=subprocess.STDOUT,
+        cwd = paths.runtime_dir() if self.info.cmd else self.info.folder
+        self.proc = subprocess.Popen(cmd, cwd=str(cwd), env=env, stdout=log, stderr=subprocess.STDOUT,
                                      creationflags=flags)
         log.close()
         self._job = _bind_to_us(self.proc.pid)

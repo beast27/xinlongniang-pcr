@@ -21,6 +21,7 @@ GUILD_ONE_WAY = 10          # 公会选择页上朝一个方向最多拖这么�
 REJOIN_TAPS = 3             # 走回迷宫首页以后点「出发」回原来那一局，最多试这么多次
 PASS_PATCH_DIFF = 2.5       # 通行证张数那一小块画面，前后平均差到这个数算「变了」
 EFFECT_SAY_GAP = 8.0        # 同一个「迷宫遗物效果」对话框只记一次
+OPENING_NAV_TIMEOUT = 30.0  # 刷中后回迷宫，等待较慢的切页和连接提示
 
 
 # ---------------------------------------------------------------- 迷宫首页
@@ -35,9 +36,16 @@ def on_lab_home(ctx: Ctx, seen: Seen) -> LapResult | None:
     if s.stage >= CONFIRMED:
         return _lap_over(ctx, seen)
     if ctx.recovery is not None and ctx.recovery.recovering:
-        ctx.recovery.done(seen.res.name)
-    s.passes_before = ctx.eyes.passes(seen.img)
-    ctx.services["pass_patch"] = ctx.eyes.pass_patch(seen.img)
+        if ctx.entering_opening and ctx.recovery.opened_maze:
+            ctx.services.pop("refresh_opening", None)
+        if not ctx.services.get("refresh_opening"):
+            ctx.recovery.done(seen.res.name)
+    if ctx.services.get("refresh_opening"):
+        tap_key(ctx, seen, "home.adventure", "冒险（重新打开黎明界刷新开局）", timeout=OPENING_NAV_TIMEOUT)
+        return None
+    if not ctx.services.get("prepared_opening"):
+        s.passes_before = ctx.eyes.passes(seen.img)
+        ctx.services["pass_patch"] = ctx.eyes.pass_patch(seen.img)
     r.log.shot(seen.img, "lab_home_before", png=True)
     block = ""
     if s.passes_before is not None:
@@ -45,7 +53,7 @@ def on_lab_home(ctx: Ctx, seen: Seen) -> LapResult | None:
         r.log.event("passes", n=s.passes_before, spending=ctx.opts.spend)
         if s.passes_before <= 0:
             block = "通行证是 0 张，出发不了，停下"
-    can_reenter = ctx.opts.resume or (ctx.opts.opening_only and ctx.opts.opening_replace and s.lap == 1)
+    can_reenter = ctx.opts.resume or ctx.services.get("prepared_opening")
     if block and not can_reenter:
         raise Halt(block)
     if block:                                    # 勾了「接着打进行中的一局」：那一局的通行证早就扣过了，先点「出发」看是不是直接回到地图
@@ -53,7 +61,10 @@ def on_lab_home(ctx: Ctx, seen: Seen) -> LapResult | None:
         r.log.say("      通行证不够再开一局；先点「出发」确认是否有进行中的一局。")
     if r.tap(seen, BOX["lab_home.go"], "出发") != "changed":
         s.stage = max(s.stage, DEPARTED)
-        r.wait_leave(seen.page)
+        if ctx.entering_opening:
+            r.wait_leave(seen.page, OPENING_NAV_TIMEOUT)
+        else:
+            r.wait_leave(seen.page)
     return None
 
 
@@ -75,8 +86,7 @@ def _lap_over(ctx: Ctx, seen: Seen) -> LapResult:
     if note:
         r.log.say(f"      通行证：{note}。")
     why = "打完最终首领，已结算" if s.cleared else s.why
-    if not ctx.opts.opening_only:
-        checkpoint.discard(ctx)
+    checkpoint.discard(ctx)
     return LapResult(ok=ok, cleared=s.cleared, at_final=s.at_final, restart=s.restart, why=why, pass_note=note,
                      score=s.final_score, actual_score=s.actual_score)
 
@@ -86,6 +96,8 @@ def _pass_check(ctx: Ctx, seen: Seen) -> tuple[bool, str]:
     读不出来时比那一小块画面（撤退：应该没变；打通：应该变了）。换过日、中途接手的不比。"""
     s = ctx.state
     before = ctx.services.get("pass_patch")
+    if ctx.services.get("prepared_opening") and not s.pass_unsure and s.passes_before is not None:
+        return rules.passes_ok(s.passes_before, ctx.eyes.passes(seen.img), s.cleared)
     if s.pass_unsure or before is None:
         return True, ""
     now = ctx.eyes.pass_patch(seen.img)
@@ -100,22 +112,28 @@ def _pass_check(ctx: Ctx, seen: Seen) -> tuple[bool, str]:
 
 def on_home(ctx: Ctx, seen: Seen) -> None:
     _outside_only(ctx, seen)
-    tap_key(ctx, seen, "home.adventure", "冒险")
+    ctx.services.pop("refresh_opening", None)
+    tap_key(ctx, seen, "home.adventure", "冒险", timeout=OPENING_NAV_TIMEOUT if ctx.entering_opening else 6.0)
 
 
 def on_adventure(ctx: Ctx, seen: Seen) -> None:
     _outside_only(ctx, seen)
-    tap_key(ctx, seen, "adventure.lab", "黎明界迷宫")
+    ctx.services.pop("refresh_opening", None)
+    tap_key(ctx, seen, "adventure.lab", "黎明界迷宫", timeout=OPENING_NAV_TIMEOUT if ctx.entering_opening else 6.0)
 
 
 def _outside_only(ctx: Ctx, seen: Seen) -> None:
     """主页、冒险页只在还没出发、或者正在走回迷宫的时候才点。"""
-    if ctx.state.stage >= DEPARTED and not ctx.state.rejoin:
+    if ctx.state.stage >= DEPARTED and not (ctx.state.rejoin or ctx.entering_opening):
         halt(ctx, seen, f"unexpected_{seen.page}", f"一局打到一半却到了「{seen.res.name}」，这一步前面发生了什么没看到，停下")
 
 
 # ---------------------------------------------------------------- 公会选择
 def on_guild_select(ctx: Ctx, seen: Seen) -> None:
+    if ctx.services.get("prepared_opening"):
+        halt(ctx, seen, "opening_not_loaded", "模拟器没有加载刷到的一局。请确认是同一账号，重新打开黎明界后点「接着打」")
+    if ctx.services.get("resume_only"):
+        halt(ctx, seen, "no_lap_to_resume", "游戏里没有可以续打的一局。请回到迷宫首页再点「开始」刷开局")
     s, r, t = ctx.state, ctx.r, ctx.state.tmp
     if s.rejoin and s.stage >= INSIDE:
         raise Halt("回到迷宫以后点「出发」到了公会选择页，说明原来那一局已经不在了，停下")
@@ -193,7 +211,7 @@ def on_relic_effect(ctx: Ctx, seen: Seen) -> None:
 def on_pick3(ctx: Ctx, seen: Seen) -> None:
     s, r, t = ctx.state, ctx.r, ctx.state.tmp
     if s.stage < CONFIRMED:                      # 一开始游戏就停在一局刚出发、还没选开局三人的地方
-        if not ctx.opts.resume or ctx.opts.opening_only:
+        if not ctx.opts.resume:
             halt(ctx, seen, "running_lap", "游戏停在一局刚出发的「角色选择」上，这一次没点「接着打」，不动它，停下")
         ctx.log.say("      有一局刚出发、还没选开局三人：从这里接手（是哪个公会没看到，按这一次要打的公会来选人）。")
         s.stage, s.took_over, s.pass_unsure = CONFIRMED, True, True
@@ -225,11 +243,6 @@ def _ask_opening(ctx: Ctx, seen: Seen, seats: list) -> list[int]:
         ctx.log.say(f"      名单上 {len(seats)} 张卡里有 {len(seats) - len(known)} 张没认出来，不在候选里。")
     if len(known) < 3:
         halt(ctx, seen, "pick3_unknown", f"开局名单上认得出来的角色只有 {len(known)} 个，不够 3 个，停下")
-    if ctx.opts.opening_only:
-        trio = known[:3]
-        ctx.log.say(f"      刷开局入场角色：{names(ctx, trio)}。")
-        ctx.log.event("opening_members", units=trio)
-        return trio
     ans = ctx.judge.opening(s.guild, ctx.cfg["maze"]["start_coins"], only=known)
     trio = ans.teams[0]
     ctx.log.say(f"      开局三人（判断模块）：{names(ctx, trio)}。{ans.reason}")

@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import time
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
@@ -14,6 +15,7 @@ from longniang_pcr.ops.runner import Halt, Runner, Seen
 from longniang_pcr.maze.state import CONFIRMED, DEPARTED, INSIDE, LapResult, RunState
 
 SAME_DEFAULT = 3            # 同一个页面上做了这么多步画面都没变就停（多半按钮是灰的，或者点的位置不对）
+OPENING_UNKNOWN_TIMEOUT = 90.0
 
 
 @dataclass
@@ -29,6 +31,7 @@ class Ctx:
     services: dict[str, Any] = field(default_factory=dict)     # 公会成绩这类一次运行只开一份的东西
     fresh: bool = False                          # 处理器说「这一步画面没变是正常的」（比如在名单里翻页）：这一轮不计入原地不动
     came_from: str = ""                          # 上一步处理的是哪个页面（"" = 这一局的第一步）
+    entering_opening: bool = False                # 刷到一局以后，模拟器还在回迷宫的路上
 
     @property
     def log(self) -> Any:
@@ -79,12 +82,26 @@ class Loop:
 
     def run(self) -> LapResult:
         ctx, r = self.ctx, self.ctx.r
+        with ExitStack() as opening:
+            if ctx.services.get("prepared_opening"):
+                opening.callback(setattr, ctx, "entering_opening", False)
+                ctx.entering_opening = True
+                if ctx.recovery is not None:
+                    opening.callback(setattr, ctx, "recovery", ctx.recovery)
+                    opening.callback(setattr, r, "recovery", r.recovery)
+                    ctx.recovery = r.recovery = ctx.recovery.for_opening()
+            return self._run(opening)
+
+    def _run(self, opening: ExitStack) -> LapResult:
+        ctx, r = self.ctx, self.ctx.r
         t0, last, same = time.time(), "", 0
         ctx.came_from = prev = ""
         while True:
-            seen = r.observe()
+            seen = r.observe(unknown_timeout=OPENING_UNKNOWN_TIMEOUT) if ctx.entering_opening else r.observe()
             mark_rejoin(ctx)
             entry = self.pages.get(seen.page)
+            if ctx.services.get("prepared_opening") and seen.page in ("dlg_depart_reward", "dlg_pick3"):
+                ctx.state.stage = max(ctx.state.stage, CONFIRMED)
             if (entry is not None and ctx.state.stage < CONFIRMED <= entry.stage and getattr(ctx.opts, "resume", False)
                     and not ctx.state.rejoin):                # 接着打：上次在战斗结果、奖励这些页面上停的（2026-12-04 真机：停止键按在战斗中）
                 take_over(ctx, seen, f"有一局正在进行中，画面停在「{seen.res.name}」上；这一次勾了「接着打进行中的一局」，从这里接手："
@@ -102,6 +119,11 @@ class Loop:
             ctx.fresh = False
             ctx.came_from, prev = prev, seen.page
             result = entry.handle(ctx, seen)
+            if ctx.entering_opening and (seen.page in ("dlg_depart_reward", "dlg_pick3") or ctx.state.stage >= INSIDE):
+                if ctx.recovery is not None and ctx.recovery.recovering:
+                    ctx.recovery.done(seen.res.name)
+                ctx.services.pop("refresh_opening", None)
+                opening.close()
             if ctx.fresh:
                 last, same = "", 0
             if result is not None:

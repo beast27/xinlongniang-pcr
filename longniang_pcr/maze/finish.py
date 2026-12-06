@@ -19,6 +19,8 @@ def on_result(ctx: Ctx, seen: Seen) -> None:
     """RESULT：先是「下一步」，分数数完以后是「关闭」。按钮没出来的时候不点。"""
     s = ctx.state
     s.cleared = True
+    if s.settlement_relics is None:
+        s.settlement_relics = list(s.relics)
     btn = ctx.eyes.result_button(seen.img)
     if btn is None:
         ctx.keep_going()

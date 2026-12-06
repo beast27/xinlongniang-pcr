@@ -147,6 +147,7 @@ class GameData:
     training_limits: dict[str, int] = field(default_factory=dict)
     unit_training: dict[int, UnitTrainingLimit] = field(default_factory=dict)
     mastery_limits: dict[int, tuple[int, int]] = field(default_factory=dict)
+    mark_thresholds: dict[int, tuple[int, ...]] = field(default_factory=dict)
 
     def fes_units(self) -> frozenset[int]:
         """公主庆典（fes）角色。有游戏自己的表就照表；旧快照没有时，用 4 个手写的限定角色 + 18 开头的（公主版、双人三人）+ 按扭蛋说明推的。"""
@@ -186,11 +187,33 @@ class GameData:
             return []
         return [g.start_relic] + ([g.add_relic] if extra else [])
 
+    def relic_strength(self, inventory: list) -> dict[str, dict[str, int]] | None:
+        thresholds = self.mark_thresholds
+        # 旧快照没有保存门槛，这个版本的国服主表已核对过。
+        if not thresholds and self.version == "202611302102":
+            thresholds = {mark: (4, 9, 15) for mark in range(1, 6)}
+        if not self.marks or self.marks.keys() != thresholds.keys():
+            return None
+        totals = dict.fromkeys(self.marks.values(), 0)
+        for item in inventory:
+            relic = self.relics.get(item) if isinstance(item, int) else None
+            if relic is not None:
+                series, marks = self.marks.get(relic.mark), relic.mark_count
+            elif isinstance(item, dict):
+                series, marks = item.get("系列"), item.get("标记")
+            else:
+                return None
+            if series not in totals or not isinstance(marks, int):
+                return None
+            totals[series] += marks
+        return {series: {"marks": totals[series], "level": sum(totals[series] >= n for n in thresholds[mark])}
+                for mark, series in self.marks.items()}
+
     # ---------------------------------------------------------------- 快照
     def to_json(self) -> str:
         d = {"format": SNAPSHOT_FORMAT, "version": self.version,
              "quests": [asdict(q) for q in self.quests.values()], "relics": [asdict(r) for r in self.relics.values()],
-             "marks": self.marks, "guilds": [asdict(g) for g in self.guilds.values()],
+             "marks": self.marks, "mark_thresholds": self.mark_thresholds, "guilds": [asdict(g) for g in self.guilds.values()],
              "units": [asdict(u) for u in self.units.values()], "enhance_nodes": list(self.enhance_nodes),
              "npc": {str(k): asdict(v) for k, v in self.npc.items()}, "festival": list(self.festival), "fes": list(self.fes),
              "story_links": {str(k): list(v) for k, v in self.story_links.items()},
@@ -217,6 +240,7 @@ class GameData:
         return cls(version=str(d["version"]), quests=quests,
                    relics={r["id"]: Relic(**r) for r in d["relics"]},
                    marks={int(k): v for k, v in d["marks"].items()},
+                   mark_thresholds={int(k): tuple(v) for k, v in d.get("mark_thresholds", {}).items()},
                    guilds={g["name"]: Guild(**{**g, "members": tuple(g.get("members", ()))}) for g in d["guilds"]},
                    units={u["id"]: Unit(**{**u, "roles": tuple(u["roles"])}) for u in d["units"]},
                    enhance_nodes=tuple(d["enhance_nodes"]),
@@ -270,6 +294,7 @@ def read_db(db: Path, version: str) -> GameData:
         mastery_limits = {r[0]: (r[1], r[2]) for r in _rows(c, "select mastery_id,max(slot_level),max(enhance_level) "
                                                           "from unit_role_mastery_level group by mastery_id")}
         return GameData(version=str(version), quests=_quests(c), relics=_relics(c), marks=_marks(c),
+                        mark_thresholds=_mark_thresholds(c),
                         guilds=_guilds(c), units=units, enhance_nodes=_nodes(c), npc=_npc(c), story_links=_story_links(c),
                         talent_nodes=_talent_nodes(c), master_nodes=_master_nodes(c), mastery_ids=_mastery_ids(c),
                         talent_bonus=_talent_bonus(c), master_bonus=_master_bonus(c), ex_items=_ex_items(c), ex_slots=_ex_slots(c),
@@ -323,6 +348,15 @@ def _relics(c: sqlite3.Connection) -> dict[int, Relic]:
 
 def _marks(c: sqlite3.Connection) -> dict[int, str]:
     return {r["relic_mark_id"]: r["relic_mark_title"] for r in _rows(c, "select * from labyrinth_relic_mark_series")}
+
+
+def _mark_thresholds(c: sqlite3.Connection) -> dict[int, tuple[int, ...]]:
+    if not _rows(c, "select name from sqlite_master where name='labyrinth_relic_mark_effect'"):
+        return {}
+    values: dict[int, list[int]] = {}
+    for mark, count in _rows(c, "select relic_mark_id,trigger_count from labyrinth_relic_mark_effect order by trigger_count"):
+        values.setdefault(mark, []).append(count)
+    return {mark: tuple(counts) for mark, counts in values.items()}
 
 
 def _guilds(c: sqlite3.Connection) -> dict[str, Guild]:

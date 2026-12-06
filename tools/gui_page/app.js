@@ -3,6 +3,7 @@ const T = new URLSearchParams(location.search).get('t') || '';
 const $ = id => document.getElementById(id);
 let next = 0, running = false, wasRunning = false, gone = false, miss = 0;
 let menu = null, queue = [], lastQ = '';
+let openingAccountBusy = false;
 const DLG = {done: null};
 
 // ---- 和后台说话 ----
@@ -73,20 +74,29 @@ function queueSet(i, col, v){ queue[i][col] = col ? Math.min(50, Math.max(1, par
 function queueDrop(i){ if (queue.length > 1){ queue.splice(i, 1); drawQueue(); savePrefsSoon(); } }
 function queueAdd(){ queue.push([menu.maze.guilds[0], 1]); drawQueue(); savePrefsSoon(); }
 // 选项一改就记下（性能档位、判断时间这些，下次打开还是上次选的；2026-12-04 16:01 用户要的）。「使用门票」「接着打」不记，后台会去掉
-let prefsTimer = 0;
-function savePrefsSoon(){ clearTimeout(prefsTimer); prefsTimer = setTimeout(() => { api('/api/prefs', {opts: mazeOpts(false)}).catch(() => {}); }, 400); }
+let prefsTimer = 0, prefsWrite = Promise.resolve();
+function savePrefsNow(){
+  clearTimeout(prefsTimer);
+  prefsTimer = 0;
+  const body = {profile: menu.profile, opts: {...mazeOpts(false), ...openingOpts()}};
+  prefsWrite = prefsWrite.then(() => api('/api/prefs', body)).catch(() => {});
+  return prefsWrite;
+}
+function savePrefsSoon(){ clearTimeout(prefsTimer); prefsTimer = setTimeout(savePrefsNow, 400); }
 function drawHero(){
   const m = menu.maze, hero = $('hero');
   queue = spec('queue').value.map(r => [r[0], r[1]]);
   const old = hero.querySelector('details.adv');
   // 「使用门票」下面是「到多少分才结算」；「更多选项」从上到下：性能档位和判断时间（加换算那一行）→ 别的开关 → 选遗物只选高星和四个重开选项（2026-12-04 15:50 用户定）
   const perf = m.specs.filter(s => s.group === 'perf');
-  const rest = m.specs.filter(s => s.kind === 'bool' && s.group === 'main' && s.key !== 'spend' && s.key !== 'resume');
+  const rest = m.specs.filter(s => s.kind === 'bool' && s.group === 'main' && !['spend', 'resume', 'brush_before'].includes(s.key));
   const lower = m.specs.filter(s => s.kind === 'bool' && (s.group === 'pick' || s.group === 'reroll'));
   hero.innerHTML = '<h2>' + esc(m.title) + '</h2>' +
     '<div class="queue" id="queue"></div>' +
     '<div class="optrow">' + checkHtml(spec('spend'), 'spend') + '</div>' +
     '<div class="optrow">' + numberHtml(spec('settle')) + '</div>' +
+    '<div class="optrow">' + checkHtml(spec('brush_before')) +
+    '<button type="button" class="ghost" onclick="showOpening()">刷开局设置</button></div>' +
     '<details class="adv"' + (old && old.open ? ' open' : '') + '><summary>更多选项</summary>' +
     '<div class="optrow perf">' + perf.map(s => s.kind === 'choice' ? choiceHtml(s, ' onchange="perfNote()"') : numberHtml(s, ' oninput="perfNote()"')).join('') + '</div>' +
     '<div class="note perfnote" id="perfnote"></div>' +
@@ -95,8 +105,7 @@ function drawHero(){
     '<div class="gorow"><button class="primary" data-key="maze" onclick="runMaze(false)"' + (m.ready ? '' : ' disabled') + '>开始</button>' +
     '<button class="ghost" data-key="maze" title="' + esc(spec('resume').note || spec('resume').label) + '" onclick="runMaze(true)"' + (m.ready ? '' : ' disabled') + '>接着打</button></div>';
   hero.style.display = '';
-  hero.addEventListener('change', savePrefsSoon);
-  hero.addEventListener('input', savePrefsSoon);
+  hero.onchange = hero.oninput = savePrefsSoon;
   const eq = $('o_equip');
   if (eq) eq.addEventListener('change', equipChanged);
   perfNote();
@@ -113,6 +122,14 @@ function mazeOpts(resume){
 }
 async function runMaze(resume){
   const o = mazeOpts(resume), laps = o.queue.reduce((a, r) => a + r[1], 0);
+  const brushSettings = openingOpts();
+  if (o.brush_before && (!resume || o.spend)){
+    if (!openingReady()) return;
+    if (!await askBox('使用 B 服账号「' + menu.opening.selected_account + '」刷开局。请确认模拟器登录的是同一账号。\n' +
+        '每局沿用排队表当前任务的公会，难度固定为 5，刷到符合条件的开局后再打。' +
+        (brushSettings.opening_replace ? '\n已有的一局也可能被无报酬撤退。' : ''))) return;
+  }
+  Object.assign(o, brushSettings);
   if (!menu.flags.join_anim){
     if (!await askBox('第一次开始之前：\n\n请先在游戏的设定里，把黎明界迷宫里「角色加入」的动画（演出）关掉。开着的话每次有角色加入都要多等几秒，工具也更容易认错画面。\n\n关好了点「确定」，以后不再提醒。')) return;
     await api('/api/flag', {name: 'join_anim'});
@@ -123,7 +140,7 @@ async function runMaze(resume){
   if (o.resume && !await askBox('接着打进行中的一局。\n\n游戏里如果有一局打到一半，工具会从那一局的地图接手往下打；该撤退重开的时候（某一场打了几次都没过、勾了的重开选项不满足）会把那一局撤退掉。' +
     '\n续打会先核对进度记录和当前地图。完整记录可以恢复估分' + (o.spend ? '，缺少开头记录时沿用直接打首领的规则。' : '。') +
       (o.spend ? '' : '\n没勾「使用门票」：走到最终首领跟前就停下，不打它。') + '\n确定开始吗？')) return;
-  const r = await api('/api/run', {key: 'maze', opts: o});
+  const r = await api('/api/run', {key: 'maze', opts: o, profile: menu.profile});
   if (!r.ok && r.msg) await tellBox(r.msg);
   poll();
 }
@@ -138,29 +155,124 @@ function drawOpening(){
     ${(o.bosses[key] || []).map(name => `<label><input type="checkbox" value="${esc(name)}"
       ${o.settings[key].includes(name) ? 'checked' : ''}>${esc(name)}</label>`).join('')}</fieldset>`;
   const tries = spec('opening_tries');
-  controls.innerHTML = `<div class="training-grid">${select('opening_guild', '公会', o.guilds.map(g => [g, g]))}
-    <label>最多尝试<input id="opening_tries" type="number" min="${tries.lo}" max="${tries.hi}" value="${o.settings.opening_tries}"></label>
-    ${bosses('opening_boss3', '区域 3 首领')}${bosses('opening_boss5', '最终首领')}</div>
-    <p class="note">同一层命中任一勾选项即可。某层全不勾表示任意。</p>
+  const pick = key => select(key, spec(key).label, spec(key).choices.map(value => [value, value]));
+  controls.innerHTML = `<p class="note">难度固定为 5。单独刷开局使用主界面排队表第一行的公会。</p>
+    <div id="opening-account-controls" class="opening-login">
+      <div id="opening-saved-accounts" hidden>
+        <label>当前 B 服账号<select id="opening-account" onchange="changeOpeningAccount({action: 'select', username: this.value})"></select></label>
+        <div class="account-actions"><button type="button" onclick="editOpeningPassword()">修改当前账号密码</button>
+        <button type="button" onclick="deleteOpeningAccount()">删除当前账号</button></div>
+      </div>
+      <form autocomplete="off" onsubmit="saveOpeningAccount();return false">
+        <label>B 服账号<input id="opening-username" type="text" maxlength="256" autocomplete="off" required></label>
+        <label>密码<input id="opening-password" type="password" maxlength="256" autocomplete="new-password" required></label>
+        <div class="account-actions"><button type="submit">保存并使用</button></div>
+      </form>
+      <p id="opening-account-status" class="note" role="status"></p>
+    </div>
+    <div class="training-grid">${pick('opening_area2')}${pick('opening_area35')}
+    <label>单独刷开局尝试上限<input id="opening_tries" type="number" min="${tries.lo}" max="${tries.hi}" value="${o.settings.opening_tries}" required></label></div>
+    <label class="opening-check"><input id="opening_perfect" type="checkbox" ${o.settings.opening_perfect ? 'checked' : ''}>完美开局</label>
+    <p class="note">要求各区域都能走通目标路线。区域 1 双角色，区域 4 双角色和双极难，区域 2、3、5 按所选格子筛选。</p>
     <label class="opening-check"><input id="opening_dual" type="checkbox" ${o.settings.opening_dual ? 'checked' : ''}>首层能走到双角色格</label>
+    <div class="training-grid">${bosses('opening_boss3', '区域 3 首领')}${bosses('opening_boss5', '区域 5 首领')}</div>
+    <p class="note">每个区域可多选，命中其中一个即可。全空为任意。</p>
     <label class="opening-check"><input id="opening_replace" type="checkbox">允许放弃开始前已存在的一局</label>
-    <p class="note">按游戏当前难度出发，命中后停在区域 1 地图。</p>
     <button type="button" class="primary" data-key="opening" onclick="runOpening()">开始刷开局</button>`;
   $('opening-panel').hidden = false;
+  controls.onchange = e => {
+    if (e.target.closest('#opening-account-controls')) return;
+    $('opening_dual').disabled = $('opening_perfect').checked;
+    savePrefsSoon();
+  };
+  $('opening_dual').disabled = $('opening_perfect').checked;
+  drawOpeningStatus();
 }
-async function runOpening(){
+function showOpening(){
+  const panel = $('opening-panel');
+  panel.open = true;
+  panel.scrollIntoView({block: 'start'});
+}
+function openingOpts(){
+  if (!$('opening_tries')) return {};
   const opts = {};
-  opts.opening_guild = $('opening_guild').value;
+  for (const key of ['opening_area2', 'opening_area35']) opts[key] = $(key).value;
+  opts.opening_tries = Number($('opening_tries').value);
   for (const key of ['opening_boss3', 'opening_boss5'])
     opts[key] = Array.from($(key).querySelectorAll('input:checked'), input => input.value);
-  for (const key of ['opening_dual', 'opening_replace']) opts[key] = $(key).checked;
-  const tries = $('opening_tries');
-  if (!tries.value || !tries.reportValidity()) return;
-  opts.opening_tries = Number(tries.value);
-  if (!opts.opening_dual && !opts.opening_boss3.length && !opts.opening_boss5.length){ await tellBox('请至少选一个刷开局条件。'); return; }
+  for (const key of ['opening_dual', 'opening_perfect', 'opening_replace']) opts[key] = $(key).checked;
+  return opts;
+}
+function drawOpeningStatus(){
+  const {accounts, selected_account, account_error} = menu.opening;
+  const select = $('opening-account');
+  select.replaceChildren(...accounts.map(name => new Option(name, name)));
+  if (selected_account) select.value = selected_account;
+  $('opening-saved-accounts').hidden = !selected_account;
+  $('opening-account-status').textContent = account_error || (selected_account ? '' : '请先保存一个 B 服账号。');
+}
+async function changeOpeningAccount(body){
+  if (running || openingAccountBusy) return false;
+  openingAccountBusy = true;
+  setButtons();
+  try {
+    await (prefsTimer ? savePrefsNow() : prefsWrite);
+    const r = await api('/api/opening/account', body);
+    if (!r.ok) { await tellBox(r.msg); return false; }
+    if (r.profile !== menu.profile){
+      const fresh = await api('/api/menu');
+      menu = fresh;
+      statsGame = '';
+      statsData = null;
+      $('statsbody').textContent = '正在读取统计……';
+      drawHero();
+      drawOpening();
+      drawSimLine(menu.sim);
+      loadStats();
+    } else {
+      Object.assign(menu.opening, {accounts: r.accounts, selected_account: r.selected_account, account_error: ''});
+    }
+    return true;
+  } catch {
+    await tellBox('账号操作失败，请重试。');
+    return false;
+  } finally {
+    openingAccountBusy = false;
+    drawOpeningStatus();
+    setButtons();
+  }
+}
+async function saveOpeningAccount(){
+  const username = $('opening-username'), password = $('opening-password');
+  const change = changeOpeningAccount({action: 'save', username: username.value, password: password.value});
+  password.value = '';
+  if (await change) username.value = '';
+}
+function editOpeningPassword(){
+  $('opening-username').value = menu.opening.selected_account;
+  $('opening-password').focus();
+}
+async function deleteOpeningAccount(){
+  const username = menu.opening.selected_account;
+  if (username && await askBox('删除「' + username + '」的密码和登录会话？'))
+    await changeOpeningAccount({action: 'delete', username});
+}
+function openingReady(){
+  if (openingAccountBusy) return false;
+  if (!menu.opening.selected_account) {
+    showOpening();
+    tellBox('刷开局需要登录。请在「刷开局」里保存账号和密码。');
+    return false;
+  }
+  return $('opening_tries').reportValidity();
+}
+async function runOpening(){
+  if (!openingReady()) return;
+  const opts = {...openingOpts(), queue: queue.map(row => [...row])};
   const replace = opts.opening_replace ? '\n开始前已经存在的一局会被撤退，原进度会丢失。' : '';
-  if (!await askBox('请把游戏停在迷宫首页，并确认当前难度。\n会检查首领和首层路线，对不符合的开局使用无报酬撤退。' + replace + '\n最多尝试 ' + opts.opening_tries + ' 次。开始吗？')) return;
-  const r = await api('/api/run', {key: 'opening', opts});
+  if (!await askBox('将使用 B 服账号「' + menu.opening.selected_account + '」。刷到后，请在模拟器登录同一账号，重新打开黎明界并点击「出发」。' +
+      replace + '\n使用排队表第一行「' + opts.queue[0][0] + '」，难度 5，最多尝试 ' + opts.opening_tries + ' 次。开始吗？')) return;
+  const r = await api('/api/run', {key: 'opening', opts, profile: menu.profile});
   if (!r.ok){ await tellBox(r.msg); return; }
   detail(true);
   poll();
@@ -191,7 +303,7 @@ async function equipChanged(e){
   const ok = await askBox('勾了「编完队自动装备特别装备」：工具编好队以后用游戏里的一键装备给这队装特别装备（EX 装备）。\n\n' +
     '开打之前，工具会先去游戏的「设定 → 角色」看「特别装备一键装备时的排除设定」。它开着的话，一键装备不会拿 3 队战斗里其他角色、' +
     '竞技场防卫角色、支援角色已经装着的特别装备，所以工具会把它改成「关闭」——这样那些角色身上的特别装备也可能被换走。\n\n' +
-    '还会核对「自动特别装备设定」：四个优先属性值都是「稀有度」、勾着「选择其他角色装备中的特别装备」，不对的话停下来告诉你。\n\n' +
+    '「自动特别装备设定」里的优先属性和是否选择其他角色身上的装备，按你在游戏里的选择确认。\n\n' +
     '同意工具去改这一项吗？不同意的话，这个勾会取消。');
   if (ok){ await api('/api/flag', {name: 'ex_ok'}); menu.flags.ex_ok = true; }
   else box.checked = false;
@@ -224,16 +336,19 @@ function find(key){ return menu.other.concat(menu.test).find(it => it.key === ke
 async function run(key){
   const it = find(key);
   if (it && it.confirm && !await askBox(it.confirm)) return;
-  const r = await api('/api/run', {key});
+  const r = await api('/api/run', {key, profile: menu.profile});
   if (!r.ok && r.msg) await tellBox(r.msg);
   detail(true);
   poll();
 }
 function setButtons(){
+  if ($('stats-clear')) $('stats-clear').disabled = running || openingAccountBusy;
+  for (const field of document.querySelectorAll('#opening-account-controls input, #opening-account-controls select, #opening-account-controls button'))
+    field.disabled = running || openingAccountBusy;
   for (const b of document.querySelectorAll('button[data-key]')){
     if (b.dataset.t === undefined) b.dataset.t = b.title || '';
     const why = simWhy(b.dataset.key);
-    b.disabled = running || (b.dataset.key === 'maze' && !menu.maze.ready) || !!why;
+    b.disabled = running || (openingAccountBusy && ['maze', 'opening'].includes(b.dataset.key)) || (b.dataset.key === 'maze' && !menu.maze.ready) || !!why;
     b.title = why || b.dataset.t;
   }
 }
@@ -244,9 +359,10 @@ function featNeedsSim(key){
   return !it || it.sim !== false;
 }
 function simWhy(key){
+  if (key === 'opening') return '';
   const b = simBrief;
   if (!b || !b.blocked) return '';
-  if (b.job === 'warm' && ['scan', 'scan_ex5', 'scan_enhancements', 'opening'].includes(key)) return '';
+  if (b.job === 'warm' && ['scan', 'scan_ex5', 'scan_enhancements'].includes(key)) return '';
   if (!featNeedsSim(key) && b.state === '没接模拟' && !b.missing && !b.job) return '';
   return b.blocked;
 }
@@ -329,18 +445,84 @@ function tbl(head, rows){
   return '<table class="st"><tr>' + head.map(h => '<th>' + esc(h) + '</th>').join('') + '</tr>' +
     rows.map(r => '<tr>' + r.map(c => '<td>' + esc(c === null || c === undefined ? '—' : c) + '</td>').join('') + '</tr>').join('') + '</table>';
 }
-let runsOpen = true;                 // 「运行记录」那一块开着没有（重画的时候照旧）
-async function loadStats(){          // 统计：各公会的成绩、运行记录（照 V1.14：每跑一次一条，新的在前；整块能收起，每一条也能点开 / 收起。2026-12-04 16:14 用户定）
+let statsData = null, statsGame = '';
+const relicSeries = ['加速', '削弱', '暴击', '强化', '守备'];
+function gameDuration(seconds){
+  if (seconds == null) return '未记录';
+  const total = Math.round(seconds);
+  return `${Math.floor(total / 60)} 分 ${total % 60} 秒`;
+}
+function gameScore(score){ return score == null ? '未记录' : Number(score).toLocaleString('zh-CN') + ' 分'; }
+function gameDate(at){
+  return new Date(at * 1000).toLocaleString('zh-CN', {month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit'});
+}
+async function loadStats(){
+  const profile = menu.profile;
   try {
-    const s = await api('/api/stats');
-    const g = (s.guilds || []).filter(r => r.scored), runs = s.runs || [];
-    let h = '';
-    if (g.length) h += '<h4>各公会的成绩</h4>' + tbl(['公会', '局数', '平均', '最高', '一局约几分钟'], g.map(r => [r.guild, r.scored, r.avg, r.best, r.minutes]));
-    if (runs.length) h += '<details class="runs"' + (runsOpen ? ' open' : '') + ' ontoggle="runsOpen = this.open"><summary>运行记录</summary><div class="runlist">' +
-      runs.map((r, i) => '<details' + (i === 0 ? ' open' : '') + '><summary>' + esc(r.when) + '　' + esc(r.title) + (r.head ? '　' + esc(r.head) : '') +
-        '</summary><pre>' + esc(r.text) + '</pre></details>').join('') + '</div></details>';
-    $('statsbody').innerHTML = h || '<div>还没有数据：跑完一次这里就有运行记录；走到最终首领跟前算过分，这里就有各公会的成绩。</div>';
-  } catch (e) {}
+    const data = await api('/api/stats');
+    if (profile !== menu.profile || data.profile !== profile) return;
+    statsData = data;
+    if (!data.games.some(game => game.id === statsGame)) statsGame = data.games[0]?.id || '';
+    drawStats();
+  } catch {
+    if (profile === menu.profile) $('statsbody').textContent = '统计读取失败。';
+  }
+}
+function selectStatsGame(id){ statsGame = id; drawStats(); }
+function stepStatsGame(step){
+  const index = statsData.games.findIndex(game => game.id === statsGame);
+  const next = statsData.games[index + step];
+  if (next) selectStatsGame(next.id);
+}
+function drawStats(){
+  const {summary, games} = statsData;
+  const index = games.findIndex(record => record.id === statsGame);
+  const game = games[index];
+  let h = '<div class="account-actions"><button type="button" onclick="loadStats()">刷新</button>' +
+    (games.length ? '<button id="stats-clear" type="button" onclick="clearStats()">清除记录</button>' : '') + '</div>';
+  if (game) {
+    h += tbl(['通关次数', '未通关次数', '平均通关用时'],
+      [[summary.cleared, summary.uncleared, gameDuration(summary.avg_seconds)]]);
+    h += tbl(['平均实得分', '最高实得分', '得分记录'],
+      [[gameScore(summary.avg_score), gameScore(summary.best_score), summary.scored + ' 局']]);
+    if (summary.timed < summary.cleared) h += '<p>平均用时按 ' + summary.timed + ' 局有全程用时的通关记录计算。</p>';
+    h += '<label>选择单局<select id="stats-run" onchange="selectStatsGame(this.value)">' + games.map(row =>
+      '<option value="' + esc(row.id) + '"' + (row.id === statsGame ? ' selected' : '') + '>' +
+        esc((row.approximate_at ? '约 ' : '') + gameDate(row.at) + ' · 第 ' + row.number + ' 局 · ' + (row.cleared ? '通关' : row.result)) + '</option>').join('') + '</select></label>';
+    h += '<div class="account-actions"><button id="stats-prev" type="button" onclick="stepStatsGame(1)"' + (index + 1 === games.length ? ' disabled' : '') + '>上一局</button>' +
+      '<button id="stats-next" type="button" onclick="stepStatsGame(-1)"' + (index === 0 ? ' disabled' : '') + '>下一局</button></div>';
+    const duration = gameDuration(game.seconds);
+    const lines = [
+      ['公会', game.guild ?? '未记录'],
+      ['结果', game.result || (game.cleared ? '通关' : '未通关')],
+      ['实得分', gameScore(game.actual_score)],
+      ['获得角色', game.characters == null ? '未记录' : game.characters + ' 名'],
+      ['获得遗物', game.relics == null ? '未记录' : game.relics + ' 件'],
+      [game.partial ? '接手后用时' : '用时', game.approximate_time && game.seconds != null ? '约 ' + duration : duration],
+      ['第 3 层击败首领', game.bosses?.['3'] ?? '未记录'],
+      ['第 5 层击败首领', game.bosses?.['5'] ?? '未记录'],
+    ];
+    h += tbl(['本局详情', '记录'], lines);
+    if (game.reason && game.reason !== game.result) h += '<p>' + esc(game.reason) + '</p>';
+    h += '<h4>遗物强化</h4>' + tbl(['系列', '等级', '标记'], relicSeries.map(name => {
+      const strength = game.strength?.[name];
+      return [name, strength?.level ?? '未记录', strength?.marks ?? '—'];
+    }));
+  } else {
+    h += '<p>当前账号还没有单局记录。</p>';
+  }
+  $('statsbody').innerHTML = h;
+  setButtons();
+}
+async function clearStats(){
+  const profile = menu.profile;
+  if (!await askBox('清除当前账号的单局记录和成绩？详细日志与截图会保留。')) return;
+  try {
+    const r = await api('/api/stats/clear', {profile});
+    if (!r.ok) await tellBox(r.msg);
+    else statsGame = '';
+  } catch { await tellBox('清除统计失败。'); }
+  await loadStats();
 }
 
 // ---- PCRCalculator 设置 ----
@@ -801,9 +983,13 @@ async function poll(){
   running = s.running;
   const bad = !running && s.last && (s.why || s.last.indexOf('正常') < 0);
   const hand = running && !!(s.facts || {}).hand;
+  const verificationUrl = running && (s.facts || {}).verification_url;
+  const verifying = /^http:\/\/127\.0\.0\.1:\d+\/verify\/[\w-]+$/.test(verificationUrl || '');
+  $('bverify').hidden = !verifying;
+  $('bverify').onclick = verifying ? () => window.open(verificationUrl, '_blank', 'noopener,noreferrer') : null;
   const sst = running ? null : simStatus(s.sim);      // 模拟程序没好：最上面写明（正在热身之类），功能都点不了
-  $('status').className = running ? ((s.asking || hand) ? 'ask' : 'run') : sst ? sst.cls : (bad ? 'bad' : '');
-  $('what').textContent = running ? (s.asking ? '在问你' : hand ? '等你动手' : '正在运行') + '：' + s.name + '（' + fmt(s.seconds) + '）' : sst ? sst.what : (s.last ? '上一项' : '空闲');
+  $('status').className = running ? ((s.asking || hand || verifying) ? 'ask' : 'run') : sst ? sst.cls : (bad ? 'bad' : '');
+  $('what').textContent = running ? (verifying ? '等待 B 服验证' : s.asking ? '在问你' : hand ? '等你动手' : '正在运行') + '：' + s.name + '（' + fmt(s.seconds) + '）' : sst ? sst.what : (s.last ? '上一项' : '空闲');
   $('doing').textContent = running ? (s.asking ? '等你回答——在下面选一个' : hand ? '有个画面认不出来——请到模拟器里手动点过去，我会接着跑' : (s.doing || '……')) : sst ? sst.doing : (s.last ? (s.why ? s.why + '　' : '') + s.last : '点「开始」');
   $('doing').title = $('doing').textContent;
   $('bstop').style.display = running ? '' : 'none';

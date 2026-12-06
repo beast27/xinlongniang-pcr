@@ -15,7 +15,7 @@
   你的东西不动：config/settings.json、账号数据（data/account*）、游戏资料快照（data/gamedata）、data/learned、logs、tools/dev；
   PCRCalculator 的模拟程序和它下载的资源在运行目录里，也不动。
 - 换之前先把整包检查一遍（该有的文件在不在、版本号对不对、每个 .py 有没有语法错误），不对就不换；
-  换下来的旧文件留在 %LOCALAPPDATA%\\xinlongniang-pcr\\backup 里（留最近 3 次）；换到一半出错会自己恢复原样。
+  换下来的旧文件留在 runtime/backup 里（留最近 3 次）；换到一半出错会自己恢复原样。
 - 这个文件只用 Python 自带的库，不 import 工具本身的代码：就算程序别处坏了，也还能靠它更新回来。
 
 命令行：python tools/update.py          检查，有新的就问一句再换
@@ -45,7 +45,7 @@ API = "https://api.github.com"
 UA = "xinlongniang-pcr-updater"
 EXE = "新龙娘pcr.exe"
 MARK = "longniang_pcr/sim/simulator.py"                   # 只有新龙娘pcr 有的文件：标签里没有它就不是新龙娘pcr 的版本
-NEED = (EXE, "longniang_pcr/__init__.py", MARK, "tools/gui.py", "tools/update.py")     # 新版本的包里一定要有的
+NEED = (EXE, "longniang_pcr/__init__.py", MARK, "tools/gui.py", "tools/update.py", "tools/portable_start.ps1")
 DIRS = ("longniang_pcr", "tools", "assets", "data")       # 这几个文件夹里随版本发的文件会被换
 SKIP = ("tools/dev/", "data/learned/", "data/account", "data/gamedata/")    # 这些是你的 / 开发用的，不动
 ONLY_IF_MISSING = ("config/settings.json",)               # 你可能改过：只在没有的时候补一份
@@ -390,11 +390,6 @@ def notes(pkg: Path, have: tuple[int, ...] | None, limit: int = 40) -> list[str]
 
 # ---------- 入口 ----------
 
-def runtime_dir() -> Path:
-    base = os.environ.get("LNPCR_RUNTIME") or os.path.join(os.environ.get("LOCALAPPDATA", str(Path.home() / ".cache")), "xinlongniang-pcr-beast27")
-    return Path(base)
-
-
 def ask_yes(prompt: str) -> bool:
     try:
         s = input(prompt + " [Y/n] ").strip().lower()
@@ -407,7 +402,7 @@ def run(args: list[str], net: Net | None = None, root: Path = ROOT, rt: Path | N
         ask: Callable[[str], bool] = ask_yes, say: Callable[[str], None] = print) -> int:
     check_only, auto = "--check" in args, "--yes" in args
     net = net or Net()
-    rt = rt or runtime_dir()
+    rt = rt or root / "runtime"
     cur = local_version(root)
     have = parse_version(cur)
     say("")

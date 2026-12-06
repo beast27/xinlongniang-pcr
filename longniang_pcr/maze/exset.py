@@ -199,8 +199,9 @@ def checker_for(dev: Any, human: Any, log: Any, stop: Any) -> ExSettings:
 
 
 # ---------------------------------------------------------------- 「自动特别装备设定」
+# 2026-12-06 用户：这个框照玩家自己选的来（四个优先属性值选什么、勾不勾「选择其他角色装备中的特别装备」都跟着玩家），工具只点「确认」。
+# 以前要求四个都是「稀有度」、勾着那个勾，不是就停下——玩家选了别的排序就卡在这里。现在只读出来写进记录，不拦。
 AUTO_ROWS = ("全部", "武器", "防具", "饰品")
-AUTO_VALUE = "稀有度"
 AUTO_OTHER = "选择其他角色装备中的特别装备"
 CHECK_DX = -51                     # 勾选框中心在那行字左边这么远（真机截图量的）
 CHECK_ON, CHECK_OFF = 0.15, 0.05   # 框里「很蓝」的点占多少：打了勾的约 0.5，没打勾的是白框（约 0）
@@ -215,26 +216,29 @@ def tick(norm: np.ndarray, cx: float, cy: float, half: int = 18) -> float:
     return float(((p[..., 0] - p[..., 2]) > 60).mean())
 
 
-def autoequip_problem(norm: np.ndarray, items: list[Item]) -> str | None:
-    """核对「自动特别装备设定」框：四个优先属性值都是「稀有度」、勾着「选择其他角色装备中的特别装备」。
-    都对返回 None；不对 / 读不出来返回一句说明（调用的地方停下，不自己改）。"""
-    bad = []
+def autoequip_settings(norm: np.ndarray, items: list[Item]) -> dict[str, Any]:
+    """读「自动特别装备设定」框里玩家选了什么（只读，不改）：{"rows": {"全部": "稀有度", "武器": "攻击力", …}（读不出来的是 None），
+    "other": 勾没勾「选择其他角色装备中的特别装备」（True / False，看不出来 None）}。"""
+    rows: dict[str, str | None] = {}
     for row in AUTO_ROWS:
         lab = find(items, row, x0=330, y0=200, x1=600, y1=480)
         if lab is None:
-            return f"「{row}」那一行没读到"
+            rows[row] = None
+            continue
         cy = lab[1][1] + lab[1][3] / 2
         val = [it for it in items if 600 <= it[1][0] + it[1][2] / 2 <= 960 and abs(it[1][1] + it[1][3] / 2 - cy) <= 22]
-        if not any(_clean(it[0]) == AUTO_VALUE for it in val):
-            bad.append(f"「{row}」是「{'、'.join(_clean(it[0]) for it in val) or '读不出来'}」")
-    if bad:
-        return "优先属性值不都是「稀有度」：" + "，".join(bad)
+        rows[row] = "、".join(_clean(it[0]) for it in val) or None
+    other: bool | None = None
     lab = find(items, AUTO_OTHER, exact=False, x0=420, y0=470, x1=900, y1=600)
-    if lab is None:
-        return f"「{AUTO_OTHER}」那一行没读到"
-    f = tick(norm, lab[1][0] + CHECK_DX, lab[1][1] + lab[1][3] / 2)
-    if f >= CHECK_ON:
-        return None
-    if f <= CHECK_OFF:
-        return f"「{AUTO_OTHER}」没打勾"
-    return f"看不出「{AUTO_OTHER}」打没打勾（{f:.2f}）"
+    if lab is not None:
+        f = tick(norm, lab[1][0] + CHECK_DX, lab[1][1] + lab[1][3] / 2)
+        other = True if f >= CHECK_ON else False if f <= CHECK_OFF else None
+    return {"rows": rows, "other": other}
+
+
+def describe_autoequip(got: dict[str, Any]) -> str:
+    """「全部：稀有度，武器：攻击力，……；勾着「选择其他角色装备中的特别装备」」——写进记录用。"""
+    rows = "，".join(f"{k}：{v or '没读出来'}" for k, v in got.get("rows", {}).items())
+    other = got.get("other")
+    tail = {True: f"勾着「{AUTO_OTHER}」", False: f"没勾「{AUTO_OTHER}」", None: f"「{AUTO_OTHER}」看不出勾没勾"}[other]
+    return f"{rows}；{tail}"

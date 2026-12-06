@@ -69,6 +69,15 @@ def default_cache_dir() -> Path:
     return paths.runtime_dir() / "pcrcalc_data"
 
 
+def cache_dir(cfg: dict[str, Any]) -> Path:
+    configured = cfg.get("persistent_data_path")
+    if configured:
+        candidate = (paths.PROJECT_ROOT / configured).resolve()
+        if candidate.is_relative_to(paths.PROJECT_ROOT):
+            return candidate
+    return default_cache_dir()
+
+
 class Simulator:
     def __init__(self, cfg: dict[str, Any], log: Any = None, cache_path: Path | None = None, snapshot_dir: Path | None = None,
                  server_log: Path | None = None):
@@ -115,13 +124,14 @@ class Simulator:
         if info is None:
             return self._off("没找到 PCRCalculator 的模拟程序（设置里的「模拟程序在哪」）", load_snapshot=True)
         _kill_leftover(self.state_file)
-        persistent = str(self.cfg.get("persistent_data_path") or default_cache_dir())
-        Path(persistent).mkdir(parents=True, exist_ok=True)
+        persistent = cache_dir(self.cfg)
+        persistent.mkdir(parents=True, exist_ok=True)
         try:
             if self.cfg.get("server_dir") and not info.cmd:
+                info = install.import_server(info)
                 install.reuse_local_resources(info.folder)
             self.server = Server(info, "127.0.0.1", int(self.cfg.get("port") or 18200), self._server_log or paths.logs_dir() / "sim_server.log",
-                                 version_data=self.cfg.get("version_data") or DEFAULT_VERSION_DATA, persistent_path=persistent)
+                                 version_data=self.cfg.get("version_data") or DEFAULT_VERSION_DATA, persistent_path=str(persistent))
             self.server.start()
         except OSError as e:
             return self._off(f"模拟程序启动不了：{e}", load_snapshot=True)
@@ -139,7 +149,7 @@ class Simulator:
         cn = next((v for v in versions if CN_VERSION.match(v)), "")
         self.status = SimStatus(READY, "", self.server.port, self.server.proc.pid, self.server.ready_seconds, versions, cn,
                                 info.identity, owner=True, owner_pid=os.getpid(), version=version)
-        self.gamedata = self._load_gamedata(cn, persistent)
+        self.gamedata = self._load_gamedata(cn, str(persistent))
         if self.gamedata is None:
             self.stop()
             return self._off(f"找不到模拟程序这次用的国服数据库（prod{cn}.db），也没有游戏资料快照", load_snapshot=False)
@@ -185,7 +195,7 @@ class Simulator:
         self.status = SimStatus(READY, "", int(d["port"]), d.get("pid"), d.get("ready_seconds"), list(d.get("data_versions") or []),
                                 str(d.get("cn_version") or ""), str(d.get("program") or ""), owner=False,
                                 owner_pid=int(d.get("owner_pid") or 0), version=str(d.get("version") or ""), warm=str(d.get("warm") or ""))
-        persistent = str(self.cfg.get("persistent_data_path") or default_cache_dir())
+        persistent = str(cache_dir(self.cfg))
         self.gamedata = self._load_gamedata(self.status.cn_version, persistent)    # 快照旧了（比如没有 EX 的主属性、词条）就从数据库重读
         if self.gamedata is None:
             return False

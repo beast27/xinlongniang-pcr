@@ -7,6 +7,7 @@ data/gamedata/
 /config/settings.json
 /config/settings.json.tmp
 /tools/dev/
+/runtime/
 
 # 运行时产生的
 __pycache__/

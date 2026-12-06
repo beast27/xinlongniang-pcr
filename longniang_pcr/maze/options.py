@@ -35,8 +35,14 @@ class RunOptions:
     spend: bool = _opt(False, "使用门票（不勾选则停在最终首领前）", "bool", remember=False)
     settle: int = _opt(0, "到多少分才结算（0 = 不看分数）", "int", lo=0, hi=99999)
     resume: bool = _opt(False, "接着打进行中的一局", "bool", remember=False)
+    brush_before: bool = _opt(False, "每次开始前刷开局", "bool",
+                             note="按当前排队任务的公会和「刷开局」的筛选条件刷难度 5，需要保存登录账号与密码")
     equip: bool = _opt(False, "编完队自动装备特别装备", "bool")
+    keep_team: bool = _opt(False, "普通战斗不换队（提速）", "bool",
+                           note="普通战斗首次挑战时，沿用已确认的五人队伍。可能影响得分，败北后照常换队重打，极难和首领战照常编队")
     recover: bool = _opt(False, "换日 / 掉线后自己走回迷宫", "bool")
+    shop_expected: bool = _opt(False, "商店按期望分数购买（V1.05）", "bool",
+                               note="先扫完整批货，再比较购买、刷新和留钱的预期得分。关闭时沿用原有购买规则")
     high_star: bool = _opt(False, "选遗物奖励只选高星", "bool", group=PICK,
                            note="遗物三选一只在星数最高的几件里挑（挑哪件还是判断模块定）：高星的拿走了，商店更新出来的低星遗物更多，买起来更划算")
     perf: str = _opt(PF.DEFAULT, "性能档位", "choice", choices=PF.LEVELS, group=PERF, extra={"equiv": dict(PF.EQUIV)},
@@ -52,11 +58,13 @@ class RunOptions:
     boss3: bool = _opt(False, "第三层首领一队过不了就重开", "bool", note="区域 3 首领只用一队，打满次数不过就重开", group=REROLL)
     ex4: bool = _opt(False, "第四层没有双极难就重开", "bool", note="区域 4 的两个极难没法都走到就重开", group=REROLL)
     opening_only: bool = _opt(False, "刷开局", "bool", remember=False, group="opening")
-    opening_guild: str = _opt(guilds.SCORE_DEFAULT, "公会", "text", group="opening")
     opening_boss3: tuple[str, ...] = _opt((), "区域 3 首领", "bosses", group="opening")
-    opening_boss5: tuple[str, ...] = _opt((), "最终首领", "bosses", group="opening")
+    opening_boss5: tuple[str, ...] = _opt((), "区域 5 首领", "bosses", group="opening")
     opening_dual: bool = _opt(True, "首层能走到双角色格", "bool", group="opening")
-    opening_tries: int = _opt(20, "最多尝试", "int", lo=1, hi=999, group="opening")
+    opening_perfect: bool = _opt(False, "完美开局", "bool", group="opening")
+    opening_area2: str = _opt("任意", "区域 2 第 4 格", "choice", choices=("任意", "遗物", "商店"), group="opening")
+    opening_area35: str = _opt("任意", "区域 3 / 5 第 3 格", "choice", choices=("任意", "遗物", "事件"), group="opening")
+    opening_tries: int = _opt(20, "最多尝试（含首次）", "int", lo=1, hi=100, group="opening")
     opening_replace: bool = _opt(False, "允许放弃开始前已存在的一局", "bool", remember=False, group="opening")
     pause: int = _opt(0, "测试用：回到地图就停（1 = 这次打完一场以后；2 = 一到地图就停；3 = 同 1，另外每场开打前等你回答 y）", "int",
                       remember=False, lo=0, hi=3,
@@ -187,8 +195,6 @@ def _clean(f: Any, value: Any, default: Any) -> Any:
     if kind == "choice":
         v = str(value).strip()
         return v if v in meta["choices"] else default
-    if kind == "text":
-        return value.strip()[:80] if isinstance(value, str) else default
     if kind == "bosses":
         if isinstance(value, str):
             value = value.replace("、", ",").replace("，", ",").split(",")

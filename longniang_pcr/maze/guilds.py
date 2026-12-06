@@ -71,13 +71,14 @@ class GuildBook:
             except (OSError, ValueError, AttributeError):   # 文件坏了：当没有成绩，从头攒
                 self.runs = {}
 
-    def record(self, guild: str, score: int | None, minutes: float | None = None, result: str = "") -> None:
+    def record(self, guild: str, score: int | None, minutes: float | None = None, result: str = "",
+               source: str | None = None) -> None:
         """记一局。result："final" 走到最终首领跟前（撤退）/ "cleared" 打通 / 其他（没走完的不算进平均分）。"""
         if not guild:
             return
         rs = self.runs.setdefault(guild, [])
         rs.append({"t": time.strftime("%Y-%m-%d %H:%M:%S"), "score": int(score) if score else None,
-                   "minutes": round(float(minutes), 1) if minutes else None, "result": result})
+                   "minutes": round(float(minutes), 1) if minutes else None, "result": result, "source": source})
         del rs[:-KEEP]
 
     def save(self) -> None:

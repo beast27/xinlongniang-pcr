@@ -342,6 +342,10 @@ def _finish(ctx: Ctx, f: Fight, won: bool, real: float, game: int | None, waived
     if won:
         if f.kind in s.wins:
             s.wins[f.kind] += 1
+        if f.kind == "boss" and s.area in (3, 5):
+            enemy = f.enemy or s.bosses[0 if s.area == 3 else 1]
+            if enemy:
+                s.defeated_bosses[s.area] = enemy
         if f.score_tile and f.kind in s.score_wins:
             s.score_wins[f.kind] += 1
         if f.kind != "normal" and ctx.judge is not None:         # 打赢了：后台不用再为这一场算了，换回平时提前算的那几关
@@ -350,9 +354,12 @@ def _finish(ctx: Ctx, f: Fight, won: bool, real: float, game: int | None, waived
             ctx.judge.drop_retry()
     else:
         s.losses += 1
+        if f.kept:
+            ctx.log.say("      沿用的队伍未能取胜，重打时排除这队。")
+            ctx.log.event("team_keep_lost", team=[list(t) for t in f.teams], waived=waived)
         f.lost.extend(list(t) for t in f.teams if t)
         f.attempt += 1
-        f.teams, f.started, f.said_defeat = [], 0.0, False
+        f.teams, f.started, f.said_defeat, f.kept = [], 0.0, False, False
     team.reset(ctx)
     console.progress(wins=sum(s.wins.values()), losses=s.losses)
 
@@ -369,7 +376,7 @@ def _record(ctx: Ctx, f: Fight, won: bool, real: float | None, game: int | None)
                         理由=f.reason, 结果=won, 游戏秒=game, 现实秒=None if real is None else round(real, 1),
                         敌人剩余=None if won else f.hp, 敌人总血量=f.hp_top)
     ctx.log.battle(rec)
-    ctx.log.event("battle_end", result="win" if won else "lose", battle=f.kind, enemy=f.enemy, quest=f.quest, attempt=f.attempt,
+    ctx.log.event("battle_end", result="win" if won else "lose", battle=f.kind, enemy=f.enemy, area=s.area, quest=f.quest, attempt=f.attempt,
                   teams=rec["队伍"], predicted=rec["预计"], game=game, seconds=rec["现实秒"])
 
 

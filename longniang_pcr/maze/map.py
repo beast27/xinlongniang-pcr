@@ -36,8 +36,6 @@ MOVE_NAMES = {"normal": "战斗格子（普通）", "extreme": "战斗格子（�
 
 # ---------------------------------------------------------------- 地图
 def on_map(ctx: Ctx, seen: Seen) -> LapResult | None:
-    if ctx.opts.opening_only:
-        return on_opening_map(ctx, seen)
     s, r, t = ctx.state, ctx.r, ctx.state.tmp
     if s.stage < CONFIRMED:
         return _found_running_lap(ctx, seen)
@@ -119,65 +117,6 @@ def on_map(ctx: Ctx, seen: Seen) -> LapResult | None:
               + (f"；按路线走{tile.row_name}边，后面是 {s.route.text()}" if s.route and s.route.path else ""))
     t.pending_ly, t.pending_kind = tile.ly, tile.label
     tap_wait(ctx, seen, tile.tap_box, f"第 {len(s.moves) + 1} 格：{tile.row_name}边那格（{KIND_NAMES.get(tile.label, '？')}）", think=True)
-    return None
-
-
-def on_opening_map(ctx: Ctx, seen: Seen) -> LapResult | None:
-    """只读第一张地图和首领详情。命中后交还控制，不进入任何格子。"""
-    s, t, o, r = ctx.state, ctx.state.tmp, ctx.opts, ctx.r
-    if s.stage < CONFIRMED:
-        if not o.opening_replace or s.lap != 1:
-            halt(ctx, seen, "opening_existing", "游戏里已有一局，已保留。要重刷可从迷宫首页开始并允许放弃现有进度")
-        s.stage, s.took_over = INSIDE, True
-        s.pass_unsure = ctx.services.get("pass_patch") is None
-        s.want_retreat("放弃任务开始前已存在的迷宫", restart=True)
-    if s.ended:
-        r.wait_leave(seen.page, 20.0)
-        return None
-    if s.stage < INSIDE:
-        r.wait_leave(seen.page, 4.0)
-        return None
-    view = ctx.eyes.map_view(seen.img)
-    if s.retreat:
-        _retreat(ctx, seen, bool(view.reachable))
-        return None
-    if not view.reachable or not view.area:
-        r.wait_leave(seen.page, 3.0)
-        return None
-    if view.area != 1:
-        halt(ctx, seen, "opening_wrong_area", "开局检查需要停在区域 1 的起点，当前地图已保留")
-    targets = (o.opening_boss3, o.opening_boss5)
-    while t.scout_step < len(targets) and not targets[t.scout_step]:
-        t.scout_step += 1
-    if t.scout_step < len(targets) and _scout(ctx, seen):
-        return None
-    mismatches = []
-    for which, target, actual in zip(("区域 3 首领", "最终首领"), targets, s.bosses):
-        if target and not actual:
-            halt(ctx, seen, "opening_boss_unknown", f"{which}未识别，当前开局已保留")
-        if target and actual not in target:
-            mismatches.append(f"{which}是 {actual}，目标是 {'、'.join(target)}")
-    if not mismatches and o.opening_dual:
-        area = Survey(r, 1, EDGE_THR).run(seen)
-        if area is None:
-            return None
-        route = best_route(area, 1, sorted(tile.ly for tile in view.reachable), EDGE_THR, {}, Need(marks=MARKS_WANTED))
-        if route.dead_end or route.unsure:
-            halt(ctx, seen, "opening_route_unknown", "没能确认首层路线，当前开局已保留")
-        if not route.ok:
-            mismatches.append(f"首层路线不满足双角色格（{route.why}）")
-        else:
-            ctx.log.say(f"      首层双角色格路线：{route.text()}。")
-        ctx.log.event("opening_route", ok=route.ok, path=route.path, why=route.why)
-    matched = not mismatches
-    ctx.log.event("opening_check", matched=matched, bosses=s.bosses, targets=targets, failures=mismatches)
-    if matched:
-        return LapResult(opening_match=True, why="已刷到符合条件的开局，停在区域 1 地图")
-    why = "；".join(mismatches)
-    if ctx.services.get("opening_last"):
-        return LapResult(opening_match=False, why=f"达到尝试上限，最后一局已保留（{why}）")
-    ctx.log.say(f"      这次开局不符合条件：{why}。准备无报酬撤退。")
-    s.want_retreat(why, restart=True)
     return None
 
 

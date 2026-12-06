@@ -12,7 +12,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from longniang_pcr import config, paths  # noqa: E402
+from longniang_pcr import config, paths, profiles  # noqa: E402
 from longniang_pcr.account import convert, knight, scan  # noqa: E402
 from longniang_pcr.account.roster_scan import RosterScan  # noqa: E402
 from longniang_pcr.account.store import Account  # noqa: E402
@@ -26,7 +26,7 @@ from longniang_pcr.sim.simulator import gamedata_for_tools  # noqa: E402
 from longniang_pcr.ui import console  # noqa: E402
 from longniang_pcr.ui.runlog import RunLog  # noqa: E402
 
-ACCOUNT = paths.PROJECT_ROOT / "data" / "account.json"
+ACCOUNT = profiles.current().account
 
 
 def previous_account() -> Account | None:

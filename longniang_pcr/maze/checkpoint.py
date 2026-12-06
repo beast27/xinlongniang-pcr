@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+import time
 from typing import Any
 
 from longniang_pcr.maze import guilds
@@ -80,6 +81,14 @@ def restore(ctx: Ctx, key: dict) -> None:
     s.guild = saved_guild
     s.moves, s.area_moves, s.wins, s.score_wins = moves, area_moves, wins, score_wins
     s.losses, s.bosses, s.history_unseen = losses, bosses, history_unseen
+    if isinstance(data.get("game_id"), str) and data["game_id"]:
+        s.game_id = data["game_id"]
+    played = data.get("played_seconds")
+    if isinstance(played, (int, float)) and played >= 0:
+        s.played_before = played
+    if isinstance(data.get("defeated_bosses"), dict):
+        s.defeated_bosses = {int(area): name for area, name in data["defeated_bosses"].items()
+                             if area in ("3", "5") and isinstance(name, str)}
     ctx.log.event("resume_checkpoint", area=key["area"], moves=len(s.moves), score_wins=s.score_wins,
                   from_start=not s.history_unseen)
     ctx.log.say(f"      核对了同一局地图，已恢复 {len(s.moves)} 格和战斗计数。"
@@ -93,7 +102,9 @@ def save(ctx: Ctx, key: dict) -> None:
         return
     data = {"version": 1, "guild": s.guild, "map": key, "moves": s.moves, "area_moves": s.area_moves,
             "wins": s.wins, "score_wins": s.score_wins, "losses": s.losses, "bosses": s.bosses,
-            "history_unseen": s.history_unseen}
+            "history_unseen": s.history_unseen, "game_id": s.game_id, "defeated_bosses": s.defeated_bosses}
+    if s.game_started and (not s.took_over or s.played_before is not None):
+        data["played_seconds"] = (s.played_before or 0) + time.monotonic() - s.game_started
     path, tmp = _path(ctx), None
     try:
         with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as f:

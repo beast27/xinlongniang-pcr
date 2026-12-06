@@ -2,6 +2,47 @@
 
 维护者为 [beast27](https://github.com/beast27)，以下改动基于 [bwxnQAQ/xinlongniang-pcr V1.0（6c86438）](https://github.com/bwxnQAQ/xinlongniang-pcr/tree/6c86438cfabb5a5f21caa84c057358974927c026)。
 
+## V1.1（2026-12-06）
+
+### Fork 的刷开局与登录
+
+- 刷开局固定难度 5，新增完美开局、指定格子与尝试上限。可在每局前按当前排队公会自动刷取，命中后接着打图。
+- 查询迷宫、出发和撤退遇到网络异常时，每个请求最多重试 3 次。仍失败时停止，显示出错接口并提示检查网络环境。
+- 自动刷中后，单独处理 MuMu 的预期重新登录，普通换日和掉线恢复次数照常计算。等待标题动画或暂时无法识别的画面最多 90 秒，关键切页最多等待 30 秒。重新打开黎明界后再点击「出发」，避免沿用旧的迷宫首页。
+- 支持保存和切换多个 B 服账号。密码和成功登录的会话由 Windows 加密保存，重启后可复用有效会话。需要人工验证时会打开浏览器，主窗口也可点击「打开验证页」，本次登录最多等待 2 分钟。
+
+### 账号档案与单局统计
+
+- 切换 B 服账号时，同步切换角色与练度、强化、特别装备、刷开局与迷宫选项、公会成绩和运行摘要。首次启用且只有一个账号时，原有资料会关联到该账号。
+- 「统计」可查看通关次数、未通关次数、实得分和平均通关用时，支持按局查看角色、遗物、五类强化及第 3、5 层击败的首领。旧日志可恢复的字段继续显示，缺失字段显示「未记录」。
+
+### 已实装的上游更新
+
+这里的版本号对应上游 `bwxnQAQ/xinlongniang-pcr`。各项均已合入本 Fork V1.1。
+
+| 实装功能 | 本 Fork 的行为 | 上游提交 |
+| --- | --- | --- |
+| 商店期望分数策略 | 读完整批货后比较购买、刷新和留钱。Fork 将此策略设为可选，默认沿用原有购买规则。 | [V1.05 · `f13d63d`](https://github.com/bwxnQAQ/xinlongniang-pcr/commit/f13d63dbcdb5a3e8cc08bb8ef69c9e1aff03e69a) |
+| 商店成交确认 | 用「购买完毕」回执或与价格相符的金币扣减确认成交。Fork 同时用回执补记实际遗物，迟到的回执仍只登记一次。 | [V1.05 · `f13d63d`](https://github.com/bwxnQAQ/xinlongniang-pcr/commit/f13d63dbcdb5a3e8cc08bb8ef69c9e1aff03e69a) |
+| 自动特别装备设定 | 沿用玩家在游戏里选的优先属性及是否取用其他角色装备，读取后记入日志，再确认自动装备。 | [V1.05 · `f13d63d`](https://github.com/bwxnQAQ/xinlongniang-pcr/commit/f13d63dbcdb5a3e8cc08bb8ef69c9e1aff03e69a) |
+| 阿尔法强化识别 | 通过灰色图标或金锁辨认未解锁节点，扫描失败时保存滑动过程中采集的画面。 | [V1.06 · `b116c04`](https://github.com/bwxnQAQ/xinlongniang-pcr/commit/b116c041d2497f5dfc2f8f448fc4594bdb695ee0) |
+| 地图交叉假连线 | 两条连线交叉时排除识别分数较低的线，同分时保留两条候选。 | [V1.07 · `1afd2fc`](https://github.com/bwxnQAQ/xinlongniang-pcr/commit/1afd2fcbcc9e4d3534ac48231583ef7b72501f5e) |
+| 普通战斗不换队 | 默认关闭。开启后仅在普通战斗首次挑战复用已确认的五人队。失败后换队重打，极难和首领战照常编队。 | [V1.08 · `8e2d47d`](https://github.com/bwxnQAQ/xinlongniang-pcr/commit/8e2d47d00b42b99ffcb426e2a1c0056df14d115f) |
+
+### 本 Fork 已有的同类功能
+
+- 编队成员栏核对与借人识别沿用本 Fork 的编队流程。借用徽标临时消失时，结合头像和角色编号维持卡片身份。上游对照见 [V1.01 编队确认](https://github.com/bwxnQAQ/xinlongniang-pcr/commit/a0e29e62be96d49ef3f97a2759fc33d11f78e46e) 与 [V1.02 借人识别](https://github.com/bwxnQAQ/xinlongniang-pcr/commit/c5801b0aa978ad73a41cf2933ff355777a2a8d4d)。
+- PCRCalculator 通过已有解压目录或服务端路径导入。上游 V1.01 提供通过「导入」文件夹导入压缩包的流程。[上游 V1.01 本地导入](https://github.com/bwxnQAQ/xinlongniang-pcr/commit/a7ae70742f79f6e968af6663dbb08dd5bae09474)
+- 多份档案随 B 服登录账号切换，同时切换练度、设置和统计。上游 V1.04 在扫描或开打时选择自定义练度。[上游 V1.04 多练度](https://github.com/bwxnQAQ/xinlongniang-pcr/commit/f73595faa2883a9018071962f0772164d7475b2c)
+- ★5 特别装备扫描可识别「全部」「筛选中」和「筛选」作为入口。上游 V1.09 另处理扫描开始时筛选框已经打开的情况。[上游 V1.09 装备筛选](https://github.com/bwxnQAQ/xinlongniang-pcr/commit/0952e8f636419d1a78e9a5da1ca14ea7045eb032)
+
+### Windows 启动与资源
+
+- 启动器把 Python、刷开局依赖和运行资料准备在程序目录下，已有 PCRCalculator 可导入为程序内副本。更新包继续保留上游来源说明及第三方许可证说明。
+- 更新主窗口、网页窗口和任务栏共用的图标资源。
+
+已通过离线回归。B 服人工验证和 MuMu 完整新局仍待实机联测。
+
 ## main 分支更新（2026-12-06）
 
 ### 模拟程序与账号

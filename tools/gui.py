@@ -3,7 +3,7 @@
 - 页面是 tools/gui_page 里的三个文件（index.html、style.css、app.js），这里只管后台；
 - 功能脚本作为子进程启动，它们打印的字收起来给页面看；脚本提问时页面上出回答按钮；一次只跑一项；
 - 关掉窗口、或者很久收不到页面的消息，先让正在跑的功能停下再退出，不留一个看不见的进程继续点游戏；
-- 「使用门票」和「接着打进行中的一局」不记上次的选择，别的选项记在 %LOCALAPPDATA%\\xinlongniang-pcr\\gui_prefs.json。
+- 「使用门票」和「接着打进行中的一局」不记上次的选择，别的选项记在 runtime/gui_prefs.json。
 """
 from __future__ import annotations
 
@@ -32,12 +32,13 @@ import features as FT  # noqa: E402
 from gui_sim import SimKeeper  # noqa: E402
 from longniang_pcr.sim.server import open_local  # noqa: E402
 from longniang_pcr.sim.simulator import OFF, latest_snapshot  # noqa: E402
-from longniang_pcr import __version__, config, paths  # noqa: E402
+from longniang_pcr import __version__, config, paths, profiles  # noqa: E402
 from longniang_pcr.account import manual
 from longniang_pcr.maze import guilds
-from longniang_pcr.ui import runlog
+from longniang_pcr.ui import history, runlog
 from longniang_pcr.ui.console import PROGRESS_MARK  # noqa: E402
 from longniang_pcr.maze.options import RunOptions, load_enemies, opening_bosses  # noqa: E402
+from longniang_pcr.maze import opening, opening_account  # noqa: E402
 
 APP_ID = "xinlongniang-pcr-beast27"
 # 界面那一页的路径。Edge / Chrome 按「主机 + 路径」记应用窗口上次关掉时的大小（端口、参数不算）：龙娘pcr V1.14 用的是「/」，
@@ -102,8 +103,10 @@ def state_dir() -> Path:
 
 
 class Job:
-    def __init__(self, feature: FT.Feature, proc: subprocess.Popen, stop_file: Path, out: Any = None):
+    def __init__(self, feature: FT.Feature, proc: subprocess.Popen, stop_file: Path, profile: profiles.Profile, out: Any = None):
         self.feature, self.proc, self.stop_file = feature, proc, stop_file
+        self.profile = profile
+        self.games: dict[int, dict] = {}
         self.started = time.time()
         self.stop_asked: float | None = None
         self.out = out                      # 这一项的输出另存的文件（打不开就是 None）
@@ -201,7 +204,7 @@ class Launcher:
         self.why = ""                       # 这一项里「停下了 / 出错」的那一行
         self.facts: dict[str, Any] = {}     # 跑到哪了（脚本用 console.progress 报上来的）
         self.prefs_path = prefs_path or (state_dir() / "gui_prefs.json")
-        self.sim = SimKeeper(self.root, note=self.note, busy=self.running)      # PCRCalculator 的模拟程序（窗口开着它就开着）
+        self.sim = SimKeeper(self.root, note=self.note, busy=self.running, account_path=lambda: self.profile().account)
         self.restart = 0.0                  # 新龙娘pcr 换上了新版本的时刻（0 = 没有）：界面该重新打开了
         self.first = first_needed(self.root)  # 还没做过首次设置：界面最上面出一栏
 
@@ -226,7 +229,10 @@ class Launcher:
             except ValueError:
                 return
             for k, v in facts.items():
-                if v is None:
+                if k == "stats_game":
+                    if self.job is not None and isinstance(v, dict) and isinstance(v.get("number"), int):
+                        self.job.games[v["number"]] = v
+                elif v is None:
                     self.facts.pop(k, None)
                 else:
                     self.facts[k] = v
@@ -295,7 +301,7 @@ class Launcher:
         span = f"从 {time.strftime('%m-%d %H:%M', time.localtime(job.started))} 到 {time.strftime('%m-%d %H:%M', time.localtime(ended))}"
         text, head = "", ""
         if job.feature.key == FT.MAZE.key:
-            f = self.root / "logs" / "summary.txt"
+            f = job.profile.root / "logs" / "summary.txt"
             try:
                 if f.stat().st_mtime >= job.started - 1:
                     text = f.read_text(encoding="utf-8").strip()
@@ -310,9 +316,12 @@ class Launcher:
             text = "\n".join([title, f"{span}，用时 {mins:.0f} 分钟。"] + ["  " + ln for ln in said[-RECORD_TAIL:]])
         if not head:
             head = self.why or ("正常结束" if code == 0 else f"出错停下了（代码 {code}）")
-        runlog.save_run(self.root, {"key": job.feature.key, "title": title, "started": job.started, "ended": ended, "code": code,
-                                    "head": head.strip().rstrip("。"), "text": text},
-                        keep=int(config.load()["logs"].get("keep_runs", runlog.RUNS_SHOWN) or 0))
+        record = {"key": job.feature.key, "title": title, "started": job.started, "ended": ended, "code": code,
+                  "head": head.strip().rstrip("。"), "text": text}
+        if job.feature.key == FT.MAZE.key:
+            record["games"] = list(job.games.values())
+        runlog.save_run(job.profile.root, record,
+                        keep=int(config.load(job.profile)["logs"].get("keep_runs", runlog.RUNS_SHOWN) or 0))
 
     # ---- 启动 / 输入 / 停止 ----
     def running(self) -> bool:
@@ -322,16 +331,18 @@ class Launcher:
         """模拟程序还没好时不开功能：没有模拟程序、在下载、在准备、在热身——一律不开（2026-12-02 用户定）；
         模拟程序没接上（出错）时，不用模拟程序的几项（导出排查包、恢复初始状态、更新）照样能开，好排查。"""
         why = self.sim.blocked()
-        if not why or feature.key == FT.UPDATE.key:
+        if not why or feature.key in (FT.UPDATE.key, FT.OPENING.key):
             return ""
-        if feature.key in (*SCAN_KEYS, FT.OPENING.key) and self.sim.job == "warm":
+        if feature.key in SCAN_KEYS and self.sim.job == "warm":
             return ""
         if not feature.sim and self.sim.state == OFF and not self.sim.missing and not self.sim.job:
             return ""
         return why
 
-    def start(self, key: str, opts: dict[str, Any] | None = None) -> tuple[bool, str]:
+    def start(self, key: str, opts: dict[str, Any] | None = None, profile_key: str | None = None) -> tuple[bool, str]:
         with self.action_lock:
+            if profile_key is not None and profile_key != self.profile().key:
+                return False, "账号已切换，请重新确认。"
             return self._start(key, opts)
 
     def _start(self, key: str, opts: dict[str, Any] | None) -> tuple[bool, str]:
@@ -340,26 +351,37 @@ class Launcher:
             return False, "没有这一项"
         if self.running():
             return False, f"「{self.job.feature.title}」还在运行，先等它结束或者点停止"
+        profile = self.profile()
         run_opts = None
-        if key == FT.MAZE.key:
-            run_opts = RunOptions.from_dict(opts or {})
-            run_opts.opening_only = False
-            self.save_prefs(run_opts)
-        elif key == FT.OPENING.key:
-            run_opts = RunOptions.from_dict(opts or {})
-            run_opts.opening_only = True
-            if not (run_opts.opening_dual or run_opts.opening_boss3 or run_opts.opening_boss5):
-                return False, "请至少选一个刷开局条件。"
-            values = self.load_prefs()
-            values["opening"] = {name: value for name, value in run_opts.to_dict(remembered_only=True).items() if name.startswith("opening_")}
-            self._write_prefs(values)
+        account_revision = None
+        if key in (FT.MAZE.key, FT.OPENING.key):
+            prefs = self.load_prefs(profile)
+            values = dict(prefs.get("opening") or {})
+            if key == FT.OPENING.key:
+                values["queue"] = (prefs.get("maze") or {}).get("queue")
+            else:
+                values.update(prefs.get("maze") or {})
+            values.update(opts or {})
+            run_opts = RunOptions.from_dict(values)
+            run_opts.opening_only = key == FT.OPENING.key
+            if run_opts.opening_only or (run_opts.brush_before and (not run_opts.resume or run_opts.spend)):
+                try:
+                    opening.preflight(run_opts, load_enemies(self.root / "data"),
+                                      None if run_opts.opening_only else int(config.load(profile)["maze"]["difficulty"]))
+                    account_revision = opening.load_login().revision
+                except opening.OpeningError as exc:
+                    return False, str(exc)
+            self.save_prefs(run_opts, values, opening_only=run_opts.opening_only, profile=profile)
         why = self.sim_blocked(feature)
         if why:
             return False, why
         stop_file = state_dir() / f"stop_{os.getpid()}_{int(time.time() * 1000)}.flag"
-        env = dict(os.environ, PYTHONUNBUFFERED="1", PYTHONIOENCODING="utf-8", PYTHONUTF8="1",
-                   LNPCR_RUNTIME=str(state_dir()), LNPCR_STOP_FILE=str(stop_file), LNPCR_GUI="1",
+        env = dict(paths.portable_env(), PYTHONUNBUFFERED="1", PYTHONIOENCODING="utf-8",
+                   LNPCR_STOP_FILE=str(stop_file), LNPCR_GUI="1",
                    LNPCR_CLAUDE_HELP="1" if self.claude_on() else "0")
+        env[profiles.ENV] = profile.key
+        if account_revision:
+            env[opening.ACCOUNT_ENV] = account_revision
         try:
             proc = subprocess.Popen(FT.command(feature, run_opts, self.python, self.root), cwd=str(self.root), env=env,
                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=0,
@@ -367,7 +389,7 @@ class Launcher:
         except OSError as e:
             return False, f"没能启动：{e}"
         self.doing, self.why, self.facts = "正在启动……", "", {}
-        self.job = Job(feature, proc, stop_file, output_file(self.root, feature.key))
+        self.job = Job(feature, proc, stop_file, profile, output_file(profile.root, feature.key))
         self.note(f"\n==================== {feature.title} ====================")
         with self.lock:
             self.job.first = self.base + len(self.lines)
@@ -400,13 +422,13 @@ class Launcher:
 
     def account_editor(self) -> dict:
         try:
-            return manual.editor_payload(self.root / "data" / "account.json", self.account_catalog())
+            return manual.editor_payload(self.profile().account, self.account_catalog())
         except (OSError, ValueError, TypeError, KeyError) as e:
             return {"ok": False, "msg": f"读取账号数据失败：{e}"}
 
     def enhancement_editor(self) -> dict:
         try:
-            return manual.enhancement_payload(self.root / "data" / "account.json", self.account_catalog())
+            return manual.enhancement_payload(self.profile().account, self.account_catalog())
         except (OSError, ValueError, TypeError, KeyError) as e:
             return {"ok": False, "msg": f"读取账号强化失败：{e}"}
 
@@ -418,7 +440,7 @@ class Launcher:
             if body.get("version") is not None and body["version"] != (gd.version if gd else ""):
                 return False, "国服数据版本已切换，请重新打开角色与练度。"
             try:
-                count = manual.update_from_editor(self.root / "data" / "account.json", gd,
+                count = manual.update_from_editor(self.profile().account, gd,
                                                   body.get("revision"), body.get("changes"))
             except (OSError, ValueError, TypeError, KeyError) as e:
                 return False, f"保存账号数据失败：{e}"
@@ -433,7 +455,7 @@ class Launcher:
             if body.get("version") is not None and body["version"] != (gd.version if gd else ""):
                 return False, "国服数据版本已切换，请重新打开账号强化。"
             try:
-                manual.update_enhancements(self.root / "data" / "account.json", gd,
+                manual.update_enhancements(self.profile().account, gd,
                                            body.get("revision"), body.get("changes"))
             except (OSError, ValueError, TypeError, KeyError) as e:
                 return False, f"保存账号强化失败：{e}"
@@ -469,22 +491,75 @@ class Launcher:
         return True, ""
 
     # ---- 上次选的 ----
-    def load_prefs(self) -> dict[str, Any]:
+    def profile(self, status: dict[str, Any] | None = None) -> profiles.Profile:
+        return profiles.active(self.root, status)
+
+    @staticmethod
+    def _read_prefs(path: Path) -> dict[str, Any]:
         try:
-            d = json.loads(self.prefs_path.read_text(encoding="utf-8"))
+            d = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return {}
         return d if isinstance(d, dict) else {}
 
-    def _write_prefs(self, d: dict[str, Any]) -> None:
+    def load_prefs(self, profile: profiles.Profile | None = None) -> dict[str, Any]:
+        profile = self.profile() if profile is None else profile
+        shared = self._read_prefs(self.prefs_path)
+        if profile.key != profiles.LEGACY:
+            local = self._read_prefs(profile.root / "gui_prefs.json")
+            shared.update({key: local.get(key, {}) for key in ("maze", "opening")})
+        return shared
+
+    def _write_prefs(self, d: dict[str, Any], path: Path | None = None) -> None:
+        path = self.prefs_path if path is None else path
         try:
-            self.prefs_path.parent.mkdir(parents=True, exist_ok=True)
-            self.prefs_path.write_text(json.dumps(d, ensure_ascii=False), encoding="utf-8")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(d, ensure_ascii=False), encoding="utf-8")
         except OSError as e:
             self.note(f"  ! 上次的选择没存上：{e}")
 
-    def save_prefs(self, opts: RunOptions) -> None:
-        self._write_prefs(dict(self.load_prefs(), maze=opts.to_dict(remembered_only=True)))
+    def save_prefs(self, opts: RunOptions, submitted: dict[str, Any], opening_only: bool = False,
+                   profile: profiles.Profile | None = None) -> None:
+        profile = self.profile() if profile is None else profile
+        prefs = self.load_prefs(profile)
+        settings = opts.to_dict(remembered_only=True)
+        if not opening_only:
+            prefs["maze"] = {name: value for name, value in settings.items() if not name.startswith("opening_")}
+        saved = {name: value for name, value in (prefs.get("opening") or {}).items() if name in settings}
+        saved.update({name: value for name, value in settings.items() if name.startswith("opening_") and name in submitted})
+        prefs["opening"] = saved
+        if profile.key == profiles.LEGACY:
+            self._write_prefs(prefs)
+        else:
+            self._write_prefs({"maze": prefs.get("maze", {}), "opening": saved}, profile.root / "gui_prefs.json")
+
+    def change_opening_account(self, body: dict[str, Any]) -> dict[str, Any]:
+        with self.action_lock:
+            if self.running():
+                return {"ok": False, "msg": "请先结束当前任务。"}
+            try:
+                self.profile()
+                action = body.get("action", "save")
+                username = body.get("username")
+                if not isinstance(username, str):
+                    raise ValueError("请选择或填写 B 服账号。")
+                if action == "select":
+                    opening_account.select(username)
+                elif action == "delete":
+                    opening_account.delete(username)
+                elif action == "save":
+                    password = body.get("password")
+                    if not isinstance(password, str):
+                        raise ValueError("请输入密码。")
+                    opening_account.save(username, password)
+                else:
+                    raise ValueError("无法识别账号操作。")
+                status = opening_account.account_status()
+                return {"ok": True, **status, "profile": self.profile(status).key}
+            except ValueError as exc:
+                return {"ok": False, "msg": str(exc)}
+            except (OSError, AttributeError):
+                return {"ok": False, "msg": "无法更新本机登录凭据。"}
 
     def skip_first(self) -> tuple[bool, str]:
         """首次设置点了「不用了」：记一笔，那一栏不再出现（以后想做：python tools/first_run.py）。"""
@@ -500,7 +575,7 @@ class Launcher:
 
     def set_flag(self, name: str, value: bool = True) -> None:
         """记一个记号：「已经提醒过」（首次开局前的提醒），或者测试那一栏里的开关（认不出的画面问 Claude）。"""
-        d = self.load_prefs()
+        d = self._read_prefs(self.prefs_path)
         d.setdefault("flags", {})[name] = bool(value)
         self._write_prefs(d)
 
@@ -536,18 +611,25 @@ class Launcher:
     # ---- 给页面的数据 ----
     def menu(self) -> dict[str, Any]:
         """页面要画的东西：最上面那一栏的选项和现在的值、「其他」和「测试」两栏的按钮、是不是开发版。"""
-        prefs = self.load_prefs()
+        try:
+            opening_accounts = opening_account.account_status()
+        except (OSError, ValueError):
+            opening_accounts = {"accounts": [], "selected_account": None, "account_error": "无法读取已保存的 B 服账号。"}
+        profile = self.profile(opening_accounts)
+        prefs = self.load_prefs(profile)
         values = RunOptions.from_dict(prefs.get("maze")).to_dict()
-        opening = RunOptions.from_dict(prefs.get("opening")).to_dict()
+        opening_settings = RunOptions.from_dict(prefs.get("opening")).to_dict()
         feats = FT.all_features(self.root)
         rows = lambda group: [{"key": f.key, "title": f.title, "desc": f.desc, "confirm": f.confirm, "sim": f.sim}      # noqa: E731
                               for f in feats.values() if f.group == group]
-        return {"maze": {"ready": FT.MAZE.key in feats, "title": FT.MAZE.title, "desc": FT.MAZE.desc,
+        return {"profile": profile.key,
+                "maze": {"ready": FT.MAZE.key in feats, "title": FT.MAZE.title, "desc": FT.MAZE.desc,
                          "specs": [dict(s, value=values[s["key"]]) for s in RunOptions.specs()],
                          "guilds": [guilds.SCORE] + list(guilds.NAMES)},
-                "opening": {"ready": FT.OPENING.key in feats, "guilds": list(guilds.NAMES),
+                "opening": {"ready": FT.OPENING.key in feats,
                             "bosses": opening_bosses(load_enemies(self.root / "data")),
-                            "settings": {name: value for name, value in opening.items() if name.startswith("opening_")}},
+                            **opening_accounts,
+                            "settings": {name: value for name, value in opening_settings.items() if name.startswith("opening_")}},
                 "other": rows("other"), "test": rows("test"), "flags": dict(prefs.get("flags") or {}), "sim": self.sim.info(),
                 "devmode": self.devmode(), "first_run": self.first,
                 "dev": {"claude": {"on": self.claude_on(), "key": self.has_key()}} if self.has_dev() else None}
@@ -567,9 +649,28 @@ class Launcher:
                 "restart": bool(self.restart), "first": self.first}
 
     def stats(self) -> dict[str, Any]:
-        """「统计」那一栏：各公会的成绩、运行记录（每跑一次一条，新的在前）。"""
-        book = guilds.GuildBook(self.root / "data" / "learned" / "guilds.json")
-        return {"guilds": book.table(), "runs": runlog.run_records(self.root)}
+        """「统计」那一栏：实际通关结果和每局游戏。"""
+        profile = self.profile()
+        runs = runlog.run_records(profile.root)
+        catalog = latest_snapshot(self.root / "data" / "gamedata")
+        games = history.games_for_runs(profile.root, runs, catalog)
+        return {"summary": history.actual_stats(games), "games": games, "profile": profile.key}
+
+    def clear_stats(self, key: Any) -> tuple[bool, str]:
+        with self.action_lock:
+            if self.job is not None:
+                return False, "请等当前任务结束后再清除统计。"
+            profile = self.profile()
+            if key != profile.key:
+                return False, "账号已切换，请重新确认。"
+            try:
+                if not profile.guilds.resolve().is_relative_to(profile.root.resolve()):
+                    raise ValueError("公会成绩文件不在当前账号档案内。")
+                runlog.clear_run_records(profile.root)
+                profile.guilds.unlink(missing_ok=True)
+            except (OSError, ValueError):
+                return False, "部分统计记录无法清除。"
+            return True, "已清除当前账号的统计。"
 
 
 class Server:
@@ -671,7 +772,8 @@ class Server:
                     return
                 la = outer.launcher
                 if path == "/api/run":
-                    ok, msg = la.start(str(body.get("key", "")), body.get("opts") if isinstance(body.get("opts"), dict) else {})
+                    ok, msg = la.start(str(body.get("key", "")), body.get("opts") if isinstance(body.get("opts"), dict) else {},
+                                       body.get("profile"))
                 elif path == "/api/input":
                     ok, msg = la.send(str(body.get("text", ""))[:200])
                 elif path == "/api/stop":
@@ -692,6 +794,11 @@ class Server:
                         ok, msg = la.sim.use_folder(body["path"])
                 elif path == "/api/account":
                     ok, msg = la.save_account(body)
+                elif path == "/api/opening/account":
+                    self._json(la.change_opening_account(body))
+                    return
+                elif path == "/api/stats/clear":
+                    ok, msg = la.clear_stats(body.get("profile"))
                 elif path == "/api/enhancements":
                     ok, msg = la.save_enhancements(body)
                 elif path == "/api/sim/download":
@@ -711,8 +818,16 @@ class Server:
                     ok, msg = True, ""
                     outer.bye = time.time()
                 elif path == "/api/prefs":                   # 页面上改了选项：马上记下（下次打开还是这样），不用等点「开始」
-                    la.save_prefs(RunOptions.from_dict(body.get("opts") or {}))
-                    ok, msg = True, ""
+                    values = body.get("opts")
+                    if isinstance(values, dict):
+                        with la.action_lock:
+                            profile = la.profile()
+                            ok = body.get("profile") == profile.key
+                            if ok:
+                                la.save_prefs(RunOptions.from_dict(values), values, profile=profile)
+                        msg = "" if ok else "账号已切换。"
+                    else:
+                        ok, msg = False, "选项格式有误。"
                 elif path == "/api/first_skip":
                     ok, msg = la.skip_first()
                 else:
@@ -819,6 +934,7 @@ def browser_profile() -> Path:
 # 界面窗口用自己那一份浏览器设置时一起带的参数：第一次用这份设置时不弹欢迎页、不问默认浏览器、不同步；
 # 窗口关了浏览器跟着退出（不在后台留着）；窗口被挡住、最小化时不给页面降速（页面每半秒问一次后台，降速了后台会以为窗口没了）。
 BROWSER_FLAGS = ("--no-first-run", "--no-default-browser-check", "--disable-sync", "--disable-background-mode",
+                 "--disable-breakpad",
                  "--disable-background-timer-throttling", "--disable-backgrounding-occluded-windows", "--disable-renderer-backgrounding")
 
 
@@ -827,7 +943,8 @@ def window_command(exe: Any, url: str, size: tuple[int, int] = WINDOW_SIZE) -> l
     这样每次都是新起的一个浏览器，「窗口多大」这个参数一定管用，窗口一出来就是这个大小。
     （2026-12-04：以前用你平时的 Edge。它一直在后台开着，参数转给后台那个 Edge，它不认大小，先按默认大小 945×1012 开出来、
     再被改小，看起来闪一下。）"""
-    return [str(exe), f"--user-data-dir={browser_profile()}", *BROWSER_FLAGS,
+    profile = browser_profile()
+    return [str(exe), f"--user-data-dir={profile}", f"--disk-cache-dir={profile / 'cache'}", *BROWSER_FLAGS,
             f"--app={app_url(url)}", f"--window-size={size[0]},{size[1]}"]
 
 
@@ -861,7 +978,7 @@ def focus_window() -> bool:
 
 
 def open_window(url: str, size: tuple[int, int] | None = None) -> str:
-    """用 Edge / Chrome 的「应用窗口」打开（没有地址栏）；都没有就用默认浏览器。返回用的是什么。"""
+    """用 Edge / Chrome 的应用窗口与程序内的浏览器资料目录。"""
     size = size or WINDOW_SIZE
     if sys.platform == "win32":
         cands = []
@@ -873,16 +990,11 @@ def open_window(url: str, size: tuple[int, int] | None = None) -> str:
         for exe in cands:
             if exe.exists():
                 try:
-                    subprocess.Popen(window_command(exe, url, size))   # noqa: S603
+                    subprocess.Popen(window_command(exe, url, size), env=paths.portable_env())   # noqa: S603
                     return exe.stem
                 except OSError:
                     continue
-    import webbrowser
-
-    try:
-        return "默认浏览器" if webbrowser.open(url) else ""
-    except webbrowser.Error:
-        return ""
+    return ""
 
 
 def shrink_window(size: Any, hint: str, wait: float = 10.0, settle: float = 2.5, tick: float = 0.06, say: Any = None) -> int:
@@ -1052,10 +1164,16 @@ def main() -> int:
         except OSError:
             pass
     how = open_window(srv.url, WINDOW_SIZE)
-    if how not in ("", "默认浏览器"):
-        threading.Thread(target=shrink_window, args=(srv.size_now, f"127.0.0.1:{srv.port}"), kwargs={"say": srv.window_log},
-                         name="gui-shrink", daemon=True).start()
-    print("\n  图形界面已经打开" + (f"（{how}）" if how else "失败了，请自己用浏览器打开下面的地址") + "。")
+    if not how:
+        srv.close()
+        clear_lock(srv)
+        if sys.platform == "win32":
+            import ctypes
+            ctypes.windll.user32.MessageBoxW(None, "打开界面需要 Microsoft Edge 或 Google Chrome。", WINDOW_TITLE, 0x10)
+        return 1
+    threading.Thread(target=shrink_window, args=(srv.size_now, f"127.0.0.1:{srv.port}"), kwargs={"say": srv.window_log},
+                     name="gui-shrink", daemon=True).start()
+    print(f"\n  图形界面已经打开（{how}）。")
     print(f"  地址：{srv.url}")
     print("  这个黑窗口是它的后台，留着别关；关掉界面窗口工具就退出了。")
     srv.last_poll = time.time()

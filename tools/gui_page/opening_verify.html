@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>B 服登录验证 · 新龙娘pcr</title>
+<style>
+  body { font: 16px/1.6 system-ui, sans-serif; margin: 0; background: #f3f6fc; color: #17243c; }
+  main { max-width: 32rem; margin: 8vh auto 0; padding: 24px; background: #fff; border-radius: 14px; }
+  h1 { margin: 0; font-size: 1.5rem; }
+  button { font: inherit; padding: 5px 12px; }
+  #captcha { margin: 20px 0; }
+</style>
+<main>
+  <h1>B 服登录验证</h1>
+  <p id="status" role="status">正在载入极验……</p>
+  <div id="captcha"></div>
+  <button id="cancel" type="button">取消验证</button>
+</main>
+<script id="challenge" type="application/json">__CAPTCHA_CONFIG__</script>
+<script>
+  const status = document.getElementById('status');
+  const cancel = document.getElementById('cancel');
+  let submitting = false;
+
+  async function submit(data, message) {
+    if (submitting) return;
+    submitting = cancel.disabled = true;
+    try {
+      const response = await fetch(location.pathname, {
+        method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(data)
+      });
+      if (!response.ok) throw new Error();
+      status.textContent = message;
+      document.getElementById('captcha').hidden = true;
+      cancel.hidden = true;
+    } catch {
+      status.textContent = '未能提交。请检查新龙娘pcr 是否仍在等待验证。';
+      submitting = cancel.disabled = false;
+    }
+  }
+
+  cancel.onclick = () => submit({cancel: true}, '已取消验证。可以关闭此页。');
+  const loadFailed = () => {
+    if (!submitting) status.textContent = '极验载入或验证失败。请检查网络并刷新页面，或取消验证。';
+  };
+  const script = document.createElement('script');
+  script.src = 'https://static.geetest.com/static/js/gt.0.5.0.js';
+  script.onerror = loadFailed;
+  script.onload = () => {
+    if (typeof initGeetest !== 'function') return loadFailed();
+    const challenge = JSON.parse(document.getElementById('challenge').textContent);
+    initGeetest({...challenge, offline: false, new_captcha: true, product: 'popup', https: true}, widget => {
+      widget.appendTo('#captcha');
+      widget.onReady(() => {
+        if (!submitting) status.textContent = '请点击下方的验证按钮并按提示操作。';
+      });
+      widget.onError(loadFailed);
+      widget.onSuccess(() => {
+        const result = widget.getValidate();
+        if (result) submit({challenge: result.geetest_challenge, validate: result.geetest_validate},
+                           '验证结果已提交。请回到新龙娘pcr 查看登录进度。');
+      });
+    });
+  };
+  document.head.appendChild(script);
+</script>
+</html>

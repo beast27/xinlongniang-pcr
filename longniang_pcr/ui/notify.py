@@ -5,9 +5,10 @@
 """
 from __future__ import annotations
 
-import os
 import subprocess
 import sys
+
+from longniang_pcr import paths
 
 _PS = ("Add-Type -AssemblyName System.Windows.Forms; Add-Type -AssemblyName System.Drawing; "
        "$n = New-Object System.Windows.Forms.NotifyIcon; $n.Icon = [System.Drawing.SystemIcons]::Information; $n.Visible = $true; "
@@ -25,7 +26,7 @@ def toast(title: str, body: str, sound: bool = True) -> bool:
         return False
     ok = False
     try:
-        env = dict(os.environ, LNPCR_TITLE=str(title)[:60], LNPCR_BODY=str(body).replace("\n", " ")[:220])
+        env = dict(paths.portable_env(), LNPCR_TITLE=str(title)[:60], LNPCR_BODY=str(body).replace("\n", " ")[:220])
         subprocess.Popen(command(), env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))      # noqa: S603
         ok = True

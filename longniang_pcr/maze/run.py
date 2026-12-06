@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from longniang_pcr.ops import afk as AFK
-from longniang_pcr import config, paths
+from longniang_pcr import config, paths, profiles
 from longniang_pcr.ui import console
 from longniang_pcr.ops import ocr
 from longniang_pcr.maze import guilds as GD
@@ -27,27 +27,26 @@ from longniang_pcr.ops.human import LATE_MS, Human, HumanParams
 from longniang_pcr.ops import perf as PF
 from longniang_pcr.account.store import Account
 from longniang_pcr.judge import Judge, JudgeDown
-from longniang_pcr.sim.simulator import SimDown, Simulator, cn_time_text, gamedata_for_tools
+from longniang_pcr.sim.simulator import SimDown, Simulator, cn_time_text
 from longniang_pcr.ops.names import NameBook
-from longniang_pcr.maze.options import RunOptions, load_enemies, opening_bosses, queue_text
+from longniang_pcr.maze.options import RunOptions, load_enemies, queue_text
 from longniang_pcr.ui.runlog import RunLog
 from longniang_pcr.ops.runner import Halt, Limits, Runner
 from longniang_pcr.ops.stop import HotkeyWatcher, StopFlag, Stopped
 from longniang_pcr.ops.vision.pages import PageBook
-from longniang_pcr.maze import battle, depart, event, finish, map, reward, shop, status, table, team
+from longniang_pcr.maze import battle, depart, event, finish, map, opening, reward, shop, status, table, team
 from longniang_pcr.maze.eyes import Eyes, load_buttons
 from longniang_pcr.maze import exset as EXS
 from longniang_pcr.maze.session import Outcome, Session, summary_lines
 
 TITLE = "新龙娘pcr · 黎明界迷宫"
-ACCOUNT = "data/account.json"
 FLOWS = (depart, map, status, team, battle, reward, event, shop, finish)
 TILES = 31                  # 一整局的格子数（五个区域，最后一格是最终首领）
 
 
 def load_account(log: RunLog) -> Account | None:
     """账号数据（扫描角色和练度写的）。没有、读不了都返回 None，并说清楚。"""
-    path = paths.PROJECT_ROOT / ACCOUNT
+    path = profiles.current().account
     try:
         acc = Account.load(path)
     except FileNotFoundError:
@@ -148,6 +147,8 @@ def intro(log: RunLog, opts: RunOptions, cfg: dict[str, Any]) -> None:
     mz = cfg["maze"]
     log.say("")
     log.say(f"  {TITLE}")
+    if opts.brush_before:
+        log.say(f"  新开一局前按当前排队任务的公会刷难度 {opening.DIFFICULTY}，刷到符合条件的开局后再打。")
     if opts.spend:
         log.say(f"  排队：{queue_text(opts.queue)}（公会:局数）。每一局五个区域走到最终首领跟前，打掉它、结算——成功打完才算一局，每局用 1 张门票"
                 "（这一次勾了「使用门票」）。")
@@ -155,9 +156,13 @@ def intro(log: RunLog, opts: RunOptions, cfg: dict[str, Any]) -> None:
             log.say(f"  分数线 {opts.settle:,}：走到最终首领跟前先算「把它打掉能得多少分」，没到就「撤退（无报酬）」重打——门票不用、不算一局"
                     f"（最多允许 {mz['settle_max_tries']} 局没到分）。")
     else:
-        log.say(f"  公会：{opts.queue[0][0] if opts.queue else GD.SCORE}。五个区域一路走到最终首领跟前就停下、任务结束——没有勾「使用门票」，"
+        guild = opts.queue[0][0] if opts.queue else GD.SCORE
+        log.say(f"  公会：{guild}。五个区域一路走到最终首领跟前就停下、任务结束——没有勾「使用门票」，"
                 "不打最终首领、不会用门票。停下以后这一局交给你。")
-    log.say("  编队、开局三人、招募、遗物、印记、公会管理协会：都问判断模块。商店按分值买，事件照事件表。战斗里只点「立即发动」（全 SET）和四倍速。")
+    log.say("  编队、开局三人、招募、遗物、印记、公会管理协会：都问判断模块。事件照事件表。战斗里只点「立即发动」（全 SET）和四倍速。")
+    log.say("  商店购买策略：" + ("看完整批货，按期望分数购买（V1.05）。" if opts.shop_expected else "按原有购买规则。"))
+    if opts.keep_team:
+        log.say("  普通战斗首次挑战沿用已确认的五人队伍，失败后换队重打。")
     if getattr(opts, "high_star", False):
         log.say("  选遗物奖励只选高星：遗物三选一只在星数最高的几件里挑，挑哪件还是判断模块定（星数看不出来的那次照平常选）。")
     picked = [f.metadata["label"] for f in opts.reroll_fields() if getattr(opts, f.name)]
@@ -190,12 +195,13 @@ def judge_time_lines(times: list[dict[str, Any]]) -> list[str]:
     return [head] + out
 
 
-EX_SEEN = paths.PROJECT_ROOT / "data" / "learned" / "ex_exclude.json"     # 上次在设定里核对「排除设定」的结果
+def exclusion_path() -> Path:
+    return profiles.current().root / "data" / "learned" / "ex_exclude.json"
 
 
 def _ex_seen() -> dict[str, Any]:
     try:
-        d = json.loads(EX_SEEN.read_text(encoding="utf-8"))
+        d = json.loads(exclusion_path().read_text(encoding="utf-8"))
         return d if isinstance(d, dict) else {}
     except (OSError, ValueError):
         return {}
@@ -222,8 +228,9 @@ def ex_exclude(opts: RunOptions, dev: Any, human: Any, log: RunLog, stop: Any) -
         return dataclasses.replace(opts, equip=False)
     log.event("ex_exclude", result=res)
     try:
-        EX_SEEN.parent.mkdir(parents=True, exist_ok=True)
-        EX_SEEN.write_text(json.dumps({"result": res, "at": time.strftime("%Y-%m-%d %H:%M")}, ensure_ascii=False), encoding="utf-8")
+        path = exclusion_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"result": res, "at": time.strftime("%Y-%m-%d %H:%M")}, ensure_ascii=False), encoding="utf-8")
     except OSError:
         pass
     return opts
@@ -234,50 +241,33 @@ def main(argv: list[str] | None = None, soak: int = 0) -> int:
     console.setup()
     opts, rest = RunOptions.from_args(list(sys.argv[1:] if argv is None else argv))
     cfg = config.load()
-    action = "opening" if opts.opening_only else "maze"
-    title = "新龙娘pcr · 刷开局" if opts.opening_only else TITLE
-    log = RunLog.configured(action, cfg)
+    log = RunLog.configured("maze", cfg)
     log.brief = not bool(cfg.get("detail_output", False))
     if rest:
         log.say(f"  ! 这几个参数不认识，没有用上：{' '.join(rest)}")
     enemies = load_enemies(paths.PROJECT_ROOT / "data")
-    if opts.opening_only:
-        choices = opening_bosses(enemies)
-        if GD.canon(opts.opening_guild) not in GD.NAMES or any(set(getattr(opts, key)) - set(names)
-                                                              for key, names in choices.items()):
-            log.say("  × 公会或目标首领无法识别。")
+    if opts.brush_before and not opts.resume:
+        try:
+            opening.preflight(opts, enemies, int(cfg["maze"]["difficulty"]))
+        except opening.OpeningError as exc:
+            log.say(f"  × {exc}")
             log.close()
             return 1
-        if not (opts.opening_dual or opts.opening_boss3 or opts.opening_boss5):
-            log.say("  × 请至少选一个刷开局条件。")
-            log.close()
-            return 1
-        opts = dataclasses.replace(opts, opening_guild=GD.canon(opts.opening_guild), spend=False, resume=False, equip=False, recover=False)
-        soak = 0
-        log.say(f"  {title}：{opts.opening_guild}，区域 3 首领 {'、'.join(opts.opening_boss3) or '任意'}，"
-                f"最终首领 {'、'.join(opts.opening_boss5) or '任意'}。")
-        log.say(f"  首层双角色格：{'要求' if opts.opening_dual else '不限'}；最多 {opts.opening_tries} 次。命中后保留地图。")
-    else:
-        intro(log, opts, cfg)
+    intro(log, opts, cfg)
     if soak:
         log.say(f"  连跑测试：不用门票，十个公会轮着打，每一局走到最终首领跟前就「撤退（无报酬）」再开下一局；"
                 f"每个公会至少成一次、最后连着 {soak} 次不出问题才算完。")
-    account = None if opts.opening_only else load_account(log)
-    if not opts.opening_only and account is None:
+    account = load_account(log)
+    if account is None:
         log.close()
         return 1
     try:
-        gd = gamedata_for_tools(cfg, log) if opts.opening_only else None
-        sim = start_sim(cfg, log, account) if account is not None else None
+        sim = start_sim(cfg, log, account)
     except KeyboardInterrupt:
         log.say("\n  已停止（Ctrl+C）。")
         log.close()
         return 1
-    if opts.opening_only and (gd is None or not ocr.available()):
-        log.say("  × 刷开局需要 PCRCalculator 的角色目录和可用的读字组件。")
-        log.close()
-        return 1
-    if not opts.opening_only and sim is None:
+    if sim is None:
         log.close()
         return 1
     try:
@@ -315,8 +305,7 @@ def main(argv: list[str] | None = None, soak: int = 0) -> int:
     blind = recover_on and not ocr.available()   # 读字的组件不在：看不见「密码 / 验证码 / 支付」这些字，就不许它往回走
     recovery = AFK.Recovery(runner, on=recover_on and not blind, relaunch=bool(cfg["maze"].get("relaunch", True)))
     runner.recovery = recovery
-    if not opts.opening_only:
-        runner.helper = dev_helper(runner, cfg, log)
+    runner.helper = dev_helper(runner, cfg, log)
     hd = cfg.get("hands") if isinstance(cfg.get("hands"), dict) else {}
     hands = None
     if bool(hd.get("on", True)):
@@ -355,16 +344,13 @@ def main(argv: list[str] | None = None, soak: int = 0) -> int:
                     f"头像库认识 {len(faces.known())} 个角色；读字的组件：{'可用' if ocr.available() else '没装好（名字读不了，只靠头像认）'}。")
             units = judge.units
             pages = table.build(*FLOWS)
-        else:
-            units = {unit.id: unit.name for unit in gd.units.values() if unit.playable}
-            pages = table.build(depart, map)
-            del pages["dlg_move"]
         eyes = Eyes(book, faces, NameBook(units), enemies, load_buttons(paths.PROJECT_ROOT / "assets"))
         if judge is not None:
             eyes.relic_table = judge.relics
-        gbook = GD.GuildBook(paths.PROJECT_ROOT / "data" / "learned" / "guilds.json")
+        profile = profiles.current()
+        gbook = GD.GuildBook(profile.guilds)
         shared = {"event_defaults": event.load_defaults(paths.PROJECT_ROOT / "data"), "soak": soak,
-                  "soak_file": paths.PROJECT_ROOT / "logs" / "soak.json", "judge_times": judge_times}
+                  "soak_file": profile.root / "logs" / "soak.json", "judge_times": judge_times, "enemies": enemies}
         if opts.equip:
             opts = ex_exclude(opts, dev, human, log, stop)
         session = Session(runner, pages, opts, cfg, judge, eyes, gbook, recovery, shared)
@@ -406,9 +392,8 @@ def main(argv: list[str] | None = None, soak: int = 0) -> int:
             sim.close()
         faces.save()
         try:
-            lines = summary_lines(title, started, out)
-            summary_name = "opening_summary.txt" if opts.opening_only else "summary.txt"
-            (log.root.parent / summary_name).write_text("\n".join(lines) + "\n", encoding="utf-8")
+            lines = summary_lines(TITLE, started, out)
+            (log.root.parent / "summary.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
             if len(out.rows) > 1:
                 log.say("")
                 log.say("  —— 小结 ——")
@@ -417,7 +402,7 @@ def main(argv: list[str] | None = None, soak: int = 0) -> int:
         except OSError:
             pass
         if out.ending and bool(cfg.get("notify", True)):
-            NT.toast(title, out.ending)
+            NT.toast(TITLE, out.ending)
         if awake:
             AFK.keep_awake(False)
         if hands is not None:

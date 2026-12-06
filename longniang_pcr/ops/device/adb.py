@@ -11,6 +11,8 @@ from typing import Callable
 import cv2
 import numpy as np
 
+from longniang_pcr import paths
+
 PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 
 
@@ -26,6 +28,7 @@ class Adb:
     def __init__(self, adb_path: str | Path, serial: str | None = None):
         self.path = str(adb_path)
         self.serial = serial
+        self.env = paths.portable_env()
 
     def _base(self, use_serial: bool = True) -> list[str]:
         cmd = [self.path]
@@ -46,6 +49,7 @@ class Adb:
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
+                env=self.env,
                 timeout=timeout,
             )
         except subprocess.TimeoutExpired:
@@ -58,6 +62,7 @@ class Adb:
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
+                env=self.env,
                 timeout=timeout,
             )
             return p.returncode, p.stdout, p.stderr
@@ -129,6 +134,7 @@ class Adb:
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
+            env=self.env,
         )
 
 

@@ -453,7 +453,7 @@ class Eyes:
             return None
         return rid
 
-    def bought_relic(self, img: np.ndarray, series: str) -> int | None:
+    def bought_relic(self, img: np.ndarray, series: str | None) -> int | None:
         """从「购买完毕」的回执里读取实际商品名。"""
         for _, text in ocr.label_reads(img, (476, 278, 328, 40), ink=None):
             match = re.search(r"购买了([^。！]+)", re.sub(r"\s+", "", text))

@@ -73,7 +73,18 @@ class AreaMap:
         return sorted(c for c, r in self.rows.items() if "extreme" in r.values())
 
     def nexts(self, col: int, ly: int, thr: float) -> list[int]:
-        return sorted(lb for (la, lb), s in self.edges.get(col, {}).items() if la == ly and s >= thr)
+        return sorted(lb for (la, lb), score in self.edges.get(col, {}).items()
+                      if la == ly and score >= thr and not self._crossed(col, la, lb, score, thr))
+
+    def _crossed(self, col: int, la: int, lb: int, score: float, thr: float) -> bool:
+        """两条过阈值的线交叉成 X 时，只弃掉得分较低的线。"""
+        return any((a - la) * (b - lb) < 0 and other >= thr and other > score
+                   for (a, b), other in self.edges.get(col, {}).items())
+
+    def crossed(self, thr: float) -> list[tuple[int, int, int, float]]:
+        """列出因交叉被排除的连线，供地图识别日志使用。"""
+        return [(col, la, lb, score) for col, edges in sorted(self.edges.items()) for (la, lb), score in sorted(edges.items())
+                if score >= thr and self._crossed(col, la, lb, score, thr)]
 
     def describe(self, thr: float) -> list[str]:
         out = []

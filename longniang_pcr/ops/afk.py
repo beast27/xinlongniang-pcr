@@ -244,10 +244,12 @@ class Recovery:
     """挂在 Runner 上：认不出的画面先交给它看一眼，它能处理就点一下，不能处理就让 Runner 照旧等到超时停下。
     读不了字的时候（read_screen 返回 None）什么都不点：正在往回走就停下说明，平时就当没有这个功能。"""
 
-    def __init__(self, runner: Any, on: bool = True, relaunch: bool = True):
+    def __init__(self, runner: Any, on: bool = True, relaunch: bool = True, *, opening: bool = False):
         self.r = runner
         self.on = bool(on)
         self.relaunch_on = bool(relaunch)           # 游戏闪退 / 卡死时要不要替你重新启动它
+        self.opening = opening
+        self.opened_maze = False                   # 用读字找到过冒险页上的黎明界入口
         self.relaunches = 0
         self.last_fg = 0.0
         self.net_times: list[float] = []
@@ -265,6 +267,10 @@ class Recovery:
         self.log: list[str] = []                # 这一次运行里处理过什么（给最后的小结用）
 
     # ---- 流程那边调用 ----
+    def for_opening(self) -> Recovery:
+        """刷图登录挤掉模拟器会话。进刷到的局之前，恢复次数单独计算。"""
+        return Recovery(self.r, on=self.on or self.can_see(), relaunch=self.on and self.relaunch_on, opening=True)
+
     def begin(self, why: str) -> None:
         """流程认出了「日期变更」之类：从现在起是“往迷宫走”的状态。"""
         from longniang_pcr.ops.runner import Halt
@@ -274,15 +280,18 @@ class Recovery:
                 raise Halt(f"这一次运行里已经从游戏外面走回迷宫 {MAX_EPISODES} 次了（{why}），不太对劲，停下")
             self.pokes, self.last_poke, self.nav_streak = 0, 0.0, 0
             self.r.limits.max_seconds += EPISODE_SECONDS      # 走回来这段路不占原来的时间额度
-            self.r.log.say(f"      —— {why}：我自己走回迷宫（标题画面 → 主页 → 冒险 → 黎明界迷宫），这段路上只点「确认」「跳过」「关闭」「冒险」和画面中间 ——")
-            self.r.log.event("recover_begin", why=why, episode=self.episodes)
+            reason = f"刷开局后重新登录（{why}）" if self.opening else why
+            self.r.log.say(f"      —— {reason}：我自己走回迷宫（标题画面 → 主页 → 冒险 → 黎明界迷宫），这段路上只点「确认」「跳过」「关闭」「冒险」和画面中间 ——")
+            event = "opening_recover_begin" if self.opening else "recover_begin"
+            self.r.log.event(event, why=why, episode=self.episodes)
             self.log.append(why)
         self.recovering, self.why = True, why
 
     def done(self, where: str) -> None:
         if self.recovering:
             self.r.log.say(f"      —— 回到「{where}」了，接着原来的流程 ——")
-            self.r.log.event("recover_done", where=where, acts=self.acts, pokes=self.pokes)
+            event = "opening_recover_done" if self.opening else "recover_done"
+            self.r.log.event(event, where=where, acts=self.acts, pokes=self.pokes)
         self.recovering = False
 
     # ---- Runner 那边调用 ----
@@ -299,7 +308,7 @@ class Recovery:
         if items is None:                            # 看不见字：不点。正在往回走的话连着几次都看不见就停下说明
             self.blind += 1
             self.last_act = now
-            if self.recovering and self.blind >= BLIND_MAX:
+            if self.recovering and not self.opening and self.blind >= BLIND_MAX:
                 self.r.log.shot(seen.img, "afk_blind", png=True)
                 self.r.log.event("halt", why="afk_blind", n=self.blind)
                 raise Halt(BLIND)
@@ -357,6 +366,8 @@ class Recovery:
         res = self.r.tap(seen, act.box, act.label)
         self.last_act = time.time()
         if res == "tapped":
+            if self.opening and act.kind == "lab":
+                self.opened_maze = True
             if act.kind not in ("relic_result", "battle_resume"):       # 一局里的正常画面，不算「替你点的」次数
                 self.acts += 1
             self.r.limits.max_taps += 1          # 这些不算进本来的点击额度

@@ -14,10 +14,11 @@ from typing import Any
 
 from longniang_pcr.ui import console
 from longniang_pcr.maze import guilds as GD
+from longniang_pcr.maze import checkpoint, opening
 from longniang_pcr.maze.options import RunOptions
-from longniang_pcr.ops.runner import Runner
+from longniang_pcr.ops.runner import Halt, Runner
 from longniang_pcr.maze.score import shortfall
-from longniang_pcr.maze.state import LapResult, RunState
+from longniang_pcr.maze.state import CONFIRMED, LapResult, RunState
 from longniang_pcr.maze.loop import Ctx, Loop, Page
 
 KIND_CN = {"normal": "普通", "extreme": "极难", "boss": "首领"}
@@ -53,6 +54,7 @@ class Session:
         self.shared = dict(shared or {})         # 每一局都要的不变的东西（事件表的默认选法）
         self.soak = int(self.shared.get("soak") or 0)        # 只在开发时：连跑测试要连着成几次（0 = 不是连跑测试）
         self.out = Outcome()
+        self.opening_account_revision: str | None = None
         self.trips = 0                           # 出发过几次（重开的也算）
         self.base = (runner.limits.max_taps, runner.limits.max_seconds) if getattr(runner, "limits", None) else None
 
@@ -88,14 +90,64 @@ class Session:
         opts = dataclasses.replace(self.opts, resume=resume)
         ctx = Ctx(self.r, state, opts, self.cfg, judge=self.judge, eyes=self.eyes, recovery=self.recovery, services=dict(self.shared))
         console.progress(guild=guild, lap=lap, laps=laps, area=1, wins=0, losses=0, score="")
+        if opts.brush_before:
+            if resume:
+                ctx.services["resume_only"] = True
+            else:
+                seen = self.r.observe()
+                if seen.page not in ("home", "adventure", "lab_home"):
+                    raise Halt("请先把游戏切到主页、冒险页或迷宫首页。已有一局时可以选「接着打」")
+                if seen.page == "lab_home":
+                    state.passes_before = self.eyes.passes(seen.img)
+                try:
+                    opening.preflight(opts, self.shared["enemies"], int(self.cfg["maze"]["difficulty"]))
+                    if self.opening_account_revision is None:
+                        self.opening_account_revision = opening.load_login().revision
+                    if not opening.run_worker(opts, guild, self.r.stop, until_match=True,
+                                              account_revision=self.opening_account_revision):
+                        raise opening.OpeningError("刷开局未成功，请查看上面的输出")
+                except (opening.OpeningError, OSError) as exc:
+                    raise Halt(str(exc)) from exc
+                checkpoint.discard(ctx)
+                ctx.services["prepared_opening"] = True
+                ctx.services["refresh_opening"] = seen.page == "lab_home"
+                state.pass_unsure = state.passes_before is None
+                self._reset_limits()
+                self.log.say("  正在进入刷到的一局。刷开局触发的重登录会单独处理。若游戏要求手动登录，请用同一账号。")
         self.log.event("lap", guild=guild, lap=lap, of=laps, trip=self.trips, options=opts.to_dict())
+        state.game_started = time.monotonic()
         try:
             res = Loop(ctx, self.pages).run()
+        except (Exception, KeyboardInterrupt) as exc:
+            self._record_game(state, reason=str(exc))
+            raise
         finally:
             if self.judge is not None:
                 self.judge.stop_precompute()     # 这一局结束了：没算完的预算作废
+        self._record_game(state, res)
         self._row(state.guild, state, res)
         return res
+
+    def _record_game(self, state: RunState, result: LapResult | None = None, reason: str = "") -> None:
+        if state.stage < CONFIRMED and not (state.moves or state.cleared or state.hud.chars is not None):
+            return
+        inventory = state.relics if state.settlement_relics is None else state.settlement_relics
+        catalog = getattr(self.judge, "gd", None)
+        strength = catalog.relic_strength(inventory) if catalog is not None and state.hud.relics == len(inventory) else None
+        elapsed = result.seconds if result is not None else time.monotonic() - state.game_started
+        cleared = result.cleared if result is not None else state.cleared
+        status = "通关" if cleared else "中断" if result is None else "暂停" if result.hold else "未通关"
+        if result is not None:
+            reason = ("停在最终首领前" if result.hold else "撤退重打" if state.settled == "redo" else result.why)
+        partial = state.took_over and state.played_before is None
+        game = {"id": state.game_id, "number": self.trips, "at": time.time() - elapsed, "guild": state.guild,
+                "cleared": cleared, "result": status, "reason": reason,
+                "actual_score": result.actual_score if result is not None else state.actual_score,
+                "characters": state.hud.chars, "relics": state.hud.relics, "strength": strength,
+                "seconds": round((state.played_before or 0) + elapsed, 1), "partial": partial,
+                "bosses": {str(area): name for area, name in state.defeated_bosses.items()}}
+        self.log.event("game_summary", **game)
+        console.progress(stats_game=game)
 
     def _reset_limits(self) -> None:
         """下一局：点击和时间的额度从头算，「疲劳」也清零。"""
@@ -108,8 +160,7 @@ class Session:
 
     def _row(self, guild: str, s: RunState, res: LapResult) -> None:
         redo = s.settled == "redo"
-        result = ("命中开局，保留地图" if res.opening_match else "未命中，保留地图" if res.opening_match is False else
-                  "打通了" if res.cleared else "停在最终首领跟前" if res.hold else "没到分，撤退重打" if redo
+        result = ("打通了" if res.cleared else "停在最终首领跟前" if res.hold else "没到分，撤退重打" if redo
                   else f"撤退（{res.why or '没写原因'}）")
         shown = "（接手的一局）" if s.took_over else guild
         self.out.rows.append(Row(len(self.out.rows) + 1, shown, result, res.seconds / 60.0, len(s.moves),
@@ -124,7 +175,8 @@ class Session:
                          f"普通战 {s.score_wins['normal']} 场、极难 {s.score_wins['extreme']} 场），{shortfall(res.score)}。")
         if (res.cleared or res.at_final) and not s.history_unseen and self.guild_book is not None:
             score = res.actual_score if res.actual_score is not None else res.score
-            self.guild_book.record(guild, score, res.seconds / 60.0, "cleared" if res.cleared else "final")
+            self.guild_book.record(guild, score, res.seconds / 60.0, "cleared" if res.cleared else "final",
+                                   "actual" if res.actual_score is not None else "estimate")
             self.guild_book.save()
 
     def _rest(self) -> None:
@@ -190,34 +242,7 @@ class Session:
         return out
 
     # ---------------------------------------------------------------- 一次运行
-    def run_opening(self) -> Outcome:
-        out, limit = self.out, self.opts.opening_tries
-        guild = self._guild(self.opts.opening_guild)
-        attempts = 0
-        while attempts < limit:
-            self.shared["opening_last"] = attempts + 1 == limit
-            self.log.say(f"  刷开局第 {attempts + 1}/{limit} 次。")
-            console.progress(restarts=attempts)
-            result = self._trip(guild, attempts + 1, limit, resume=False)
-            if not result.ok:
-                out.code, out.ending = 1, f"通行证核对失败，停止重刷：{result.pass_note}"
-                self.log.say(f"  {out.ending}。")
-                return out
-            if (result.state or {}).get("took_over") and result.restart:
-                self.log.say("  启动前已存在的进度已撤退，开始第一轮新开局。")
-                continue
-            attempts += 1
-            if result.opening_match is not None or not result.restart:
-                out.code = 0 if result.opening_match else 1
-                out.ending = result.why or "开局未确认，已停止"
-                self.log.say(f"  {out.ending}。")
-                return out
-        out.code, out.ending = 1, f"已达到 {limit} 次，未刷到符合条件的开局"
-        return out
-
     def run(self) -> Outcome:
-        if self.opts.opening_only:
-            return self.run_opening()
         if self.soak:
             return self.run_soak()
         out, opts, mz = self.out, self.opts, self.cfg["maze"]

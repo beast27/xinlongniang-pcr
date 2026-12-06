@@ -1,8 +1,4 @@
-"""项目路径与运行环境目录。
-
-项目本体放在用户指定的文件夹（路径里有中文）。界面记住的选择、临时文件放在纯英文目录
-（Windows 上是 %LOCALAPPDATA%\\xinlongniang-pcr-beast27），和原版分开。
-"""
+"""程序可移动，运行数据都从当前程序目录定位。"""
 from __future__ import annotations
 
 import os
@@ -10,16 +6,14 @@ import time
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-RUNTIME_NAME = "xinlongniang-pcr-beast27"
+RUNTIME_NAME = "runtime"
 
 
 def runtime_dir() -> Path:
-    """纯英文的目录（界面记住的选择、临时文件）。"""
-    base = Path(os.environ["LOCALAPPDATA"]) if os.environ.get("LOCALAPPDATA") else Path.home() / ".cache"
-    override = os.environ.get("LNPCR_RUNTIME")
-    p = Path(override) if override else base / RUNTIME_NAME
-    if p == base / "xinlongniang-pcr":  # 随源码附带的原版启动器会传入旧的默认目录
-        p = base / RUNTIME_NAME
+    """运行环境、依赖、缓存、界面设置和临时文件。"""
+    p = (PROJECT_ROOT / RUNTIME_NAME).resolve()
+    if p == PROJECT_ROOT or not p.is_relative_to(PROJECT_ROOT):
+        raise OSError("runtime 必须位于程序目录内")
     p.mkdir(parents=True, exist_ok=True)
     return p
 
@@ -28,6 +22,18 @@ def tmp_dir() -> Path:
     p = runtime_dir() / "tmp"
     p.mkdir(parents=True, exist_ok=True)
     return p
+
+
+def portable_env() -> dict[str, str]:
+    root, tmp = runtime_dir(), tmp_dir()
+    env = dict(os.environ, TMP=str(tmp), TEMP=str(tmp), TMPDIR=str(tmp),
+               XDG_CACHE_HOME=str(root / "cache"), UV_CACHE_DIR=str(root / "cache" / "uv"),
+               ANDROID_USER_HOME=str(root / ".android"), ANDROID_SDK_HOME=str(root),
+               DOTNET_CLI_HOME=str(root), DOTNET_BUNDLE_EXTRACT_BASE_DIR=str(root / "dotnet"),
+               PYTHONNOUSERSITE="1", PYTHONUTF8="1", PIP_CONFIG_FILE=os.devnull)
+    for key in ("PYTHONHOME", "PYTHONPATH", "PIP_TARGET", "PIP_PREFIX", "PIP_USER"):
+        env.pop(key, None)
+    return env
 
 
 def devmode(root: Path | None = None) -> bool:

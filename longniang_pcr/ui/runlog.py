@@ -26,7 +26,7 @@ import numpy as np
 import psutil
 
 from longniang_pcr.ops import imgio
-from longniang_pcr import paths
+from longniang_pcr import paths, profiles
 
 LAP_DIR = re.compile(r"^\d{8}-\d{6}_")
 
@@ -41,7 +41,7 @@ def laps_root(root: Path | None = None) -> Path:
     """运行记录放在哪：logs/laps。（开发时单独放 logs/测试版 的那一支，出 V1.0 时删了。）"""
     if root is not None:
         return root
-    return paths.logs_dir() / LAPS
+    return project_laps(profiles.current().root)
 
 
 def project_laps(project: Path) -> Path:
@@ -207,7 +207,7 @@ def save_run(project: Path, record: dict[str, Any], keep: int = RUNS_SHOWN) -> P
         return None
 
 
-def run_records(project: Path, limit: int = RUNS_SHOWN) -> list[dict[str, str]]:
+def run_records(project: Path, limit: int = RUNS_SHOWN) -> list[dict]:
     """运行记录，新的在前：[{when, title, head, text}]。读不了的那条跳过。"""
     try:
         files = sorted((f for f in (Path(project) / "logs" / RUNS).iterdir() if f.suffix == ".json" and LAP_DIR.match(f.name)),
@@ -219,11 +219,26 @@ def run_records(project: Path, limit: int = RUNS_SHOWN) -> list[dict[str, str]]:
         try:
             d = json.loads(f.read_text(encoding="utf-8"))
             started = float(d.get("started"))
-        except (OSError, ValueError, TypeError):
+            ended = float(d.get("ended") or started)
+        except (OSError, ValueError, TypeError, AttributeError):
             continue
-        out.append({"when": time.strftime("%m-%d %H:%M", time.localtime(started)), "title": str(d.get("title") or ""),
-                    "head": str(d.get("head") or "")[:80], "text": str(d.get("text") or "")[:4000]})
+        out.append({"id": f.stem, "key": d.get("key"), "started": started, "ended": ended,
+                    "when": time.strftime("%m-%d %H:%M", time.localtime(started)), "title": str(d.get("title") or ""),
+                    "head": str(d.get("head") or ""), "text": str(d.get("text") or ""),
+                    "games": d.get("games")})
     return out
+
+
+def clear_run_records(project: Path) -> int:
+    folder = project / "logs" / RUNS
+    if not folder.resolve().is_relative_to(project.resolve()):
+        raise ValueError("运行记录目录不在当前账号档案内。")
+    removed = 0
+    for file in folder.glob("*.json"):
+        if LAP_DIR.match(file.name) and file.is_file():
+            file.unlink(missing_ok=True)
+            removed += 1
+    return removed
 
 
 def lap_dirs(root: Path | None = None) -> list[Path]:

@@ -6,8 +6,13 @@
   - 每个节点在整张图上的位置按数据库的列、行算（第 1 列中心 x = 91，每列 179.75；三行 y = 176 / 341 / 506）；
   - 每个节点挑一屏它在中间附近的，量六边形里蓝紫色（普通）或金色（大节点）的点占多少。
 
-解锁了的节点在真机上都量过（这个账号 41 个全解锁）：蓝紫色 0.25～0.70，金色 0.41～0.55，背景是 0。
-没解锁的样子这个账号里没有，没见过：颜色明显没有（≤ 0.03）才算没解锁，介于中间的算「拿不准」，整页不用（沿用上一份）。
+解锁了的节点在真机上都量过（用户的账号 41 个全解锁）：蓝紫色 0.25～0.70，金色 0.41～0.55，背景是 0。
+没解锁的样子（2026-12-06 另一位玩家的截图：开到 30 号，31 号以后没开）：普通节点还是蓝紫色的（以前因此被当成解锁了，
+32～40 号「亮着」、31 号却没开，前后接不上，整页没用），但是
+  - 左上角挂着一把金色的锁（锁那一块金色占 0.65～0.68；解锁了的普通节点是 0）；
+  - 中间的图标是灰的（图标那一块又亮又不带颜色的点：解锁了的 0.27～0.64，没解锁的 0）；
+  金色大节点没解锁时是暗金色（金色 0，可以解锁了的 31 号也是），照原来的办法就认得出。
+普通节点：挂着锁、或者图标是灰的 = 没解锁；不挂锁、图标是白的、蓝紫色够 = 解锁了；介于中间的算「拿不准」，整页不用（沿用上一份）。
 节点的排法和数据库对不上（游戏加了节点）也不读。
 """
 from __future__ import annotations
@@ -40,6 +45,10 @@ VIEW_X = (70, 1180)                      # 一屏里节点中心落在这个范�
 BOTTOM_MAX_X = 1000                      # 下面一行在这以右会被「批量解锁」「前往可解锁地点」两个圆钮挡住
 DISK_R = 30
 LIT_BLUE, LIT_GOLD, DARK = 0.15, 0.20, 0.03
+LOCK_DX, LOCK_DY, LOCK_R = -43, -40, 14       # 没解锁的节点左上角那把金锁：中心相对节点中心的位置、量多大一块
+LOCK_ON = 0.40                                # 锁那一块金色占这么多 = 挂着锁（真机：挂锁的 0.65～0.68，解锁了的普通节点 0）
+ICON_R = 25                                   # 节点中间图标那一块（边长 2 × ICON_R）
+WHITE_ON, WHITE_OFF = 0.15, 0.05              # 图标那一块又亮又不带颜色的点（白色图标）：解锁了的 0.27～0.64，没解锁的 0
 
 
 @dataclass
@@ -85,11 +94,40 @@ def fractions(norm: np.ndarray, x: float, y: float, r: int = DISK_R) -> tuple[fl
     return float(blue), float(gold)
 
 
+def lock_fraction(norm: np.ndarray, x: float, y: float) -> float:
+    """节点左上角挂锁的那一块里，亮金色的点占多少。"""
+    lx, ly = int(round(x + LOCK_DX)), int(round(y + LOCK_DY))
+    p = norm[max(0, ly - LOCK_R):ly + LOCK_R, max(0, lx - LOCK_R):lx + LOCK_R]
+    if p.size == 0:
+        return 0.0
+    hsv = cv2.cvtColor(p, cv2.COLOR_BGR2HSV).astype(np.int32)
+    return float(((hsv[..., 0] >= 15) & (hsv[..., 0] <= 35) & (hsv[..., 1] > 120) & (hsv[..., 2] > 170)).mean())
+
+
+def white_fraction(norm: np.ndarray, x: float, y: float) -> float:
+    """节点中间图标那一块里，又亮又不带颜色的点（白色的图标）占多少。"""
+    xi, yi = int(round(x)), int(round(y))
+    p = norm[max(0, yi - ICON_R):yi + ICON_R, max(0, xi - ICON_R):xi + ICON_R]
+    if p.size == 0:
+        return 0.0
+    hsv = cv2.cvtColor(p, cv2.COLOR_BGR2HSV).astype(np.int32)
+    return float(((hsv[..., 1] < 60) & (hsv[..., 2] > 200)).mean())
+
+
 def mark(norm: np.ndarray, x: float, y: float, rare: bool) -> str:
     blue, gold = fractions(norm, x, y)
-    if (gold if rare else blue) >= (LIT_GOLD if rare else LIT_BLUE):
+    if rare:                                    # 金色大节点：解锁了是亮金色，没解锁（挂锁的、能解锁还没解锁的）是暗金色
+        if gold >= LIT_GOLD:
+            return "lit"
+        if blue <= DARK and gold <= DARK:
+            return "dark"
+        return "unsure"
+    if lock_fraction(norm, x, y) >= LOCK_ON:    # 左上角挂着金锁：没解锁
+        return "dark"
+    white = white_fraction(norm, x, y)
+    if blue >= LIT_BLUE and white >= WHITE_ON:
         return "lit"
-    if blue <= DARK and gold <= DARK:
+    if (blue <= DARK and gold <= DARK) or white <= WHITE_OFF:      # 没有颜色、或者图标是灰的：没解锁
         return "dark"
     return "unsure"
 

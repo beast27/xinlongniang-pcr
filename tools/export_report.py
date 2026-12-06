@@ -19,7 +19,7 @@ from typing import Any, Callable
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from longniang_pcr import config, paths  # noqa: E402
+from longniang_pcr import config, paths, profiles  # noqa: E402
 from longniang_pcr.ui import console, runlog
 
 LAPS = 3                    # 装最近几局
@@ -119,12 +119,13 @@ def build(root: Path | None = None, out: Path | None = None, laps: int = LAPS, m
           say: Callable[[str], None] = print) -> Path:
     """打包，返回 zip 的路径。"""
     root = Path(root or paths.PROJECT_ROOT)
+    profile_root = profiles.current().root if root == paths.PROJECT_ROOT else root
     out_dir = Path(out or root / OUT_DIR)
     out_dir.mkdir(parents=True, exist_ok=True)
     target = out_dir / f"新龙娘pcr_排查包_{time.strftime('%Y%m%d-%H%M%S')}.zip"
     budget = max_mb * 1024 * 1024
     used, skipped, counts = 0.0, 0, {"laps": 0, "shots": 0}
-    lap_dirs = runlog.lap_dirs(runlog.project_laps(root))[-laps:] if laps > 0 else []
+    lap_dirs = runlog.lap_dirs(runlog.project_laps(profile_root))[-laps:] if laps > 0 else []
     newest_first = list(reversed(lap_dirs))
     big: list[str] = []
     with zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED) as z:
@@ -157,17 +158,22 @@ def build(root: Path | None = None, out: Path | None = None, laps: int = LAPS, m
                     z.writestr(name, f.read_bytes()[-BATTLES_TAIL:])
                 except OSError:
                     pass
-        battles = root / "logs" / "battles.jsonl"
+        battles = profile_root / "logs" / "battles.jsonl"
         if battles.is_file():
             try:
                 data = battles.read_bytes()[-BATTLES_TAIL:]
                 z.writestr("battles.jsonl", data[data.find(b"\n") + 1:] if len(data) == BATTLES_TAIL else data)
             except OSError:
                 pass
-        for rel in ("config/settings.json", "data/account.json", "logs/soak.json"):
-            if (root / rel).is_file():
-                add(root / rel, rel)
-        learned = root / "data" / "learned"
+        if profile_root == root:
+            if (root / "config" / "settings.json").is_file():
+                add(root / "config" / "settings.json", "config/settings.json")
+        else:
+            z.writestr("config/settings.json", json.dumps(config.load(), ensure_ascii=False, indent=2))
+        for rel in ("data/account.json", "logs/soak.json"):
+            if (profile_root / rel).is_file():
+                add(profile_root / rel, rel)
+        learned = profile_root / "data" / "learned"
         for p in sorted(learned.glob("*.json")) if learned.is_dir() else []:
             if p.stat().st_size <= SMALL_MB * 1024 * 1024:
                 add(p, f"learned/{p.name}")

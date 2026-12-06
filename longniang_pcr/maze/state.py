@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
 from typing import Any
+from uuid import uuid4
 
 from longniang_pcr.maze.route import AreaMap, Route
 
@@ -45,6 +46,7 @@ class Fight:
     said_defeat: bool = False                    # 失败页面上该说的话说过了
     hp: int | None = None                        # 这一次打的时候最后读到敌人还剩多少血（战斗画面顶上那行数；没有 / 没读到 None）
     hp_top: int | None = None                    # 敌人的总血量（读到过一次就记着，后面的读数拿它核对）
+    kept: bool = False                          # 普通战斗沿用了队伍编组中的五人
     score_tile: bool = False                     # 普通/极难战斗格，活动中的战斗不计入结算分
 
 
@@ -106,9 +108,17 @@ class RunState:
     route: Route | None = None
     # ---- 战斗 ----
     fight: Fight | None = None
+    team_now: list[int] | None = None             # 单队编组最近一次开打时确认的成员
+    team_now_hands: int = -1
+    ex_moved: bool = False                        # 首领编队可能取走了单队的特别装备
     wins: dict[str, int] = field(default_factory=lambda: {k: 0 for k in BATTLE_KINDS})
     score_wins: dict[str, int] = field(default_factory=lambda: {"normal": 0, "extreme": 0})
     losses: int = 0
+    defeated_bosses: dict[int, str] = field(default_factory=dict)
+    game_id: str = field(default_factory=lambda: uuid4().hex)
+    game_started: float = 0.0
+    played_before: float | None = None
+    settlement_relics: list[Any] | None = None
     # ---- 怎么结束的 ----
     retreat: bool = False                        # 决定撤退：回到地图就点「撤退（无报酬）」
     restart: bool = False                        # 撤退以后重开一局
@@ -207,4 +217,3 @@ class LapResult:
     score: int | None = None
     actual_score: int | None = None
     state: dict[str, Any] = field(default_factory=dict)
-    opening_match: bool | None = None

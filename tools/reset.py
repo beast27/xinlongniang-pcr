@@ -6,7 +6,7 @@
   data/account.json     「扫描角色和练度」写的账号数据
   排查包/               导出过的排查包
   config/settings.json  改回默认设置
-  界面记住的选择、临时文件（在 %LOCALAPPDATA%\\xinlongniang-pcr 里）
+  界面记住的选择、临时文件（在 runtime/ 里）
 不动的：程序本身（exe、longniang_pcr、tools、assets、data 里随版本带的资料表）、Python 运行环境、判断模块、游戏和模拟器。
 
 清之前把要清的东西列出来；从界面上点的已经在界面上确认过，命令行里会再问一遍（默认是「不」）。清掉以后找不回来。
@@ -31,11 +31,6 @@ IN_ROOT = (("logs", "运行记录和截图、每场战斗的记录"), ("data/lea
 # 运行环境那个文件夹里要清的
 IN_RT = (("gui_prefs.json", "界面记住的选择"), ("tmp", "临时文件"), ("sim_cache.sqlite", "模拟结果的缓存"))
 SETTINGS = "config/settings.json"
-
-
-def runtime_dir() -> Path:
-    base = os.environ.get("LNPCR_RUNTIME") or os.path.join(os.environ.get("LOCALAPPDATA", str(Path.home() / ".cache")), "xinlongniang-pcr-beast27")
-    return Path(base)
 
 
 def default_settings(root: Path) -> str | None:
@@ -138,15 +133,25 @@ def ask_no(prompt: str) -> bool:
 
 def run(args: list[str], root: Path = ROOT, rt: Path | None = None, ask: Callable[[str], bool] = ask_no,
         say: Callable[[str], None] = print, from_gui: bool | None = None) -> int:
-    rt = rt or runtime_dir()
+    rt = rt or root / "runtime"
     from_gui = os.environ.get("LNPCR_GUI") == "1" if from_gui is None else from_gui
     say("")
     say("  恢复初始状态：把新龙娘pcr 变回刚拿到手时的样子。")
     if not (root / "tools" / "gui.py").is_file() or not (root / "longniang_pcr" / "__init__.py").is_file():
         say(f"  × {root} 看着不像新龙娘pcr 的文件夹（里面没有 tools/gui.py），什么都没动。")
         return 1
-    todo = plan(root, rt)
-    reset_settings = settings_changed(root)
+    profile_root = root
+    if root == ROOT and rt == root / "runtime":
+        if str(root) not in sys.path:
+            sys.path.insert(0, str(root))
+        from longniang_pcr import profiles
+
+        profile_root = profiles.current().root
+        if profile_root != root:
+            rt = profile_root
+            say("  本次恢复适用于当前账号档案。")
+    todo = plan(profile_root, rt)
+    reset_settings = settings_changed(root) if profile_root == root else (profile_root / SETTINGS).is_file()
     if not todo and not reset_settings:
         say("  已经是刚拿到手时的样子了，没有要清的。")
         return 0
@@ -154,7 +159,7 @@ def run(args: list[str], root: Path = ROOT, rt: Path | None = None, ask: Callabl
     for p, what, n, size in todo:
         say(f"    · {what}：{p}" + (f"（{n} 个文件，{human(size)}）" if p.is_dir() else ""))
     if reset_settings:
-        say(f"    · 设置改回默认：{root.joinpath(*SETTINGS.split('/'))}")
+        say(f"    · 设置改回默认：{profile_root / SETTINGS}")
     say("  不动的：程序本身、Python 运行环境、判断模块、游戏和模拟器。")
     if "--yes" not in args and not from_gui and not ask("  确定要恢复初始状态吗？"):      # 界面上点的：点之前已经在界面上确认过了
         say("  没有恢复，什么都没动。")
@@ -163,9 +168,12 @@ def run(args: list[str], root: Path = ROOT, rt: Path | None = None, ask: Callabl
     for p, _what, _n, _size in todo:
         left += wipe(p)
     if reset_settings:
-        f = root.joinpath(*SETTINGS.split("/"))
+        f = profile_root / SETTINGS
         try:
-            f.write_text(default_settings(root) or "", encoding="utf-8", newline="\n")
+            if profile_root == root:
+                f.write_text(default_settings(root) or "", encoding="utf-8", newline="\n")
+            else:
+                f.unlink(missing_ok=True)
         except OSError as e:
             say(f"  ! 设置没改回去（{e}）。")
     if left:

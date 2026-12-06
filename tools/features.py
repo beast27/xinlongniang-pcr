@@ -32,7 +32,7 @@ class Feature:
 
 MAZE = Feature("maze", "黎明界迷宫", "照排队表一局一局打；不勾「使用门票」只打一局，走到最终首领跟前停下",
                "tools/maze.py", group="main")
-OPENING = Feature("opening", "刷开局", "筛选首领与首层路线，命中后保留地图", "tools/maze.py", group="hidden")
+OPENING = Feature("opening", "刷开局", "登录游戏账号，筛选并保留黎明界开局", "tools/opening.py", group="hidden", sim=False)
 OTHERS: list[Feature] = [                       # 「其他」那一栏只有按钮，不带说明
     Feature("scan", "扫描持有角色", "根据编组列表的头像更新持有名单", "tools/scan.py",
             confirm="请把游戏停在「角色一览」。程序会打开「我的队伍编组」，取消选中底栏的全部角色，再滚动识别头像，最后点「取消」。扫完整轮后将覆盖本地持有名单，仍持有的角色沿用原练度。现在开始吗？"),
@@ -74,7 +74,7 @@ def all_features(root: Path = ROOT) -> dict[str, Feature]:
 
 
 def command(feature: Feature, opts: RunOptions | None, python: str, root: Path = ROOT) -> list[str]:
-    """启动功能脚本；迷宫任务和刷开局共用迷宫入口。"""
+    """启动功能脚本。"""
     cmd = [python, str(root / feature.script), *feature.args]
     if feature.key in (MAZE.key, OPENING.key):
         cmd += (opts or RunOptions()).to_args()

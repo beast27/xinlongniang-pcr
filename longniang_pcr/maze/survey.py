@@ -17,7 +17,7 @@ from typing import Any
 
 import numpy as np
 
-from longniang_pcr.maze.route import KIND_NAMES, AreaMap
+from longniang_pcr.maze.route import KIND_NAMES, AreaMap, row_name
 from longniang_pcr.ops.runner import Halt, Runner, Seen
 from longniang_pcr.ops.vision import routes as RT
 from longniang_pcr.ops.vision import tiles as TL
@@ -381,5 +381,10 @@ class Survey:
                     edges={str(c): {f"{la}>{lb}": s for (la, lb), s in e.items()} for c, e in self.map.edges.items()})
         if missing:
             raise Halt(f"第 {missing} 列和下一列之间的连线没看到，地图不完整")
+        crossed = self.map.crossed(self.thr)
+        if crossed:
+            details = "、".join(f"第 {c} 列 {row_name(a)}→{row_name(b)}（{score:.2f}）" for c, a, b, score in crossed)
+            r.log.say(f"      已排除与更高分连线交叉的地图连线：{details}。")
+            r.log.event("survey_crossed", area=self.map.area, lines=crossed)
         self.final = cur
         return self.map

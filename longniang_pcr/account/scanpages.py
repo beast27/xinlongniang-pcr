@@ -586,6 +586,9 @@ class Pages:
             if same >= 2:
                 break
         res = AL.read(frames)
+        if res.nodes is None:                   # 没读成：拖的这几屏存下来，导出排查包就能看到是哪里不对（2026-12-06：以前一张都不存）
+            for k, f in enumerate(frames):
+                self.log.shot(f, f"alpha_fail_{k}")
         self.tap(self.BACK_BOX, "左上角返回（迷宫首页）")
         self.sleep(1.0)
         return res

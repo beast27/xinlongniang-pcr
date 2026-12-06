@@ -136,12 +136,13 @@ class Runner:
         self.log.keep(img)
         return Seen(img, self.book.recognize(img))
 
-    def observe(self, quiet: bool = False) -> Seen:
+    def observe(self, quiet: bool = False, *, unknown_timeout: float = 0.0) -> Seen:
         """等到出现一个认识的、可以操作的页面（连续两次看到同一个页面才算数）。
 
         认不出的画面：先等 unknown_timeout 秒（过场、动画常常几秒就过去；换日、连接出错这类挂机恢复认得的会自己处理）。
         还认不出就请你在模拟器里手动点过去——工具不碰这个画面，只是接着看；认出下一个画面就接着跑。
         等你的这段时间不算进时间上限；最多等 unknown_wait 秒，到了还认不出才停。"""
+        unknown_timeout = max(self.limits.unknown_timeout, unknown_timeout)
         start = time.time()
         unknown_since: float | None = None
         prev: Seen | None = None
@@ -175,7 +176,7 @@ class Runner:
                     if now - ask_said >= 300.0:
                         ask_said = now
                         self.log.say(f"      …还在等你把这个画面点过去（已经等了 {(now - ask_since) / 60:.0f} 分钟）")
-                elif now - unknown_since > self.limits.unknown_timeout:
+                elif now - unknown_since > unknown_timeout:
                     if self.helper is not None and self.helper.try_help(s):      # 只在开发用的电脑上：先让帮手看一眼（见 tools/dev）
                         unknown_since, prev, start = None, None, time.time()
                         continue
@@ -183,10 +184,10 @@ class Runner:
                     if self.limits.unknown_wait <= 0:
                         self.log.event("halt", why="unknown", note=s.res.note, shots=files)
                         raise Halt(f"这个画面我认不出来（{s.res.name}{'，' + s.res.note if s.res.note else ''}），"
-                                   f"等了 {self.limits.unknown_timeout:.0f} 秒还是不认识")
+                                   f"等了 {unknown_timeout:.0f} 秒还是不认识")
                     ask_since = ask_tick = ask_said = now
                     what = f"{s.res.name}{'，' + s.res.note if s.res.note else ''}"
-                    self.log.say(f"  ※ 这个画面我认不出来（{what}），已经等了 {self.limits.unknown_timeout:.0f} 秒。")      # 不用“!”开头：界面把那种行当成“怎么结束的”
+                    self.log.say(f"  ※ 这个画面我认不出来（{what}），已经等了 {unknown_timeout:.0f} 秒。")      # 不用“!”开头：界面把那种行当成“怎么结束的”
                     self.log.say(f"    请你在模拟器里手动点过去——我不碰这个画面，认出下一个画面以后自己接着跑。"
                                  f"（最多等 {self.limits.unknown_wait / 60:.0f} 分钟；停止键照常能用；这几张截图已经存下来了）")
                     self.log.event("ask_hand", what="wait", name=s.res.name, note=s.res.note, shots=files)
@@ -224,7 +225,7 @@ class Runner:
             if ask_since is not None:                # 等你的时候不算“卡死”（不然会去关游戏重开）
                 start = now
             patient = self.recovery is not None and self.recovery.recovering     # 从标题画面进游戏要加载很久，有时还要下载
-            if now - start > (max(self.limits.wait_timeout, 600.0) if patient else self.limits.wait_timeout) + self.limits.unknown_timeout:
+            if now - start > (max(self.limits.wait_timeout, 600.0) if patient else self.limits.wait_timeout) + unknown_timeout:
                 if self.recovery is not None and self.recovery.stuck(now - start):      # 卡死：关掉游戏重开，再走回来
                     unknown_since, prev, start = None, None, time.time()
                     continue

@@ -8,7 +8,9 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from longniang_pcr import paths
+from longniang_pcr import paths, profiles
+
+PROFILE_KEYS = {"maze", "judge", "account", "limits", "human", "detail_output"}
 
 DEFAULTS: dict[str, Any] = {
     "stop_key": "F12",                 # 紧急停止键：F1～F12、PAUSE、END、HOME
@@ -42,7 +44,7 @@ DEFAULTS: dict[str, Any] = {
               "boss_teams": 3,                           # 首领战最多派几队接力
               "background": True},                       # 等待的空闲时间在后台提前算接下来要打的关
     # PCRCalculator 的模拟程序。server_dir：它的 server 文件夹（或者装它的文件夹）；不写 = 首次设置时下载的那一份
-    # persistent_data_path：它自己下载的游戏数据和资源放哪（不写 = 新龙娘pcr 运行目录里的 pcrcalc_data）
+    # persistent_data_path：程序目录内的自定义缓存位置，默认 runtime/pcrcalc_data。
     "sim": {"server_dir": "", "port": 18200, "persistent_data_path": "", "ready_timeout": 900},
     # 账号数据里扫不到的：阿尔法强化（黎明界的强化树）这一版还不扫，全部点满了就写 true
     "account": {"alpha_all": False},
@@ -65,15 +67,25 @@ def default_file_text() -> str:
     return json.dumps(DEFAULTS, ensure_ascii=False, indent=2) + "\n"
 
 
-def load() -> dict[str, Any]:
-    f = paths.PROJECT_ROOT / "config" / "settings.json"
+def _read(f) -> dict[str, Any]:
     if not f.exists():
-        return _merge(DEFAULTS, {})
+        return {}
     try:
-        return _merge(DEFAULTS, json.loads(f.read_text(encoding="utf-8-sig")))
+        data = json.loads(f.read_text(encoding="utf-8-sig"))
+        return data if isinstance(data, dict) else {}
     except (OSError, ValueError) as e:
-        print(f"  ! config/settings.json 读不了（{type(e).__name__}: {e}），这次先用默认设置")
-        return _merge(DEFAULTS, {})
+        print(f"  ! {f.name} 读不了（{type(e).__name__}: {e}），这次先用默认设置")
+        return {}
+
+
+def load(profile: profiles.Profile | None = None) -> dict[str, Any]:
+    profile = profiles.current() if profile is None else profile
+    shared = _read(paths.PROJECT_ROOT / "config" / "settings.json")
+    if profile.key == profiles.LEGACY:
+        return _merge(DEFAULTS, shared)
+    common = {name: value for name, value in shared.items() if name not in PROFILE_KEYS}
+    local = _read(profile.root / "config" / "settings.json")
+    return _merge(_merge(DEFAULTS, common), {name: value for name, value in local.items() if name in PROFILE_KEYS})
 
 
 def save_patch(patch: dict[str, Any]) -> None:

@@ -9,9 +9,13 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from longniang_pcr.ui import console  # noqa: E402
-from longniang_pcr.maze.run import main  # noqa: E402
 
 if __name__ == "__main__":
-    code = main()
+    if "--opening_only" in sys.argv[1:]:
+        from opening import main
+        code = main(sys.argv[1:])
+    else:
+        from longniang_pcr.maze.run import main
+        code = main()
     console.pause()
     sys.exit(code)
