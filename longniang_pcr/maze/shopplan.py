@@ -19,12 +19,14 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from functools import cache
 from itertools import product
 from typing import Sequence
 
 import numpy as np
 
 from longniang_pcr.maze.shoprules import BASE, POINTS, REFRESH_COSTS
+from longniang_pcr.maze.score import score
 
 STEP = 10
 STAR_P = {1: 0.55, 2: 0.33, 3: 0.12}
@@ -249,6 +251,36 @@ class Planner:
 
     def _shifted_g(self, refreshes: int, cost: int) -> np.ndarray:
         return _shifted(self.G[refreshes + 1], cost)
+
+    def target_shadow(self, goods: Sequence[Goods], coins: int, refreshes: int, can_refresh: bool,
+                      need: int, difficulty: int) -> dict:
+        """最后一家店的达标机会。刷新后的存货使用现有货架概率。"""
+        points = {"relic": score(0, 0, 0, 1, 0, 0, 0, difficulty),
+                  "random": score(0, 0, 1, 0, 0, 0, 0, difficulty)}
+
+        def branches(shelf, money, gap, r):
+            for cost, _pts, plan in _combos(shelf):
+                if cost > money:
+                    continue
+                added = sum(points[g.kind] * n for g, n in plan)
+                touches = sum(n for _g, n in plan) * 2
+                chance = float(added >= gap)
+                yield chance, touches, added, plan, False
+                left = money - cost
+                if can_refresh and not chance and r < len(self.costs) and left >= self.costs[r]:
+                    after = [(p, best(tuple(next_goods), left - self.costs[r], gap - added, r + 1))
+                             for p, next_goods in self.shelves]
+                    yield (sum(p * a[0] for p, a in after), touches + 2 + sum(p * a[1] for p, a in after),
+                           added + sum(p * a[2] for p, a in after), plan, True)
+
+        @cache
+        def best(shelf, money, gap, r):
+            return max(branches(shelf, money, gap, r), key=lambda a: (round(a[0], 9), -a[1], a[2]))
+
+        chance, touches, added, plan, refresh = best(tuple(goods), coins, need, refreshes)
+        return {"chance": round(chance, 6), "expected_points": round(added), "expected_actions": round(touches, 2),
+                "act": "buy" if plan else ("refresh" if refresh else "leave"),
+                "plan": [[g.kind, g.stars, g.price, n] for g, n in plan], "refresh_after": refresh}
 
     def _tail(self, left: int, refreshes: int, can_refresh: bool, refresh_cost: int | None) -> str:
         if not can_refresh or refreshes >= len(self.costs):

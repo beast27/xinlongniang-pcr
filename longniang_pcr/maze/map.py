@@ -5,28 +5,31 @@
 """
 from __future__ import annotations
 
+import time
+
 from longniang_pcr.ui import console
-from longniang_pcr.maze import events
-from longniang_pcr.maze.survey import Survey
+from longniang_pcr.maze import events, route as RT
+from longniang_pcr.maze.survey import Survey, SurveyFailed
 from longniang_pcr.ops.layout import BOX
-from longniang_pcr.maze.route import KIND_NAMES, Need, Route, best_route, row_name, tile_values
+from longniang_pcr.maze.route import KIND_NAMES, AreaMap, Need, Route, best_route, row_name, tile_values
 from longniang_pcr import paths
 from longniang_pcr.ops.runner import Halt, Seen
 from longniang_pcr.ops.stop import Stopped
 from longniang_pcr.maze.score import score_if_cleared
-from longniang_pcr.maze.state import CONFIRMED, INSIDE, Fight, LapResult
+from longniang_pcr.maze.state import CONFIRMED, INSIDE, Fight, LapResult, RunState
 from longniang_pcr.ops.vision.routes import EDGE_THR
 from longniang_pcr.ops.vision import tiles as TL
-from longniang_pcr.maze import checkpoint, status, team
+from longniang_pcr.maze import checkpoint, openingmap, status, team
 from longniang_pcr.maze.common import halt, tap_key, tap_wait
 from longniang_pcr.maze.loop import Ctx, Page
 
-STILL_WALKING = ("", "map", "dlg_move")     # 上一步还在这几个页面上 = 人物还在往格子上走，内容没弹出来
-ARRIVE_WAITS = 4            # 确认移动后最多等这么多轮，格子的内容还没弹出来就当这一格处理完了
+ARRIVE_WAITS = 4            # 发出移动点击后等画面确认的轮数
 IDLE_LIMIT = 6              # 地图上连着这么多次没看到发光的格子就停
 GLOW_SEARCHES = 2           # 停之前拖地图去找发光的格子，最多找几回
 GLOW_RIGHT, GLOW_LEFT = 4, 6    # 找一回：先一列一列往右拖（看左边，人物一般在左边）几次，再一列一列往左拖几次
 ROW_SNAP = 12               # 发光格子的行高和看全图时记的差这么多以内，算同一行
+MOVE_CONTENT = {"event": "event", "scene": "event", "dlg_shop": "shop", "relic_pick": None,
+                "dlg_team": "battle", "battle_ready": "battle", "battle": "battle"}
 MARKS_WANTED = 2            # 「第一层没有双角色格就重开」：要踩到几个印记格
 EXTREMES_WANTED = 2         # 「第四层没有双极难就重开」：要踩到几个极难
 BATTLE_KINDS = ("normal", "extreme", "boss")
@@ -49,23 +52,35 @@ def on_map(ctx: Ctx, seen: Seen) -> LapResult | None:
     if s.stage < INSIDE:                         # 开局三人的对话框弹出来之前，地图会先露一下
         r.wait_leave(seen.page, 4.0)
         return None
-    if t.arriving and ctx.came_from not in STILL_WALKING:
-        t.arriving = False                       # 这一格的内容已经弹出来处理过了（是从别的页面回到地图的），不用再等
-    if t.arriving and not _arrived(ctx, seen):
-        return None
     view = ctx.eyes.map_view(seen.img)
     rc = view.reachable
     r.log.event("tiles", area=view.area, reachable=[[x.x, x.ly, x.label] for x in rc], total=len(view.tiles))
+    if (t.arriving or t.pending_ly is not None) and _await_move(ctx, seen, view):
+        return None
     if view.area and view.area != s.area and rc:
+        if s.map_source == "server" and s.area_map is not None:
+            dest = s.area_map.exits.get((s.col, s.cur_ly))
+            ctx.log.event("opening_map_exit", area=s.area, next_area=view.area, target=dest)
+            if view.area == s.area + 1 and dest is not None:
+                ctx.services["opening_map_entry"] = (view.area, dest)
         s.enter_area(view.area)
         console.progress(area=s.area)
+    if rc and not s.retreat:
+        if _waiting_for_mark(ctx, seen, view) or _check_position(ctx, seen, view):
+            return None
     key = None
     if rc:                                       # 有发光的格子 = 这一格的内容处理完了，数字是稳定的
+        elapsed = ctx.services.pop("route_tile_started", None)
+        if elapsed is not None:
+            kind, start = elapsed
+            ctx.services.setdefault("route_tile_seconds", {}).setdefault(kind, []).append(time.monotonic() - start)
         hud = ctx.eyes.hud(seen.img)
         if view.area:
             key = checkpoint.map_key(view, hud)
             checkpoint.restore(ctx, key)
         _read_hud(ctx, hud)
+        if key is not None and not (s.took_over and not ctx.services.get("resume_checked")):
+            checkpoint.save(ctx, key)
         t.fresh_relics.clear()
         if not s.retreat and status.needed(ctx):  # 遗物清单拿不准（接手的一局 / 和地图上的数对不上）：先照「现在的状况」重读
             status.open_from_map(ctx, seen)
@@ -74,17 +89,21 @@ def on_map(ctx: Ctx, seen: Seen) -> LapResult | None:
         return None
     if rc and not s.retreat:                     # 区域 3、区域 5：趁道中空闲提前算这一层的首领（局面变了换新局面接着算）
         team.pre_boss(ctx)
+    if rc and not view.area and not s.retreat and (s.area_map is None or s.map_source == "server"):
+        r.wait_leave(seen.page, 1.0)
+        return None
     if rc and any(x.label == "boss" for x in rc) and s.area == 5 and not s.retreat and s.settled != "fight":
         ctx.services["resume_checked"] = True
-        if key is not None:
-            checkpoint.save(ctx, key)
         held = _final_gate(ctx, seen)
         if held is not None:
             return held
     if s.area_map is None and rc and view.area and not s.retreat:
-        _survey(ctx, seen, rc)
-        ctx.keep_going()
-        return None
+        loaded = _load_server_map(ctx, view)
+        if loaded is not True:
+            if loaded is False:
+                _survey(ctx, seen, rc)
+            ctx.keep_going()
+            return None
     if s.retreat:
         _retreat(ctx, seen, bool(rc))
         return None
@@ -93,7 +112,8 @@ def on_map(ctx: Ctx, seen: Seen) -> LapResult | None:
         if t.map_idle > IDLE_LIMIT:
             if t.glow_search < GLOW_SEARCHES:        # 多半是地图被拖走了（量拖动量时跟丢、或者有人拖过）：拖地图去找
                 t.glow_search += 1
-                if _find_glow(ctx, seen):
+                found = _find_glow(ctx, seen)
+                if found is not False:
                     t.map_idle = 0
                     ctx.keep_going()
                     return None
@@ -102,21 +122,23 @@ def on_map(ctx: Ctx, seen: Seen) -> LapResult | None:
         ctx.keep_going()
         return None
     t.map_idle = 0
-    if t.pending_ly is not None and ctx.came_from not in STILL_WALKING and s.area_map is not None:
-        _implicit_step(ctx)
     _maybe_pause(ctx, seen)
-    tile = _choose_tile(ctx, rc)
+    tile = _choose_tile(ctx, rc, view)
     if tile is None:
         return None
     ctx.services["resume_checked"] = True        # 已经接手路线，战斗准备时无需再回地图
-    if key is not None:
-        checkpoint.save(ctx, key)
-    if _next_kind(ctx, tile) == "mark":          # 下一格是连结印记格子：后台先把五个属性的印记算好，到了直接选
+    next_kind = _next_kind(ctx, tile)
+    if ctx.opts.experimental_speed:
+        team.pre_route(ctx, next_kind)
+    elif next_kind == "mark":
         team.pre_marks(ctx)
     r.log.say(f"      能走的格子有 {len(rc)} 个（{'、'.join(x.row_name + ':' + KIND_NAMES.get(x.label, '？') for x in rc)}）"
               + (f"；按路线走{tile.row_name}边，后面是 {s.route.text()}" if s.route and s.route.path else ""))
-    t.pending_ly, t.pending_kind = tile.ly, tile.label
-    tap_wait(ctx, seen, tile.tap_box, f"第 {len(s.moves) + 1} 格：{tile.row_name}边那格（{KIND_NAMES.get(tile.label, '？')}）", think=True)
+    result = r.tap(seen, tile.tap_box, f"第 {len(s.moves) + 1} 格：{tile.row_name}边那格（{KIND_NAMES.get(tile.label, '？')}）", think=True)
+    if result == "tapped":
+        t.pending_ly, t.pending_kind, t.arrive_wait = tile.ly, next_kind, 0
+    if result != "changed":
+        r.wait_leave(seen.page, 6.0)
     return None
 
 
@@ -132,7 +154,7 @@ def _next_kind(ctx: Ctx, tile) -> str | None:
     return m.kind(s.col + 1, near) if near is not None and abs(near - tile.ly) <= ROW_SNAP else None
 
 
-def _find_glow(ctx: Ctx, seen: Seen) -> bool:
+def _find_glow(ctx: Ctx, seen: Seen) -> bool | None:
     """地图上一直没看到发光（能走）的格子：多半是地图被拖走了。一列一列往右拖（看左边，人物一般在左边），
     拖到头还没有就一列一列往左拖。看到发光的格子就停，返回 True（2026-12-04 真机：区域 2 看全图时量错了拖动量，人物被拖出画面）。"""
     r = ctx.r
@@ -145,12 +167,15 @@ def _find_glow(ctx: Ctx, seen: Seen) -> bool:
         sy = rng.uniform(325.0, 480.0)
         res = r.swipe(cur, (sx, sy), (sx - dist, sy + rng.uniform(-20.0, 20.0)), "拖动地图找发光（能走）的格子",
                       duration=max(1.0, d / 400.0), hold_end=0.4)
-        if res in ("changed", "manual"):
+        if res == "changed":
+            return None
+        if res == "manual":
             return False
+        _map_stats(ctx)["target_drags"] += 1
         r.pause(0.8)
         cur = r.look()
         if cur.page != "map":
-            return False
+            return None
         if ctx.eyes.map_view(cur.img).reachable:
             r.log.say("      发光的格子回到画面里了，接着走。")
             r.log.event("glow_found", drags=ctx.state.tmp.glow_search)
@@ -189,17 +214,44 @@ def _found_running_lap(ctx: Ctx, seen: Seen) -> None:
     ctx.keep_going()
 
 
-def _arrived(ctx: Ctx, seen: Seen) -> bool:
-    """确认移动后人物走过去的那一两秒里地图还露着：什么都不点，等这一格的内容弹出来。返回 True = 不等了。"""
-    t = ctx.state.tmp
+def _await_move(ctx: Ctx, seen: Seen, view) -> bool:
+    """地图露出时用人物位置核对移动。内容页的证据由 observe_move 处理。"""
+    s, t = ctx.state, ctx.state.tmp
+    player = TL.player_tile(view.tiles)
+    if (view.area == s.area and player is not None and t.pending_ly is not None
+            and s.area_map is not None and s.area_map.complete):
+        same_row = abs(player.ly - t.pending_ly) <= ROW_SNAP
+        rc = view.reachable
+        next_col = rc and abs(rc[0].x - player.x - TL.COL_DX) <= RT.GRID_TOL
+        if same_row and next_col:
+            cols = TL.columns(view.tiles)
+            got = RT.locate(s.area_map, cols, rc[0].x, s.col + 1, EDGE_THR, snap=ROW_SNAP)
+            if got is not None and got.col == s.col + 1 and got.seen_player:
+                _commit_move(ctx, t.pending_kind or "unknown")
+                return False
     t.arrive_wait += 1
     if t.arrive_wait <= ARRIVE_WAITS:
         ctx.r.wait_leave(seen.page, 3.0)
         ctx.keep_going()
+        return True
+    ctx.log.event("move_unconfirmed", col=s.col, kind=t.pending_kind)
+    _clear_move(t)
+    return False
+
+
+def _waiting_for_mark(ctx: Ctx, seen: Seen, view) -> bool:
+    s, t = ctx.state, ctx.state.tmp
+    rc = view.reachable
+    if time.monotonic() >= t.mark_wait_until or len(rc) != 1:
         return False
-    ctx.log.say("      走到格子上以后一直没弹出内容，按「这一格已经处理完」继续。")
-    ctx.log.event("arrive_timeout", moves=len(ctx.state.moves))
-    t.arriving = False
+    tile = rc[0]
+    player = TL.player_tile(view.tiles)
+    own = (player is not None and abs(player.x - tile.x) <= RT.GRID_TOL
+           or player is None and (s.cur_ly is None or abs(tile.ly - s.cur_ly) <= ROW_SNAP))
+    if not own:
+        return False
+    ctx.r.wait_leave(seen.page, max(0.0, t.mark_wait_until - time.monotonic()))
+    ctx.keep_going()
     return True
 
 
@@ -297,19 +349,56 @@ def _plan(ctx: Ctx, col: int, starts: list[int]) -> Route:
 
 
 def _accept(ctx: Ctx, route: Route) -> bool:
-    """路线能不能走。不能走：安排撤退（勾的重开选项不满足 → 重开；地图没看准、走不到尽头 → 不重开，停下）。"""
+    """地图有足够证据时才执行用户勾选的重开条件。"""
     s = ctx.state
     s.route = route
     if route.ok:
         if route.unsure:
             ctx.log.say("      这张图上有没认出来的格子，分不清勾的重开选项满不满足：不为这个重开。")
         return True
-    why = f"区域 {s.area}：{route.why}"
     option = _reroll_label(ctx)
-    ctx.log.say(f"      {why}" + (f"（勾了「{option}」）" if option else "") + "：撤退" + ("重开。" if not route.dead_end else "。"))
+    if route.dead_end or not option or not s.area_map or not s.area_map.complete:
+        _route_lost(ctx, route.why)
+        return False
+    why = f"区域 {s.area}：{route.why}"
+    ctx.log.say(f"      {why}（勾了「{option}」）：撤退重开。")
     ctx.log.event("restart", **events.restart(层=s.area, 列=s.col, 原因=route.why, 选项=option, 第几次重开=ctx.services.get("restarts", 0)))
-    s.want_retreat(why, restart=not route.dead_end)
+    s.want_retreat(why, restart=True)
     return False
+
+
+def _route_lost(ctx: Ctx, why: str) -> None:
+    s = ctx.state
+    if s.map_source == "server":
+        _map_fallback(ctx, why)
+        s.mid_area = bool(s.col or s.mid_area)
+        ctx.keep_going()
+        return
+    ctx.services.pop("opening_map_shadow", None)
+    if s.resurveys < 1:
+        s.resurveys += 1
+        s.area_map, s.mid_area, s.route = None, bool(s.col or s.mid_area), None
+        ctx.log.say(f"      区域 {s.area}：{why}。从人物当前位置重新看全图。")
+        ctx.log.event("route_lost", area=s.area, col=s.col, then="resurvey", why=why)
+        ctx.keep_going()
+    else:
+        _go_blind(ctx, why)
+
+
+def _go_blind(ctx: Ctx, why: str) -> None:
+    s = ctx.state
+    s.area_map, s.mid_area, s.route, s.blind = AreaMap(area=s.area), False, None, True
+    s.map_source = _map_stats(ctx)["source"] = "visible"
+    ctx.log.say(f"      区域 {s.area} 全图规划不可用（{why}），本区域按眼前可达格的分值继续，下一区域恢复全图规划。")
+    ctx.log.event("survey_failed", area=s.area, col=s.col, why=why)
+
+
+def _blind_pick(ctx: Ctx, rc: list):
+    s = ctx.state
+    values = tile_values(ctx.cfg["maze"].get("route_values"), s.hud.coins, s.area)
+    best = max(rc, key=lambda t: (values.get(t.kind or t.label or "unknown", values["unknown"]), -abs(t.ly - 416)))
+    ctx.log.event("blind_pick", area=s.area, col=s.col + 1, options=[[t.ly, t.kind or t.label] for t in rc], pick=best.ly)
+    return best
 
 
 def _reroll_label(ctx: Ctx) -> str:
@@ -319,39 +408,230 @@ def _reroll_label(ctx: Ctx) -> str:
     return next(sp["label"] for sp in type(ctx.opts).specs() if sp["key"] == key)
 
 
+def _map_stats(ctx: Ctx) -> dict:
+    return ctx.services.setdefault("opening_map_areas", {}).setdefault(
+        ctx.state.area, {"source": "", "survey_calls": 0, "scan_drags": 0, "target_drags": 0, "fallback": []})
+
+
+def _map_fallback(ctx: Ctx, why: str) -> None:
+    s = ctx.state
+    stats = _map_stats(ctx)
+    stats["fallback"].append(why)
+    ctx.log.event("opening_map_fallback", area=s.area, col=s.col, why=why)
+    ctx.services.pop("opening_map_shadow", None)
+    ctx.services.pop("opening_map_dynamic", None)
+    s.area_map, s.route, s.map_source = None, None, ""
+
+
+def _snapshot_reason(ctx: Ctx, snapshot: dict | None) -> str:
+    s = ctx.state
+    if not snapshot:
+        return "没有刷开局地图快照"
+    if (not ctx.services.get("prepared_opening") or snapshot.get("game_id") != s.game_id
+            or snapshot.get("guild") != s.guild or snapshot.get("difficulty") != int(ctx.cfg["maze"].get("difficulty", 5))
+            or not snapshot.get("enter_id") or s.took_over or s.rejoin):
+        return "快照无法确认属于当前局"
+    return ""
+
+
+def _server_view(s: RunState, m: AreaMap, view) -> tuple[dict, str]:
+    col = s.col + 1
+    anchor = view.reachable[0].x
+    known = m.rows.get(col, {})
+    by_row = {}
+    for tile in view.reachable:
+        row = min(known, key=lambda y: abs(y - tile.ly), default=None)
+        if row is None or abs(row - tile.ly) > ROW_SNAP:
+            return {}, "实际可达行不在服务器地图中"
+        by_row[row] = tile
+    previous = m.rows.get(s.col, {})
+    player = TL.player_tile(view.tiles)
+    row = s.cur_ly if s.col else next(iter(previous), None)
+    if player is not None and (abs(anchor - player.x - TL.COL_DX) > RT.GRID_TOL
+                               or row is not None and abs(row - player.ly) > ROW_SNAP):
+        return {}, "人物位置与服务器地图不一致"
+    if row is None:
+        return {}, "人物所在行未经确认"
+    if set(m.nexts(s.col, row, EDGE_THR)) != by_row.keys():
+        return {}, "实际可达格与服务器连线不一致"
+    if view.area != s.area:
+        return {}, "当前区域未确认"
+    if not s.col:
+        hits, _, _ = RT.match_view(m, TL.columns(view.tiles), anchor, col, snap=ROW_SNAP)
+        if hits < 2 and not (hits and player is not None):
+            return {}, "起点附近可核对的格子不足"
+    return by_row, ""
+
+
+def _server_route(ctx: Ctx, view) -> tuple[dict, Route | None, str]:
+    s = ctx.state
+    m = s.area_map
+    by_row, why = _server_view(s, m, view)
+    if why:
+        return {}, None, why
+    route = _plan(ctx, s.col + 1, sorted(by_row))
+    if route.dead_end:
+        return {}, None, "从当前可达格无法到达服务器地图出口"
+    if not route.ok:
+        paths = RT.all_paths(m, s.col + 1, list(by_row), EDGE_THR)
+        if {p[0][1] for p in paths} != by_row.keys():
+            return {}, None, "从部分实际可达格无法到达出口，无法确认重开条件"
+    selected = set(route.path)
+    if any((c, y) in selected for c, y, *_ in ctx.services.get("opening_map_dynamic", ())):
+        return {}, None, "服务器标记变格影响所选路线"
+    anchor = view.reachable[0].x
+    for tile in view.tiles:
+        shift = round((tile.x - anchor) / TL.COL_DX)
+        if (shift < 0 or abs(tile.x - anchor - shift * TL.COL_DX) > RT.GRID_TOL
+                or tile.color == "player" or not (tile.kind or tile.label)):
+            continue
+        col = s.col + 1 + shift
+        if any(c == col and abs(y - tile.ly) <= ROW_SNAP and m.kind(c, y) != (tile.kind or tile.label)
+               for c, y in selected):
+            return {}, None, "画面格子类型变化影响所选路线"
+    return by_row, route, ""
+
+
+def _load_server_map(ctx: Ctx, view) -> bool | None:
+    s = ctx.state
+    stats = _map_stats(ctx)
+    if stats["fallback"]:
+        return False
+    snapshot = ctx.services.get("opening_map")
+    why = _snapshot_reason(ctx, snapshot)
+    if not why and (s.col or s.mid_area):
+        why = "无法确认位于本层起点"
+    if not why:
+        try:
+            m, quests, changes = openingmap.project(snapshot, s.area)
+            entry = ctx.services.pop("opening_map_entry", None)
+            if entry is not None and entry[0] == s.area:
+                if not any(b["area"] == s.area and b["col"] == 1 and b["id"] == entry[1] for b in snapshot["blocks"]):
+                    raise ValueError("上一层出口与当前层起点不相接")
+        except (KeyError, TypeError, ValueError) as error:
+            why = str(error)
+        else:
+            s.area_map = m
+            ctx.services["opening_map_dynamic"] = changes
+            by_row, route, why = _server_route(ctx, view)
+            if not why:
+                s.map_source = stats["source"] = "server"
+                ctx.services["opening_map_shadow"] = (s.area, quests)
+                ctx.log.event("opening_map_source", area=s.area, source="server", enter_id=snapshot["enter_id"])
+                _record_plan(ctx, route, sorted(by_row))
+                return True
+            s.area_map = None
+            if why in ("实际可达格与服务器连线不一致", "起点附近可核对的格子不足") and not stats.get("recheck"):
+                stats["recheck"] = True
+                ctx.r.pause(0.25)
+                return None
+    _map_fallback(ctx, why)
+    return False
+
+
 def _survey(ctx: Ctx, seen: Seen, rc: list) -> None:
     """进新区域：拖着把整张图看一遍，排路线。"""
     s, r = ctx.state, ctx.r
     sv = Survey(r, s.area, EDGE_THR, mid=s.mid_area)
-    m = sv.run(seen)
+    stats = _map_stats(ctx)
+    stats["survey_calls"] += 1
+    try:
+        m = sv.run(seen)
+    except SurveyFailed as e:
+        stats["fallback"].append(str(e))
+        _go_blind(ctx, str(e))
+        return
+    finally:
+        stats["scan_drags"] += sv.drags
     if m is None:                                # 拖的中途画面变了：回小循环重新看
         return
-    s.area_map, s.mid_area = m, False
-    r.log.say(f"      区域 {s.area} 一共 {m.last} 列：")
+    snapshot = ctx.services.get("opening_map")
+    if not _snapshot_reason(ctx, snapshot) and not s.mid_area and not s.col:
+        comparison, quests = openingmap.compare(snapshot, m, sv.starts, EDGE_THR)
+        ctx.services["opening_map_shadow"] = (s.area, quests)
+        r.log.event("opening_map_shadow", area=s.area, visual_drags=sv.drags, **comparison)
+    r.log.say(f"      区域 {s.area} 从当前位置起还有 {m.last} 列：")
     for line in m.describe(EDGE_THR):
         r.log.say("        " + line)
-    route = _plan(ctx, 1, sorted(x.ly for x in rc))
-    if _accept(ctx, route):
+    if s.col:
+        m.rows = {s.col + c: rows for c, rows in m.rows.items()}
+        m.seen = {s.col + c: rows for c, rows in m.seen.items()}
+        m.edges = {s.col + c: edges for c, edges in m.edges.items()}
+        m.last += s.col
+    s.area_map, s.mid_area = m, False
+    s.map_source = stats["source"] = "visual"
+    r.log.event("opening_map_source", area=s.area, source="visual")
+    starts = sorted(x.ly for x in rc)
+    route = _plan(ctx, s.col + 1, starts)
+    _record_plan(ctx, route, starts)
+
+
+def _record_plan(ctx: Ctx, route: Route, starts: list[int]) -> None:
+    s, r = ctx.state, ctx.r
+    if route.ok:
+        s.route = route
         r.log.say(f"      路线：{route.text()}（{route.routes} 条走得通的路里得分期望最高的，约 {route.value:.0f} 分）")
         r.log.event("plan", area=s.area, path=[[c, ly] for c, ly in route.path], value=route.value, routes=route.routes, kinds=route.kinds)
+        if ctx.opts.spend and ctx.opts.settle and not s.history_unseen and s.hud.chars is not None and s.hud.relics is not None:
+            difficulty = int(ctx.cfg["maze"].get("difficulty", 5))
+            baseline = score_if_cleared(s.hud.chars, s.hud.relics, s.score_wins["normal"], s.score_wins["extreme"], difficulty)
+            values = tile_values(ctx.cfg["maze"].get("route_values"), s.hud.coins, s.area)
+            proposal = RT.score_shadow(s.area_map, s.col + 1, starts, EDGE_THR, route, need_for(ctx),
+                                       values, baseline, ctx.opts.settle, difficulty, ctx.services.get("route_tile_seconds", {}))
+            if proposal is not None:
+                r.log.event("route_score_shadow", area=s.area, **proposal)
+        team.pre_route(ctx)
 
 
-def _implicit_step(ctx: Ctx) -> None:
-    """上一下点的那一格没弹「移动目标确认」就直接进了内容，现在处理完回到地图了：那一格算走过了。
-    接手进行中的一局时会这样——人物本来就站在那一格上、内容还没处理完（2026-12-02 真机：不记这一步，下一列就对不上，当成走不通撤退了）。"""
-    s, t, m = ctx.state, ctx.state.tmp, ctx.state.area_map
-    ly, t.pending_ly = t.pending_ly, None
-    known = sorted(m.rows.get(s.col + 1, {}))
-    row = min(known, key=lambda y: abs(y - ly), default=ly)
-    kind = (s.fight.kind if s.fight is not None else None) or m.kind(s.col + 1, row) or "unknown"
-    s.step_on(kind, row)
-    ctx.log.say("      刚才点的那一格没弹「移动目标确认」就进去了（人物本来就站在这一格上）：这一格算走过了。")
-    ctx.log.event("implicit_step", col=s.col, ly=row, tile=kind)
+def _check_position(ctx: Ctx, seen: Seen, view) -> bool:
+    s, t = ctx.state, ctx.state.tmp
+    m = s.area_map
+    if m is None or s.blind or not m.rows:
+        return False
+    got = RT.locate(m, TL.columns(view.tiles), view.reachable[0].x, s.col + 1, EDGE_THR, snap=ROW_SNAP)
+    if got is None:
+        t.position_doubt = None
+        return False
+    where = (got.col, got.ly)
+    if t.position_doubt != where or ctx.came_from != "map":
+        t.position_doubt = where
+        ctx.log.event("position_doubt", area=s.area, col=s.col, now=got.col, hits=got.hits, misses=got.misses)
+        ctx.r.wait_leave(seen.page, 1.0)
+        ctx.keep_going()
+        return True
+    old = s.col
+    if got.col < old:
+        undone = min(old - got.col, len(s.area_moves), len(s.moves))
+        if undone:
+            del s.area_moves[-undone:]
+            del s.moves[-undone:]
+    else:
+        skipped = ["unknown"] * (got.col - old)
+        skipped[-1] = m.kind(got.col, got.ly) or "unknown"
+        s.area_moves.extend(skipped)
+        s.moves.extend(skipped)
+    s.col, s.cur_ly, s.route = got.col, got.ly, None
+    t.position_doubt = None
+    ctx.log.say(f"      核对两帧地图后，修正人物位置：区域 {s.area} 第 {old} 列 → 第 {s.col} 列。")
+    ctx.log.event("position_fix", area=s.area, was=old, now=s.col, ly=s.cur_ly, hits=got.hits, misses=got.misses, moves=len(s.moves))
+    return False
 
 
-def _choose_tile(ctx: Ctx, rc: list):
-    """按路线选下一格。返回 None = 路线不能走，已经安排撤退。"""
+def _choose_tile(ctx: Ctx, rc: list, view):
+    """按全图路线或本区域的可达格分值选下一格。"""
     s, m = ctx.state, ctx.state.area_map
+    if s.blind:
+        return _blind_pick(ctx, rc)
+    if s.map_source == "server":
+        by_row, route, why = _server_route(ctx, view)
+        if why:
+            _route_lost(ctx, why)
+            return None
+        return by_row[route.row_for(s.col + 1)] if _accept(ctx, route) else None
+    _, misses, _ = RT.match_view(m, TL.columns(view.tiles), rc[0].x, s.col + 1, snap=ROW_SNAP)
+    if s.col >= m.last or misses >= RT.MISS_TO_DOUBT:
+        _route_lost(ctx, "眼前格子与全图冲突，未能可靠定位")
+        return _blind_pick(ctx, rc) if s.blind else None
     known = sorted(m.rows.get(s.col + 1, {}))
 
     def row_of(tile) -> int:
@@ -363,14 +643,20 @@ def _choose_tile(ctx: Ctx, rc: list):
     if s.col >= 1 and s.cur_ly is not None:
         guess = m.nexts(s.col, s.cur_ly, EDGE_THR)
         if guess != glow:
+            ctx.services.pop("opening_map_shadow", None)
             ctx.log.say(f"      注意：看全图时判断从这格能去 {'/'.join(row_name(y) for y in guess) or '（无）'}，"
                         f"实际发光的是 {'/'.join(row_name(y) for y in glow)}，以实际为准。")
             ctx.log.event("edge_mismatch", area=s.area, col=s.col, ly=s.cur_ly, guess=guess, glow=glow)
     for ly, x in by_row.items():                 # 走到跟前看得更清楚：补上这一列的格子类型
         m.set_tile(s.col + 1, ly, x.kind, True)
     route = _plan(ctx, s.col + 1, glow)
+    if not route.ok and not route.dead_end:
+        starts = {path[0][1] for path in RT.all_paths(m, s.col + 1, glow, EDGE_THR)}
+        if misses or starts != set(glow):
+            _route_lost(ctx, "格子类型或连线存在疑点，无法核对重开条件")
+            return _blind_pick(ctx, rc) if s.blind else None
     if not _accept(ctx, route):
-        return None
+        return _blind_pick(ctx, rc) if s.blind else None
     want = route.row_for(s.col + 1)
     return by_row[want] if want in by_row else min(rc, key=lambda x: abs(x.ly - want))
 
@@ -469,6 +755,57 @@ def on_end(ctx: Ctx, seen: Seen) -> None:
 
 
 # ---------------------------------------------------------------- 移动确认
+def _clear_move(t) -> None:
+    t.pending_ly = t.pending_kind = None
+    t.arriving, t.arrive_wait = False, 0
+
+
+def _commit_move(ctx: Ctx, kind: str) -> None:
+    s, t = ctx.state, ctx.state.tmp
+    ly = t.pending_ly
+    if s.area_map is not None and ly is not None:
+        rows = s.area_map.rows.get(s.col + 1, {})
+        near = min(rows, key=lambda y: abs(y - ly), default=ly)
+        if abs(near - ly) <= ROW_SNAP:
+            ly = near
+    s.step_on(kind, ly)
+    ctx.services["route_tile_started"] = (kind, time.monotonic())
+    _clear_move(t)
+    prev = s.fight
+    s.fight = Fight(kind=kind, score_tile=kind in s.score_wins) if kind in BATTLE_KINDS else None
+    area, quests = ctx.services.get("opening_map_shadow", (0, {}))
+    ctx.services.pop("opening_quest_shadow", None)
+    if s.fight is not None and area == s.area:
+        ctx.services["opening_quest_shadow"] = (s.fight, quests.get((s.col, ly)))
+    if s.fight is not None and prev is not None and prev.result is False and prev.kind == kind:
+        s.fight.lost, s.fight.attempt = prev.lost, prev.attempt
+    if s.area_map is not None and ly is not None:
+        s.area_map.set_tile(s.col, ly, kind if kind != "unknown" else None, True)
+    ctx.log.event("move_committed", area=s.area, col=s.col, tile=kind, ly=ly)
+
+
+def observe_move(ctx: Ctx, seen: Seen) -> None:
+    """在处理格子内容前，把已经实际进入的格子记入路线。"""
+    s, t = ctx.state, ctx.state.tmp
+    if not (t.arriving or t.pending_ly is not None):
+        return
+    if seen.page in ("home", "adventure", "lab_home", "dlg_daychange"):
+        _clear_move(t)
+        return
+    if seen.page not in MOVE_CONTENT:
+        return
+    content = MOVE_CONTENT[seen.page]
+    kind = t.pending_kind
+    if content == "battle":
+        if kind in BATTLE_KINDS:
+            _commit_move(ctx, kind)
+    elif content is not None:
+        if kind == content or (not t.arriving and kind is None):
+            _commit_move(ctx, content)
+    elif kind in ("mark", "relic"):
+        _commit_move(ctx, kind)
+
+
 def on_move(ctx: Ctx, seen: Seen) -> LapResult | None:
     s, t = ctx.state, ctx.state.tmp
     kind = ctx.eyes.move_kind(seen.img)
@@ -476,23 +813,27 @@ def on_move(ctx: Ctx, seen: Seen) -> LapResult | None:
         halt(ctx, seen, "move_type_unreadable", "「移动目标确认」里写的格子类型没认出来，停下")
     ctx.log.say(f"      这一格是：{MOVE_NAMES[kind]}")
     ctx.log.event("move_type", tile=kind)
+    if s.map_source == "server" and t.pending_kind and t.pending_kind != kind:
+        expected = t.pending_kind
+        _clear_move(t)
+        _route_lost(ctx, f"移动确认显示格子由 {expected} 变为 {kind}")
+        tap_key(ctx, seen, "move.cancel", "取消（重新核对变格后的路线）")
+        return None
     if kind == "boss" and s.area == 5 and s.settled != "fight":      # 地图上没认出下一格是首领、到了确认框才知道
         held = _final_gate(ctx, seen) if not s.settled else None
         if s.settled != "fight":
+            _clear_move(t)
             tap_key(ctx, seen, "move.cancel", "取消（这一次不打最终首领）")
             return held
-    if kind == "mark":                           # 地图上没认准、到了确认框才知道是印记格：这时也来得及先算（局面没变就不重复算）
+    if ctx.opts.experimental_speed:
+        team.pre_route(ctx, kind)
+    elif kind == "mark":                         # 地图上没认准、到了确认框才知道是印记格
         team.pre_marks(ctx)
-    if ctx.r.tap(seen, BOX["move.ok"], f"确认（移动到{MOVE_NAMES[kind]}）") == "changed":
+    result = ctx.r.tap(seen, BOX["move.ok"], f"确认（移动到{MOVE_NAMES[kind]}）")
+    if result == "changed":
+        _clear_move(t)
         return None
-    s.step_on(kind, t.pending_ly)
-    prev = s.fight
-    s.fight = Fight(kind=kind, score_tile=kind in s.score_wins) if kind in BATTLE_KINDS else None
-    if s.fight is not None and prev is not None and prev.result is False and prev.kind == kind:
-        s.fight.lost, s.fight.attempt = prev.lost, prev.attempt      # 上一次输了但败北被免除、又走回这一格：输过的队接着排除
-    if s.area_map is not None and s.cur_ly is not None and kind in BATTLE_KINDS:
-        s.area_map.set_tile(s.col, s.cur_ly, kind, True)
-    t.arriving, t.arrive_wait, t.pending_ly = True, 0, None
+    t.arriving, t.arrive_wait, t.pending_kind = True, 0, kind
     ctx.r.wait_leave(seen.page)
     return None
 

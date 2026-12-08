@@ -16,6 +16,14 @@ from longniang_pcr.maze.state import CONFIRMED, DEPARTED, INSIDE, LapResult, Run
 
 SAME_DEFAULT = 3            # 同一个页面上做了这么多步画面都没变就停（多半按钮是灰的，或者点的位置不对）
 OPENING_UNKNOWN_TIMEOUT = 90.0
+PHASES = {
+    "map": "map", "dlg_move": "map", "dlg_monster": "map",
+    "dlg_team": "team", "battle_ready": "team", "dlg_sort": "team",
+    "battle": "battle", "win": "battle", "win_next": "battle", "lose": "battle",
+    "dlg_shop": "shop", "dlg_buy": "shop", "dlg_bought": "shop", "dlg_refresh": "shop", "dlg_shop_exit": "shop",
+    "result": "settlement", "dlg_chest_result": "settlement",
+    "lab_home": "entry", "home": "entry", "adventure": "entry", "dlg_guild": "entry", "dlg_depart_reward": "entry",
+}
 
 
 @dataclass
@@ -60,6 +68,13 @@ def mark_rejoin(ctx: Ctx) -> None:
     if rec is None or not getattr(rec, "recovering", False) or s.rejoin or s.ended or s.stage < DEPARTED:
         return
     s.rejoin, s.pass_unsure = True, True
+    for key in ("opening_map", "opening_map_shadow", "opening_quest_shadow"):
+        ctx.services.pop(key, None)
+    if s.map_source == "server":
+        s.area_map, s.route, s.mid_area, s.map_source = None, None, True, ""
+    if "shop" in ctx.services:
+        from longniang_pcr.maze.shop import interrupt_purchase
+        interrupt_purchase(ctx)
     ctx.log.event("rejoin", stage=s.stage, why=getattr(rec, "why", ""))
 
 
@@ -93,11 +108,20 @@ class Loop:
             return self._run(opening)
 
     def _run(self, opening: ExitStack) -> LapResult:
+        from longniang_pcr.maze.map import observe_move
+
         ctx, r = self.ctx, self.ctx.r
+        check_sim = ctx.services.get("check_sim")
         t0, last, same = time.time(), "", 0
         ctx.came_from = prev = ""
         while True:
+            if check_sim is not None:
+                check_sim()
             seen = r.observe(unknown_timeout=OPENING_UNKNOWN_TIMEOUT) if ctx.entering_opening else r.observe()
+            ctx.state.last_page = seen.page
+            phase = "settlement" if ctx.state.cleared else PHASES.get(seen.page, "reward_or_event")
+            if hasattr(r.log, "game_phase"):
+                r.log.game_phase(phase, seen.page)
             mark_rejoin(ctx)
             entry = self.pages.get(seen.page)
             if ctx.services.get("prepared_opening") and seen.page in ("dlg_depart_reward", "dlg_pick3"):
@@ -110,6 +134,15 @@ class Loop:
                 r.log.shot(seen.img, f"unexpected_{seen.page}", png=True)
                 r.log.event("halt", why="unexpected", page=seen.page, stage=ctx.state.stage)
                 raise Halt(f"这一步没想到会出现「{seen.res.name}」，停下")
+            ctx.came_from, prev = prev, seen.page
+            if seen.page in ("result", "dlg_chest_result"):
+                from longniang_pcr.maze.finish import confirm_settlement
+                confirm_settlement(ctx)
+            elif seen.page == "dlg_items" and ctx.state.took_over and getattr(ctx.opts, "resume", False):
+                from longniang_pcr.maze.checkpoint import restore_settlement
+                restore_settlement(ctx)
+            if check_sim is not None:
+                check_sim()
             same = same + 1 if seen.page == last else 1
             last = seen.page
             if same > entry.same_limit:
@@ -117,7 +150,9 @@ class Loop:
                 r.log.event("halt", why="same_page", page=seen.page, steps=same - 1)
                 raise Halt(f"在「{seen.res.name}」上做了 {same - 1} 步画面都没变（按钮可能是灰的，或者这个页面处理得不对），停下")
             ctx.fresh = False
-            ctx.came_from, prev = prev, seen.page
+            if seen.page != ctx.came_from:
+                ctx.state.tmp.settle_tries = 0
+            observe_move(ctx, seen)
             result = entry.handle(ctx, seen)
             if ctx.entering_opening and (seen.page in ("dlg_depart_reward", "dlg_pick3") or ctx.state.stage >= INSIDE):
                 if ctx.recovery is not None and ctx.recovery.recovering:

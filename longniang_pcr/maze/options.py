@@ -53,6 +53,12 @@ class RunOptions:
                       note="普通战斗、极难战斗、开局三人、选遗物 / 选人 / 印记 / 事件：每次最多想这么久（按九成收手）")
     boss_think: int = _opt(30, "首领判断时间（秒）", "int", lo=5, hi=600, group=PERF,
                            note="首领战（区域 3 首领、最终首领）每次最多想这么久（按九成收手）")
+    gpu_acceleration: bool = _opt(False, "GPU 加速（实验性）", "bool", group=PERF,
+                                  note="Windows 便携版。OCR 需要支持 DirectX 12 的显卡和驱动。编队搜索需要支持 CUDA 12 的 NVIDIA 显卡和驱动。"
+                                       "首次启动迷宫需联网下载所需组件，完整安装请预留约 5 GB。任一项不可用会自动用 CPU。")
+    experimental_speed: bool = _opt(False, "等待时预计算与快速编队（实验性）", "bool",
+                                    note="利用战斗和走格的等待时间提前算印记及极难，按已核实的本局名单定向找人。"
+                                         "首领的第三队仅为保险时，首战可只编两队，败北后补齐三队重打")
     marks1: bool = _opt(False, "第一层没有双角色格就重开", "bool", note="区域 1 第 2、4 列的两个印记格踩不全就重开", group=REROLL)
     shop2: bool = _opt(False, "第二层不能既绕开商店又经过极难就重开", "bool", note="区域 2 没有一条既不过商店、又经过极难的路就重开", group=REROLL)
     boss3: bool = _opt(False, "第三层首领一队过不了就重开", "bool", note="区域 3 首领只用一队，打满次数不过就重开", group=REROLL)

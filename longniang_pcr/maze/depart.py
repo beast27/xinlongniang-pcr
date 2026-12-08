@@ -27,7 +27,7 @@ OPENING_NAV_TIMEOUT = 30.0  # 刷中后回迷宫，等待较慢的切页和连�
 # ---------------------------------------------------------------- 迷宫首页
 def on_lab_home(ctx: Ctx, seen: Seen) -> LapResult | None:
     s, r = ctx.state, ctx.r
-    if s.rejoin and not s.ended:
+    if s.rejoin and not s.ended and not s.cleared:
         if s.stage >= INSIDE:
             return _resume_lap(ctx, seen)
         # 走回来的时候这一局还没真的开始（开局三人还没选完）：回到首页从头出发。
@@ -35,6 +35,8 @@ def on_lab_home(ctx: Ctx, seen: Seen) -> LapResult | None:
         s.rejoin, s.stage = s.stage >= CONFIRMED, 0
     if s.stage >= CONFIRMED:
         return _lap_over(ctx, seen)
+    if ctx.opts.resume and checkpoint.has_settlement(ctx):
+        checkpoint.discard(ctx)
     if ctx.recovery is not None and ctx.recovery.recovering:
         if ctx.entering_opening and ctx.recovery.opened_maze:
             ctx.services.pop("refresh_opening", None)

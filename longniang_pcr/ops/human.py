@@ -274,8 +274,12 @@ class Human:
                 py = y0 + (y1 + oy - y0) * e + ny * bow * math.sin(math.pi * u) + self.rng.uniform(-0.7, 0.7)
                 self.dev.move(px, py)
                 if on_tick is not None and time.perf_counter() - last_tick >= tick_s:
+                    t_in = time.perf_counter()
                     on_tick()
                     last_tick = time.perf_counter()
+                    # 截图的这段时间手指停着不动，后面也不为了赶时间一下子挪一大截：电脑忙、截一张图要 0.1～0.2 秒时，
+                    # 以前两张截图之间地图会挪出半列以上，边拖边量的相位就量反了（2026-12-07 排查包 160644：37 次拖动 28 次没跟住，一次停下）
+                    t_start += last_tick - t_in
                 target = t_start + duration * u
                 time.sleep(max(0.0, target - time.perf_counter()))
                 if self.stop.is_set():

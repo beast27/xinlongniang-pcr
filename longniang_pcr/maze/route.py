@@ -6,7 +6,11 @@
 """
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import dataclass, field
+from statistics import median
+
+from longniang_pcr.maze.score import score
 
 ROW_NAMES = {240: "上", 316: "上", 416: "中", 516: "下", 592: "下"}
 KIND_NAMES = {"normal": "普通", "extreme": "极难", "boss": "首领", "mark": "印记", "relic": "遗物", "event": "事件", "shop": "商店",
@@ -52,6 +56,7 @@ class AreaMap:
     edges: dict[int, dict[tuple[int, int], float]] = field(default_factory=dict)   # 列号 c → {(c 列的行, c+1 列的行): 得分}
     last: int = 0                                                               # 最后一列的列号
     complete: bool = False                                                      # 看到了区域的尽头
+    exits: dict[tuple[int, int], int] = field(default_factory=dict)              # 末列格子 → 下一层起点的服务器编号
 
     def set_tile(self, col: int, ly: int, label: str | None, seen: bool) -> None:
         self.rows.setdefault(col, {})
@@ -193,7 +198,162 @@ def best_route(m: AreaMap, col: int, starts: list[int], thr: float, values: dict
     return top
 
 
+def score_shadow(m: AreaMap, col: int, starts: list[int], thr: float, current: Route, need: Need,
+                 values: dict[str, float], baseline: int, threshold: int, difficulty: int,
+                 samples: dict[str, list[float]]) -> dict | None:
+    """同一张图上比较可走路径。未知格继续走视觉策略。"""
+    if not m.complete or not current.ok or current.unsure:
+        return None
+    paths = all_paths(m, col, starts, thr)
+    has_extreme = any(c >= col for c in m.extreme_cols())
+    if any(m.kind(c, ly) is None for path in paths for c, ly in path):
+        return None
+
+    def metrics(path):
+        kinds = [m.kind(c, ly) for c, ly in path]
+        normal, extreme = kinds.count("normal"), kinds.count("extreme")
+        direct = score(0, 0, 0, 0, normal, extreme, 0, difficulty)
+        expected = direct - score(0, 0, 0, 0, normal, extreme, 0, 5) + sum(values.get(kind, 0.0) for kind in kinds)
+        return {"path": path, "direct": direct, "estimate": round(expected), "seconds": None,
+                "uncertain": sorted(set(kinds) & {"event", "shop"}), "counts": Counter(kinds)}
+
+    candidates = [metrics(path) for path in paths if not _unmet([m.kind(c, ly) for c, ly in path], need, has_extreme, False)]
+    if not candidates:
+        return None
+    before = metrics(current.path)
+    qualified = [item for item in candidates if m.area == 5 and baseline + item["direct"] >= threshold]
+    common = Counter()
+    varying = set()
+    if len(qualified) > 1:
+        common = qualified[0]["counts"].copy()
+        for item in qualified:
+            common &= item["counts"]
+        varying = {kind for item in qualified for kind in item["counts"] - common}
+    missing = sorted(kind for kind in varying if len(samples.get(kind, ())) < 2)
+    times = {kind: median(samples[kind]) for kind in sorted(varying - set(missing))}
+    if len(qualified) > 1 and not missing:
+        for item in [*qualified, before]:
+            if baseline + item["direct"] >= threshold:
+                delta = item["counts"] - common
+                if delta.keys() <= times.keys():
+                    item["seconds"] = sum(times[k] * n for k, n in delta.items())
+
+    def rank(item):
+        enough = m.area == 5 and baseline + item["direct"] >= threshold
+        return (enough, -item["seconds"] if enough and item["seconds"] is not None else item["estimate"],
+                item["estimate"], -sum(ly for _c, ly in item["path"]))
+
+    after = max(candidates, key=rank)
+    shared = set(before["path"]) & set(after["path"])
+    different = [{p: m.kind(*p) for p in item["path"] if p not in shared} for item in (before, after)]
+    counts = [Counter(cells.values()) for cells in different]
+    net = [counts[0] - counts[1], counts[1] - counts[0]]
+    timing = {
+        "qualified_paths": len(qualified),
+        "baseline_only": [[*p, kind] for p, kind in different[0].items()],
+        "proposal_only": [[*p, kind] for p, kind in different[1].items()],
+        "same_cells": [[*p, m.kind(*p)] for p in sorted(shared)],
+        "compared": [{"kind": kind, "samples": len(samples.get(kind, ())),
+                      "median_seconds": round(times[kind], 2) if kind in times else None,
+                      "baseline_count": net[0][kind], "proposal_count": net[1][kind]} for kind in sorted(varying)],
+        "missing": missing,
+        "delta_seconds": round(after["seconds"] - before["seconds"], 2)
+                         if before["seconds"] is not None and after["seconds"] is not None else None,
+    }
+    before.pop("counts")
+    after.pop("counts")
+    at = next((i for i, (a, b) in enumerate(zip(before["path"], after["path"])) if a != b), None)
+    return {"baseline": before, "proposal": after, "first_difference": at,
+            "predicted_delta": after["estimate"] - before["estimate"], "threshold": threshold, "base_score": baseline,
+            "time_comparison": timing,
+            "why": "只有第五层已覆盖门槛的路线按耗时比较；相同次数的格子类型抵消，差异项按观测中位数估计"}
+
+
 def _closeness(kinds: list[str | None], need: Need) -> tuple[int, int, int]:
     """离满足条件有多近（只用来挑一句最贴切的「差在哪」）。"""
     return (min(kinds.count("mark"), need.marks), 0 if (need.no_shop and "shop" in kinds) else 1,
             min(kinds.count("extreme"), need.extremes or (1 if need.no_shop else 0)))
+
+
+# ---------------------------------------------------------------- 人物到底在哪一列
+MISS_TO_DOUBT = 2          # 照原来以为的位置，眼前的格子有这么多格对不上，才去找别的位置（一格对不上多半是看全图时认错了一格）
+GRID_TOL = 45.0            # 画面上一列的横坐标离整列这么远以内才算数
+
+
+@dataclass(frozen=True)
+class Where:
+    col: int                 # 人物站的那一列（0 = 出发点）
+    ly: int | None           # 人物站的那一行（看到人物脚下那一格、或者照连线只有一种可能时才知道）
+    hits: int                # 照这个位置，眼前有几格和记下的对上了
+    misses: int              # 照原来以为的位置，眼前有几格对不上
+    seen_player: bool = False    # 发光那一列左边一列里看到了人物脚下那一格（人物确实不在发光的那一格上）
+
+
+def match_view(m: AreaMap, cols: list, glow_x: float, glow_col: int, dx: float = 350.0, snap: int = 12) -> tuple[int, int, int | None]:
+    """假设发光的那一列（画面上横坐标 glow_x）是第 glow_col 列：眼前看到的格子和记下的地图对上几格、对不上几格，人物脚下那格在哪一行。
+    cols = [(列的横坐标, [格子])]（格子要有 ly、kind、label、color）。出发点和走过的列（第 0 列及以左）地图里没记，不比；
+    超出这个区域最后一列的格子、落不到记下的行上的格子、两边都认得出类型却不一样的格子，都算对不上。"""
+    hits = misses = 0
+    player = None
+    boss_x = min((x for x, tiles in cols if any(t.label == "boss" for t in tiles)), default=None)
+    for x, tiles in cols:
+        if boss_x is not None and x > boss_x + GRID_TOL:
+            continue
+        d = (x - glow_x) / dx
+        k = round(d)
+        if abs(d - k) * dx > GRID_TOL:
+            continue
+        c = glow_col + k
+        for t in tiles:
+            if getattr(t, "color", "") == "player":
+                if k == -1:
+                    player = t.ly
+                continue
+            if c < 1:
+                continue
+            if c > m.last:
+                misses += 1
+                continue
+            rows = m.rows.get(c) or {}
+            if not rows:
+                continue
+            near = min(rows, key=lambda y: abs(y - t.ly))
+            if abs(near - t.ly) > snap:
+                misses += 1
+                continue
+            was, now = rows[near], ("boss" if t.label == "boss" else t.kind)
+            if was and now:
+                if was == now:
+                    hits += 1
+                else:
+                    misses += 1
+    return hits, misses, player
+
+
+def locate(m: AreaMap, cols: list, glow_x: float, expect: int, thr: float, dx: float = 350.0, snap: int = 12) -> Where | None:
+    """眼前发光的格子和原来以为的位置（发光的是第 expect 列）对不上时，照看全图记下的地图找人物到底在哪一列。
+    原来的位置对得上（对不上的不到 MISS_TO_DOUBT 格）→ None，照旧；换一个位置一格都不错、至少对上两格、而且只有它最好
+    （对上的格子更多；一样多时离原来的位置更近）→ 返回那个位置；拿不准 → None。
+    2026-12-07 排查包 184829：移动时游戏弹「错误代码：4」，这一步没走成，却当成走过了，往后一直差一列，最后当成「走不到尽头」撤退了。"""
+    _h, miss, _p = match_view(m, cols, glow_x, expect, dx, snap)
+    if miss < MISS_TO_DOUBT:
+        return None
+    good = []
+    for g in range(1, m.last + 1):
+        if g == expect:
+            continue
+        h, ms, player = match_view(m, cols, glow_x, g, dx, snap)
+        if ms == 0 and h >= 2:
+            good.append((h, -abs(g - expect), g, player))
+    if not good:
+        return None
+    good.sort(reverse=True)
+    if len(good) > 1 and good[0][:2] == good[1][:2]:
+        return None
+    h, _d, g, ly = good[0]
+    seen = ly is not None
+    if ly is None and g >= 2:                    # 人物脚下那格没看到：照连线，上一列里只有一格连得到眼前这几格发光的，就是它
+        glow = sorted({t.ly for x, tiles in cols if abs(x - glow_x) <= GRID_TOL for t in tiles if getattr(t, "glow", False)})
+        fits = [la for la in sorted(m.rows.get(g - 1, {})) if glow and set(glow) <= set(m.nexts(g - 1, la, thr))]
+        ly = fits[0] if len(fits) == 1 else None
+    return Where(col=g - 1, ly=ly, hits=h, misses=miss, seen_player=seen)

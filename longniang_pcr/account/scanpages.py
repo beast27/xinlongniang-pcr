@@ -354,6 +354,12 @@ class Pages:
             out["why"] = "国服资料里没有 ★5 特别装备目录"
             return out
         cur = self.look()
+        if self._ex_filter_open(cur[2]):
+            self._cancel_filter(cur)
+            cur = self._wait(lambda c: not self._ex_filter_open(c[2]))
+            if self._ex_filter_open(cur[2]):
+                out["why"] = "无法关闭已打开的特别装备筛选框"
+                return out
         in_items = any(t.replace(" ", "") == "道具一览" for t, b, _s in cur[2] if b[1] < 90)
         menu_item = lambda c: R.find_text(c[2], "道具", x0=300, x1=900, y0=110, y1=230)     # noqa: E731
         ex_tab = lambda c: R.find_text(c[2], "特别装备", y1=90)                             # noqa: E731

@@ -33,6 +33,7 @@ class Fight:
     attempt: int = 0                             # 第几次打（0 = 第一次）
     teams: list[list[int]] = field(default_factory=list)       # 这一次上的队，按出场顺序
     lost: list[list[int]] = field(default_factory=list)        # 这一场前几次输过的队（不再上）
+    reserve: list[list[int]] = field(default_factory=list)     # 首领两队首战失败后使用的完整三队方案
     predicted: dict[str, Any] = field(default_factory=dict)    # 判断模块预计的输赢、用时、打掉比例
     sims: int | None = None                      # 判断模块这一题比了多少组
     reason: str = ""                             # 判断模块给的一句理由
@@ -61,11 +62,14 @@ class Scratch:
     arrive_wait: int = 0
     map_idle: int = 0                            # 地图上连着几次没看到发光的格子
     glow_search: int = 0                         # 一直没看到发光的格子、拖地图去找过几次
-    pending_ly: int | None = None                # 正要走上去的那一格在哪一行
-    pending_kind: str | None = None              # 地图上看那一格是什么（normal / extreme / boss / None = 非战斗或没认出来）
+    pending_ly: int | None = None                # 已发出点格动作，目标在哪一行
+    pending_kind: str | None = None              # 已点目标的类型，仍需等内容页或人物位置确认
     join_tries: int = 0                          # 「角色加入」上名字还没显示全，等了几次
     join_done: bool = False                      # 这一个「角色加入」已经记过了
     choice_tries: int = 0                        # 三选一页面上的字还没显示全，等了几次
+    settle_tries: int = 0                        # 等三张卡片对齐的次数
+    position_doubt: tuple[int, int | None] | None = None
+    mark_wait_until: float = 0.0
     guild_swipes: int = 0                        # 公会选择页：朝一个方向拖了几次
     guild_dir: int = -1
     guild_turns: int = 0
@@ -99,13 +103,17 @@ class RunState:
     roster: list[int] = field(default_factory=list)            # 已加入的角色编号
     unknown_joins: int = 0                       # 加入了但没认出来的角色有几个
     borrowed: list[int] = field(default_factory=list)          # 名单里只有借来的那一张的角色（公会借的，按 NPC 版的练度算）
+    roster_hands: int = -1                                    # 上次扫全时的人工接手次数
     relics: list[Any] = field(default_factory=list)            # 已有遗物：编号；名字没读出来的记 {"系列": …, "标记": …}
     hud: Hud = field(default_factory=Hud)
     synced: bool = True                          # 两张清单和地图上的数对得上
     relics_seen: bool = False                    # 这一局的遗物清单照「现在的状况」核对过（接手的一局一定要核对过才许问判断模块）
     # ---- 地图和路线 ----
     area_map: AreaMap | None = None
+    map_source: str = ""
     route: Route | None = None
+    blind: bool = False                          # 本区域按眼前能走的格子选
+    resurveys: int = 0
     # ---- 战斗 ----
     fight: Fight | None = None
     team_now: list[int] | None = None             # 单队编组最近一次开打时确认的成员
@@ -117,8 +125,11 @@ class RunState:
     defeated_bosses: dict[int, str] = field(default_factory=dict)
     game_id: str = field(default_factory=lambda: uuid4().hex)
     game_started: float = 0.0
+    game_at: float | None = None
     played_before: float | None = None
     settlement_relics: list[Any] | None = None
+    settlement_recorded: bool = False
+    last_page: str = ""
     # ---- 怎么结束的 ----
     retreat: bool = False                        # 决定撤退：回到地图就点「撤退（无报酬）」
     restart: bool = False                        # 撤退以后重开一局
@@ -139,6 +150,9 @@ class RunState:
         """有角色加入。认不出来的（None）只记数，不进名单。"""
         if unit is None:
             self.unknown_joins += 1
+            self.roster_hands = -1
+        elif unit in self.borrowed:
+            self.roster_hands = -1                            # 新加入的同名角色可能是自有版本
         elif unit not in self.roster:
             self.roster.append(unit)
 
@@ -183,7 +197,8 @@ class RunState:
     # ---- 走到哪了 ----
     def enter_area(self, area: int) -> None:
         self.area, self.col, self.cur_ly, self.area_map, self.route = area, 0, None, None, None
-        self.area_moves = []
+        self.map_source = ""
+        self.area_moves, self.blind, self.resurveys = [], False, 0
 
     def step_on(self, kind: str, ly: int | None) -> None:
         """走上了一格。"""

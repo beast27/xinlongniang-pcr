@@ -19,6 +19,7 @@ RESULT_WIN, RESULT_LOSE, RESULT_TIMEOUT, RESULT_RETREAT = 0, 1, 2, 3
 REQUEST_FORMAT = 3                                 # 拼请求的写法改了就加 1（旧的缓存结果自然作废）；2：黎明界的 NPC 替换规则；3：专一低于 NPC 也换
 FPS = 60
 CALC_CORE, CALC_HITS = 1, 32                       # CalcStats 的位：基础统计、每一下命中（首领战要用它算主敌人剩多少血）
+CALC_SKILLS = 16                                   # CalcStats 的位：每次放技能的记录（SkillExecEvents：谁、哪个技能、第几帧开始和结束）。热身用它看召唤、变身放没放出来
 
 
 @dataclass(frozen=True)
@@ -47,6 +48,7 @@ class Outcome:
     boss_left: int | None = None                    # 首领战：主敌人剩多少血（没算、或者一下都没打到它就是 None）
     seed: int = 0
     boss_hp: int | None = None                      # 首领战：主敌人开打时有多少血（第一下打到它时的剩余 + 那一下的伤害）
+    skills: list | None = None                      # 要了技能记录时：[[单位编号, 技能编号, 开始帧, 结束帧（没记到是 -1）], …]；模拟程序没给这一项是 None
 
     @property
     def won(self) -> bool:
@@ -57,7 +59,10 @@ class Outcome:
         return self.frames / FPS
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        d = asdict(self)
+        if d.get("skills") is None:                 # 平常的结果不带这一项（缓存里存的和以前一样）
+            d.pop("skills", None)
+        return d
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> "Outcome":
@@ -128,7 +133,7 @@ def love_dic(account: Account, gd: GameData, unit_id: int) -> dict[int, int]:
     return {u: account.love_of(u) for u in links}
 
 
-def build(battle: Battle, account: Account, gd: GameData, hits: bool = False) -> dict[str, Any]:
+def build(battle: Battle, account: Account, gd: GameData, hits: bool = False, skills: bool = False) -> dict[str, Any]:
     quest: Quest = gd.quests[battle.quest]
     players = []
     for u in battle.team:
@@ -151,7 +156,7 @@ def build(battle: Battle, account: Account, gd: GameData, hits: bool = False) ->
         "IsSemanMode": False,
         "IsSkipping": True,
         "ToMaxUnitAttr": False,
-        "CalcStats": CALC_CORE | (CALC_HITS if hits else 0),
+        "CalcStats": CALC_CORE | (CALC_HITS if hits else 0) | (CALC_SKILLS if skills else 0),
         "NeedOnceResult": False,
         "RepeatCount": 1,
         "Settings": {"UseFixedRandomSeed": True, "RandomSeed": int(battle.seed),
@@ -163,8 +168,9 @@ def build(battle: Battle, account: Account, gd: GameData, hits: bool = False) ->
     return req
 
 
-def read(response: dict[str, Any], boss_ids: tuple[int, ...] = ()) -> Outcome:
-    """模拟程序的一项回答 → Outcome。boss_ids：首领战主敌人的编号（敌人编号和模型编号都给，命中记录里用哪一种都认）。"""
+def read(response: dict[str, Any], boss_ids: tuple[int, ...] = (), skills: bool = False) -> Outcome:
+    """模拟程序的一项回答 → Outcome。boss_ids：首领战主敌人的编号（敌人编号和模型编号都给，命中记录里用哪一种都认）。
+    skills：请求里要了技能记录，把它读进 Outcome.skills（模拟程序没给这一项时是 None：分得清「没放」和「不知道」）。"""
     if not response or not response.get("Success"):
         return Outcome(False, str((response or {}).get("Message") or "模拟程序没有回答这一项"))
     stats = response.get("Stats") or {}
@@ -177,7 +183,18 @@ def read(response: dict[str, Any], boss_ids: tuple[int, ...] = ()) -> Outcome:
             first = min(hits, key=lambda h: (int(h.get("Frame", 0)), -int(h.get("RemainingHp", 0))))
             left = max(0, int(last.get("RemainingHp", 0)))
             top = int(first.get("RemainingHp", 0)) + int(first.get("Damage", 0))
+    events = None
+    if skills and isinstance(stats.get("SkillExecEvents"), list):
+        events = [[_num(e.get("UnitId"), 0), _num(e.get("SkillId"), 0), _num(e.get("StartFrame"), -1), _num(e.get("EndFrame"), -1)]
+                  for e in stats["SkillExecEvents"] if isinstance(e, dict)]
     return Outcome(True, str(response.get("Message") or ""), int(response.get("Result", -1)),
                    int(response.get("BattleFrames") or 0), int(stats.get("TotalDamage") or 0),
                    [int(x) for x in stats.get("PlayerDamageList") or []], players, left,
-                   int(response.get("CurrentSeed") or 0), top)
+                   int(response.get("CurrentSeed") or 0), top, events)
+
+
+def _num(v: Any, default: int) -> int:
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        return default

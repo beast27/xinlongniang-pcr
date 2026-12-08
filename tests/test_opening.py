@@ -2,7 +2,7 @@ from dataclasses import replace
 from types import SimpleNamespace as Row
 import unittest
 
-from longniang_pcr.maze.opening import OpeningError, PERFECT, TYPES, find_routes, reroll
+from longniang_pcr.maze.opening import OpeningError, PERFECT, TYPES, find_routes, map_payload, reroll
 from longniang_pcr.maze.options import RunOptions
 from longniang_pcr.ops.stop import StopFlag, Stopped
 
@@ -14,6 +14,7 @@ def map_blocks():
             block_id = area * 100 + column
             blocks.append(Row(block_id=block_id, area=area, column=column,
                               block_type=TYPES[kinds.split()[0]], quest_id=area * 10,
+                              row=0, ChangeBlockType=None, is_visited=0, IsAreaLastPoint=column == len(pattern),
                               next_block_id_list=[block_id + 1] if column < len(pattern) else []))
     return blocks
 
@@ -88,6 +89,19 @@ class OpeningRetryTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(await self.roll(client, opening_area2="商店"))
         self.assertEqual(client.mutations, [("enter", 5, 5), ("retire", 100), ("enter", 5, 5)])
         self.assertEqual(client.enter_id, 102)
+
+    async def test_success_hands_off_all_nodes_without_another_game_request(self):
+        blocks = map_blocks()
+        client = MockGame([blocks])
+        payloads = []
+        matched = lambda entered: payloads.append(map_payload(entered, "暮光流星群", "test-profile", "test-login"))
+        self.assertTrue(await reroll(client, client.top, 5, RunOptions(), {}, int, StopFlag(), lambda _: None,
+                                     until_match=True, matched=matched))
+        self.assertEqual(client.mutations, [("enter", 5, 5)])
+        self.assertEqual(len(payloads), 1)
+        self.assertEqual(payloads[0]["enter_id"], client.enter_id)
+        self.assertEqual(len(payloads[0]["blocks"]), len(blocks))
+        self.assertEqual({b["area"] for b in payloads[0]["blocks"]}, set(range(1, 6)))
 
     async def test_automatic_maze_keeps_retrying_until_match(self):
         rejected = map_blocks()

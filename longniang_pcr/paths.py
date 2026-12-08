@@ -2,11 +2,25 @@
 from __future__ import annotations
 
 import os
+from hashlib import sha256
 import time
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 RUNTIME_NAME = "runtime"
+
+
+def source_id() -> str:
+    """记录当前 Python 源码与页面识别模板的内容指纹，便携版也可计算。"""
+    files = [*(PROJECT_ROOT / "longniang_pcr").rglob("*.py"),
+             *(PROJECT_ROOT / "tools").glob("*.py"),
+             PROJECT_ROOT / "assets" / "pages" / "pages.json",
+             PROJECT_ROOT / "assets" / "pages" / "templates.npz"]
+    digest = sha256()
+    for path in sorted(files):
+        digest.update(path.relative_to(PROJECT_ROOT).as_posix().encode("utf-8") + b"\0")
+        digest.update(sha256(path.read_bytes()).digest())
+    return digest.hexdigest()[:16]
 
 
 def runtime_dir() -> Path:

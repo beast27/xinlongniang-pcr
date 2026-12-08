@@ -12,6 +12,8 @@ OCR 是可选的：没装、模型没下载下来、或者中途出错，一律�
 from __future__ import annotations
 
 import os
+import threading
+import warnings
 from typing import Any, Callable, Iterator
 
 import numpy as np
@@ -20,6 +22,7 @@ _reader: Callable[[np.ndarray], list[str]] | None = None                    # �
 _liner: Callable[[np.ndarray], list[tuple[str, float]]] | None = None       # 只识别：这张图就是一行字
 _itemizer: Callable[[np.ndarray], list[tuple[str, tuple[int, int, int, int], float]]] | None = None   # 检测 + 识别，连位置一起给：[(字, (x, y, 宽, 高), 把握)]
 _state = "untried"          # untried / ok / missing
+_backend = "CPU"
 _error = ""
 _line_error = ""
 _line_fails = 0
@@ -125,7 +128,8 @@ def _full_call(engine: Any) -> Callable[[np.ndarray], Any]:
 
 
 def _load() -> None:
-    global _reader, _liner, _itemizer, _state, _error, _raw
+    global _reader, _liner, _itemizer, _state, _error, _raw, _backend
+    _backend = "CPU"
     if os.environ.get("LNPCR_NO_OCR"):                              # 自测：不装真的读字组件。装了的电脑上一条自测要读几千次字、跑十几分钟，
         _state, _error = "missing", "自测时不用真的读字组件"          # 而且结果会跟着这台电脑装没装变——自测要的是哪儿跑都一样
         return
@@ -141,17 +145,54 @@ def _load() -> None:
                 logging.getLogger(name).setLevel(logging.ERROR)
         logging.disable(logging.INFO)                              # 它启动时那几行「用了哪个模型」也不要
         try:
-            engine = RapidOCR()
+            if os.environ.get("LNPCR_OCR_BACKEND") == "directml":
+                from longniang_pcr.ops import ocr_dml
+
+                try:
+                    engine = ocr_dml.create()
+                    _backend = "DirectML"
+                except Exception as exc:
+                    warnings.warn(f"OCR DirectML 已切回 CPU：{exc}", RuntimeWarning, stacklevel=2)
+                    engine = RapidOCR()
+            else:
+                engine = RapidOCR()
         finally:
             logging.disable(logging.NOTSET)
         for name in list(logging.root.manager.loggerDict):
             if "rapidocr" in name.lower():
                 logging.getLogger(name).setLevel(logging.ERROR)
-        full = _full_call(engine)
+        call_engine = _full_call(engine)
+
+        def line_engine(img):
+            return engine(img, use_det=False, use_cls=False, use_rec=True)
+
+        if _backend == "DirectML":
+            # DirectML 同一个会话不接受并发 Run；运行失败时用同样的模型回退一次。
+            lock = threading.Lock()
+
+            def run(img: np.ndarray, line: bool = False) -> Any:
+                nonlocal engine, call_engine
+                global _backend
+                with lock:
+                    try:
+                        return (line_engine if line else call_engine)(img)
+                    except Exception as exc:
+                        if _backend != "DirectML":
+                            raise
+                        warnings.warn(f"OCR DirectML 已切回 CPU：{exc}", RuntimeWarning, stacklevel=2)
+                        engine = RapidOCR()
+                        call_engine = _full_call(engine)
+                        _backend = "CPU"
+                        return (line_engine if line else call_engine)(img)
+
+            full = run
+            line = lambda img: run(img, line=True)          # noqa: E731
+        else:
+            full, line = call_engine, line_engine
         _reader = lambda img: _texts(full(img))          # noqa: E731
         _itemizer = lambda img: _items(full(img))        # noqa: E731
         _raw = full
-        _liner = lambda img: _lines(engine(img, use_det=False, use_cls=False, use_rec=True))          # noqa: E731
+        _liner = lambda img: _lines(line(img))          # noqa: E731
         _state = "ok"
     except Exception as e:  # noqa: BLE001  装没装、能不能加载，都只是“有没有 OCR”的区别
         _state, _error = "missing", f"{type(e).__name__}: {e}"
@@ -184,6 +225,10 @@ def available() -> bool:
     if _state == "untried":
         _load()
     return _state == "ok"
+
+
+def backend_name() -> str:
+    return _backend if available() else "unavailable"
 
 
 def read_items(img: np.ndarray) -> list[tuple[str, tuple[int, int, int, int], float]]:

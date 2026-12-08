@@ -18,6 +18,7 @@ import json
 import os
 import re
 import shutil
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -60,6 +61,9 @@ class RunLog:
         self.lap = 0
         self._log = self._ev = None
         self._active: Path | None = None
+        self._event_lock = threading.Lock()
+        self.source_id: str | None = None
+        self.timing: dict[str, Any] | None = None
         self.new_lap()
 
     @classmethod
@@ -89,7 +93,7 @@ class RunLog:
         self._log = open(self.dir / "log.txt", "a", encoding="utf-8")
         self._ev = open(self.dir / "events.jsonl", "a", encoding="utf-8")
         self._n = 0
-        self.event("lap_start", lap=self.lap, at=time.strftime("%Y-%m-%dT%H:%M:%S"))
+        self.event("lap_start", lap=self.lap, at=time.strftime("%Y-%m-%dT%H:%M:%S"), source_id=self.source_id)
         if gone:
             self.event("log_pruned", reason="count", folders=gone)
         self._prune_size()
@@ -122,10 +126,11 @@ class RunLog:
             print(text, flush=True)
 
     def event(self, kind: str, /, **data: Any) -> None:
-        rec = {"t": round(time.time() - self.t0, 3), "kind": kind}
-        rec.update({(f"{k}_" if k in rec else k): v for k, v in data.items()})     # 数据里的键不许盖掉这条记录是哪一种
-        self._ev.write(json.dumps(rec, ensure_ascii=False, default=str) + "\n")
-        self._ev.flush()
+        with self._event_lock:
+            rec = {"t": round(time.time() - self.t0, 3), "kind": kind}
+            rec.update({(f"{k}_" if k in rec else k): v for k, v in data.items()})     # 数据里的键不许盖掉这条记录是哪一种
+            self._ev.write(json.dumps(rec, ensure_ascii=False, default=str) + "\n")
+            self._ev.flush()
 
     def keep(self, img: np.ndarray) -> None:
         """记住最近几帧（只放内存），出错时一起存下来。"""
@@ -134,8 +139,64 @@ class RunLog:
     def shot(self, img: np.ndarray, tag: str, png: bool = False) -> str:
         self._n += 1
         name = f"{self._n:04d}_{tag}" + (".png" if png else ".jpg")
-        imgio.imwrite(self.dir / "shots" / name, img, imgio.PNG_FAST if png else imgio.JPG_90)
+        path = self.dir / "shots" / name
+        params = imgio.PNG_FAST if png else imgio.JPG_90
+        timing = self.timing
+        if timing is None:
+            imgio.imwrite(path, img, params)
+        else:
+            start = time.perf_counter()
+            data = imgio.encode(img, path.suffix, params)
+            encoded = time.perf_counter()
+            path.write_bytes(data)
+            timing["shot_encode_s"] += encoded - start
+            timing["shot_write_s"] += time.perf_counter() - encoded
+            timing["shots"] += 1
         return name
+
+    def begin_timing(self) -> None:
+        now = time.perf_counter()
+        self.timing = {"start": now, "since": now, "phase": "entry", "stages": {}, "page": "",
+                       "page_changes": 0, "shots": 0, "shot_encode_s": 0.0, "shot_write_s": 0.0,
+                       "decisions": {}, "decision_failures": 0}
+
+    def judge_timing(self, task: str, acquired: bool, **data: Any) -> None:
+        self.event("judge_timing", task=task, acquired=acquired, **data)
+        if self.timing is not None:
+            rows = self.timing["decisions"].setdefault(task, [])
+            rows.append({k: v for k, v in data.items() if k != "issue"})
+            self.timing["decision_failures"] += int(not acquired or bool(data.get("issue")))
+
+    def game_phase(self, phase: str, page: str) -> None:
+        stats = self.timing
+        if stats is None:
+            return
+        if page != stats["page"]:
+            stats["page_changes"] += bool(stats["page"])
+            stats["page"] = page
+        now = time.perf_counter()
+        stages = stats["stages"]
+        stages[stats["phase"]] = stages.get(stats["phase"], 0.0) + now - stats["since"]
+        stats["phase"], stats["since"] = phase, now
+
+    def end_timing(self, **result: Any) -> None:
+        stats = self.timing
+        if stats is None:
+            return
+        self.game_phase(stats["phase"], stats["page"])
+        self.timing = None
+        row = {k: v for k, v in stats.items() if k not in ("start", "since", "phase", "page")}
+        row.update(result, seconds=stats["since"] - stats["start"], at=time.time(), lap=self.dir.name,
+                   source_id=self.source_id)
+        self.event("game_timing", **row)
+        path = self.root.parent / "maze-timing.jsonl"
+        try:
+            if path.is_file() and path.stat().st_size > 4 * MIB:
+                path.replace(path.with_name("maze-timing.1.jsonl"))
+            with path.open("a", encoding="utf-8") as stream:
+                stream.write(json.dumps(row, ensure_ascii=False) + "\n")
+        except OSError as error:
+            self.say(f"      未能保存单局阶段计时：{error}", detail=True)
 
     def dump_recent(self, tag: str = "last") -> list[str]:
         out = []

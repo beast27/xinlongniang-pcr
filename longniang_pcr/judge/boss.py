@@ -115,11 +115,11 @@ class BossBook:
         self.ev, self.quest = ev, quest
         self._hp = 0.0
 
-    def outcome(self, team: tuple) -> Any:
-        return self.ev.memo.get((team, self.quest, S0[0]))
+    def outcome(self, team: tuple, seed: int = S0[0]) -> Any:
+        return self.ev.memo.get((team, self.quest, seed))
 
-    def damage(self, team: tuple) -> float:
-        o = self.outcome(team)
+    def damage(self, team: tuple, seed: int = S0[0]) -> float:
+        o = self.outcome(team, seed)
         if o is None or not o.ok or not o.boss_hp:
             return 0.0
         if o.result == RESULT_WIN:
@@ -127,8 +127,8 @@ class BossBook:
         left = o.boss_left if o.boss_left is not None else o.boss_hp
         return float(max(0, o.boss_hp - left))
 
-    def seconds(self, team: tuple) -> float | None:
-        o = self.outcome(team)
+    def seconds(self, team: tuple, seed: int = S0[0]) -> float | None:
+        o = self.outcome(team, seed)
         return round(o.seconds, 2) if o is not None and o.ok and o.result == RESULT_WIN else None
 
     def survived(self, team: tuple) -> bool:

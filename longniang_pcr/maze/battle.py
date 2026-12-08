@@ -76,6 +76,8 @@ def on_ready(ctx: Ctx, seen: Seen) -> None:
     if not s.relics_trusted():                   # 走到这里遗物清单还拿不准（正常情况下地图上已经重读过了）：不带着它问判断模块
         halt(ctx, seen, "relics_unsure", f"要开打了，但遗物清单拿不准（地图上写着 {s.hud.relics} 件，我记的是 {len(s.relics)} 件"
              + ("，接手以后还没核对过" if s.took_over and not s.relics_seen else "") + "），停下")
+    if f.kind == "extreme" and f.quest and not f.attempt:
+        team.pre_route(ctx, enemy_quest=f.quest)
     reopening = "team_reopen" in ctx.services
     team.reset(ctx, preserve_reopens=reopening or bool(ctx.services.get("team_reopens")))
     tap_key(ctx, seen, "ready.fight", "挑战（重新编队）" if reopening else "挑战")
@@ -112,6 +114,22 @@ def _read_enemy(ctx: Ctx, seen: Seen, f: Fight) -> bool:
         return False
     f.enemy_read = True
     name = got.get("name")
+    shadow = ctx.services.pop("opening_quest_shadow", None)
+    if shadow is not None and shadow[0] is f:
+        from longniang_pcr.maze.openingmap import quest_for
+        judge = ctx.judge
+        quest = (quest_for(judge.gd, shadow[1], f.kind, s.area, judge.difficulty)
+                 if shadow[1] and getattr(judge, "gd", None) is not None else None)
+        visual = judge.quest_of(f.kind, s.area, name) if quest and name and f.kind != "normal" else None
+        ctx.log.event("opening_quest_shadow", area=s.area, col=s.col, battle=f.kind, game_quest=shadow[1],
+                      simulator_quest=quest, visual_quest=visual, match=quest == visual if quest and visual else None)
+        counts = ctx.services.setdefault("opening_shadow_counts", {}).setdefault(
+            f.kind, {"provided": 0, "mapped": 0, "seen": 0, "compared": 0, "matched": 0})
+        counts["seen"] += 1
+        counts["provided"] += bool(shadow[1])
+        counts["mapped"] += bool(quest)
+        counts["compared"] += bool(quest and visual)
+        counts["matched"] += bool(quest and quest == visual)
     if f.kind == "normal":                       # 普通战斗的小怪在很多关里都出现，靠名字对不上关卡：问这一层的通用队
         ctx.log.event("enemy", battle=f.kind, name=name, quest=None)
         return True
@@ -216,6 +234,7 @@ def on_battle(ctx: Ctx, seen: Seen) -> None:
         f = s.fight = Fight(kind="")
         ctx.log.say("      接手时已经在战斗里了：不知道这是哪一场，等它打完。")
     f.result, f.logged = None, False
+    team.pre_route(ctx)
     preparing = ctx.judge is not None and bool(ctx.judge.prepare_retry(s, single=team.is_single(ctx)))
     ctx.log.say("      …战斗中，等它打完" + ("（判断模块趁这段时间跑正常判断：万一打输了，重打用它的结果）" if preparing else ""))
     ctx.log.event("battle_start", battle=f.kind, enemy=f.enemy, attempt=f.attempt, retry_prep=preparing)
@@ -357,7 +376,7 @@ def _finish(ctx: Ctx, f: Fight, won: bool, real: float, game: int | None, waived
         if f.kept:
             ctx.log.say("      沿用的队伍未能取胜，重打时排除这队。")
             ctx.log.event("team_keep_lost", team=[list(t) for t in f.teams], waived=waived)
-        f.lost.extend(list(t) for t in f.teams if t)
+        f.lost.extend(list(t) for t in f.teams if t and t not in f.lost)
         f.attempt += 1
         f.teams, f.started, f.said_defeat, f.kept = [], 0.0, False, False
     team.reset(ctx)
@@ -431,6 +450,13 @@ def on_defeat(ctx: Ctx, seen: Seen) -> None:
         f.said_defeat = True
         ctx.log.shot(seen.img, "defeat", png=True)
     no_team = False
+    if left > 0 and not f.teams and f.reserve:
+        if all(u in s.roster for lineup in f.reserve for u in lineup):
+            f.teams = f.reserve
+            f.reason = "两队首战败北，启用第三队重新挑战"
+            ctx.log.say(f"      {f.reason}。")
+            ctx.log.event("team_reserve_retry", teams=f.teams, attempt=f.attempt)
+        f.reserve = []
     if left > 0 and not f.teams and s.roster and f.kind:
         # 点「重新挑战」之前先问好下一次派谁：输过的队都排除以后凑不出别的队，就不用再进编队了
         ctx.log.say(f"      这一场（{kind}）输了，已经打了 {f.attempt} 次，还能再打 {left} 次。问判断模块换哪一队：")

@@ -17,7 +17,7 @@ from typing import Any
 from longniang_pcr.ops import afk as AFK
 from longniang_pcr import config, paths, profiles
 from longniang_pcr.ui import console
-from longniang_pcr.ops import ocr
+from longniang_pcr.ops import gpu, ocr
 from longniang_pcr.maze import guilds as GD
 from longniang_pcr.ops import hands as HD
 from longniang_pcr.ui import notify as NT
@@ -27,7 +27,7 @@ from longniang_pcr.ops.human import LATE_MS, Human, HumanParams
 from longniang_pcr.ops import perf as PF
 from longniang_pcr.account.store import Account
 from longniang_pcr.judge import Judge, JudgeDown
-from longniang_pcr.sim.simulator import SimDown, Simulator, cn_time_text
+from longniang_pcr.sim.simulator import SimDown, SimNet, Simulator, cn_time_text
 from longniang_pcr.ops.names import NameBook
 from longniang_pcr.maze.options import RunOptions, load_enemies, queue_text
 from longniang_pcr.ui.runlog import RunLog
@@ -61,17 +61,23 @@ def load_account(log: RunLog) -> Account | None:
     return acc
 
 
-def start_sim(cfg: dict[str, Any], log: RunLog, account: Account) -> Simulator | None:
+def start_sim(cfg: dict[str, Any], log: RunLog, account: Account, stop: StopFlag) -> Simulator | None:
     """接上（或者开）模拟程序，热身。不成功返回 None（已经说清楚原因）。"""
     sim = Simulator(cfg, log)
     log.say("  连接 PCRCalculator 的模拟程序……")
     said = [0.0]
 
     def tick(waited: float) -> None:
+        stop.check()
         if waited - said[0] >= 10:
             said[0] = waited
             log.say(f"    模拟程序还在准备（{waited:.0f} 秒）……")
-    if not sim.start(tick=tick):
+    try:
+        started = sim.start(tick=tick)
+    except (KeyboardInterrupt, Stopped):
+        sim.close()
+        raise
+    if not started:
         log.say(f"  × 没接模拟：{sim.status.reason}")
         log.say("    还没有训练数据，编队只问判断模块、判断模块只问模拟，所以这一项做不了。看一下界面上方「模拟」那一行（还没有模拟程序、没接上的时候点它）。")
         sim.close()
@@ -80,6 +86,8 @@ def start_sim(cfg: dict[str, Any], log: RunLog, account: Account) -> Simulator |
     log.say(f"  模拟程序：PCRCalculator {st.version or '（版本认不出）'}，国服数据 {cn_time_text(st.cn_version)}"
             f"{'（接上了窗口开着的那一个）' if not st.owner else ''}。")
     difficulty = int(cfg["maze"].get("difficulty", 5) or 5)
+    if difficulty != 5 or sim.warm_ready(account):
+        return sim
     total = len(sim.warm_battles(account, difficulty))
     t0 = time.time()
     shown = {"done": 0, "at": t0, "files": 0, "fails": 0}
@@ -94,16 +102,12 @@ def start_sim(cfg: dict[str, Any], log: RunLog, account: Account) -> Simulator |
             shown.update(done=done, at=now, files=files, fails=fails)
             extra = f" · {net.brief()}" if net is not None and net.brief() else ""
             log.say(f"    热身 {done}/{all_} 场（{now - t0:.0f} 秒）{extra}")
-    stop_file = os.environ.get("LNPCR_STOP_FILE") or ""      # 热身的时候点界面上的「停止」也要停得下来
-
-    def stopped() -> bool:
-        return bool(stop_file) and os.path.exists(stop_file)
-    if sim.status.warm != sim.warm_key(account):
-        log.say(f"  模拟程序热身：账号里的角色和难度 {difficulty} 的全部关卡各打一场（{total} 场），让它把要用的资源先读进来。"
-                "这台电脑上第一次用还要从日服的服务器下载（每个角色好几个文件），网速慢的话要几十分钟；"
-                "下载进度会写在这里，下过的以后不用再下。")
+    log.say(f"  模拟程序热身（{total} 场起）：{sim.warm_outline(account, difficulty)}。下载进度会写在这里。")
     try:
-        ok = sim.warm_up(account, difficulty, progress=prog, stop=stopped)
+        ok = sim.warm_up(account, difficulty, progress=prog, stop=stop.is_set)
+    except KeyboardInterrupt:
+        sim.close()
+        raise
     except SimDown as e:
         log.say(f"  × 模拟程序热身没做完：{e}")
         if sim.net is not None and sim.net.files:
@@ -111,12 +115,13 @@ def start_sim(cfg: dict[str, Any], log: RunLog, account: Account) -> Simulator |
         sim.close()
         return None
     if not ok:
-        log.say("  已停止：热身没做完（已经下好的资源存在电脑上了，下次接着来）。" if stopped() else "  × 模拟程序热身没做完。")
+        log.say("  已停止：热身没做完（已经下好的资源存在电脑上了，下次接着来）。" if stop.is_set() else "  × 模拟程序热身没做完。")
         sim.close()
         return None
+    if sim.warm_report is not None and sim.warm_report.text():
+        log.say(f"  热身：{sim.warm_report.text()}")
     if sim.warm_failed:
-        log.say(f"  ! 热身里有 {sim.warm_failed} 场没打成（资源没下下来：{sim.net.why if sim.net else ''}）。"
-                "不挡着开打，真用到那几个角色时模拟程序会再下。")
+        log.say(f"  热身有 {sim.warm_failed} 场没有成功结果。{sim.net.why if sim.net else ''}")
     return sim
 
 
@@ -147,6 +152,9 @@ def intro(log: RunLog, opts: RunOptions, cfg: dict[str, Any]) -> None:
     mz = cfg["maze"]
     log.say("")
     log.say(f"  {TITLE}")
+    source = log.source_id = paths.source_id()
+    log.say(f"  源码版本 {source}")
+    log.event("source", source_id=source)
     if opts.brush_before:
         log.say(f"  新开一局前按当前排队任务的公会刷难度 {opening.DIFFICULTY}，刷到符合条件的开局后再打。")
     if opts.spend:
@@ -155,6 +163,8 @@ def intro(log: RunLog, opts: RunOptions, cfg: dict[str, Any]) -> None:
         if opts.settle:
             log.say(f"  分数线 {opts.settle:,}：走到最终首领跟前先算「把它打掉能得多少分」，没到就「撤退（无报酬）」重打——门票不用、不算一局"
                     f"（最多允许 {mz['settle_max_tries']} 局没到分）。")
+            if opts.resume:
+                log.say("  接着打时若无法恢复此前的战斗计数，本局会继续打最终首领。通关会结算并使用门票，分数以结算页为准。")
     else:
         guild = opts.queue[0][0] if opts.queue else GD.SCORE
         log.say(f"  公会：{guild}。五个区域一路走到最终首领跟前就停下、任务结束——没有勾「使用门票」，"
@@ -261,18 +271,37 @@ def main(argv: list[str] | None = None, soak: int = 0) -> int:
     if account is None:
         log.close()
         return 1
+    key = str(cfg.get("stop_key", "F12"))
+    stop = StopFlag()
+    if opts.gpu_acceleration:
+        setup_watcher = HotkeyWatcher(stop, key).start()
+        try:
+            gpu.configure(True, log, stop)
+            stop.check()
+        except (KeyboardInterrupt, Stopped) as exc:
+            log.say(f"  已停止 GPU 准备（{str(exc) or 'Ctrl+C'}）。")
+            log.close()
+            return 1
+        finally:
+            setup_watcher.close()
+    else:
+        gpu.configure(False, log, stop)
+    watcher = HotkeyWatcher(stop, key).start()
     try:
-        sim = start_sim(cfg, log, account)
-    except KeyboardInterrupt:
-        log.say("\n  已停止（Ctrl+C）。")
+        sim = start_sim(cfg, log, account, stop)
+    except (KeyboardInterrupt, Stopped) as e:
+        watcher.close()
+        log.say(f"\n  已停止（{str(e) or 'Ctrl+C'}）。")
         log.close()
         return 1
     if sim is None:
+        watcher.close()
         log.close()
         return 1
     try:
         dev = Device.open(log)
     except DeviceError as e:
+        watcher.close()
         log.say(f"  × 连不上模拟器：{e}")
         if sim is not None:
             sim.close()
@@ -282,6 +311,7 @@ def main(argv: list[str] | None = None, soak: int = 0) -> int:
     log.say(f"  已连接 {d['serial']}（{d['size'][0]}×{d['size'][1]}），截图：{d['screenshot']}，触摸：{d['touch']}")
     log.event("device", **d)
     if not dev.can_touch:
+        watcher.close()
         log.say("  × MuMu 的触摸接口没连上，这一项做不了（工具只用这个接口点，不用别的办法）。")
         dev.close()
         if sim is not None:
@@ -291,9 +321,7 @@ def main(argv: list[str] | None = None, soak: int = 0) -> int:
     if tuple(d["size"]) != (1920, 1080):
         log.say(f"  ! 画面不是 1920×1080（现在是 {d['size'][0]}×{d['size'][1]}），识别是按 1920×1080 做的，可能认不准。")
 
-    key = str(cfg.get("stop_key", "F12"))
-    stop = StopFlag()
-    watcher = HotkeyWatcher(stop, key).start()
+    sim.cancel_check = stop.check
     log.say(f"  紧急停止：{'随时按 ' + key + '（在哪个窗口按都行），或' if watcher.active else ''}"
             f"{'点界面上的「停止」' if os.environ.get('LNPCR_GUI') else '在这个窗口按 Ctrl+C'}。")
     book = PageBook(paths.PROJECT_ROOT / "assets" / "pages")
@@ -301,6 +329,8 @@ def main(argv: list[str] | None = None, soak: int = 0) -> int:
     runner = Runner(dev, book, human, log, stop, step_mode=False, limits=lap_limits(cfg))
     if bool(cfg.get("notify", True)):
         runner.on_ask = lambda text: NT.toast("新龙娘pcr · 等你点一下", text)
+    if opts.gpu_acceleration:
+        log.say(f"  OCR 后端：{ocr.backend_name()}。")
     recover_on = bool(opts.recover)
     blind = recover_on and not ocr.available()   # 读字的组件不在：看不见「密码 / 验证码 / 支付」这些字，就不许它往回走
     recovery = AFK.Recovery(runner, on=recover_on and not blind, relaunch=bool(cfg["maze"].get("relaunch", True)))
@@ -317,12 +347,13 @@ def main(argv: list[str] | None = None, soak: int = 0) -> int:
     awake = bool(cfg.get("keep_awake", True)) and AFK.keep_awake(True)
     log.say("  挂机：" + ("换日、连接出错、退回标题画面时自己走回迷宫接着打（见到密码、验证码、实名、支付、充值这些字就停）" if recover_on and not blind
                          else "! 读字的组件没装好，看不出画面上写的是什么，所以遇到换日、掉线会停下" if blind
-                         else "没勾「换日 / 掉线后自己走回迷宫」，遇到这类画面会停下")
+                         else "已关闭掉线后走回迷宫，仍会尝试已确认的游戏内「重试」")
             + ("；运行期间不让电脑自己睡眠（屏幕可以关）。" if awake else "。"))
 
     judge = None
     if sim is not None:
         cfg.setdefault("judge", {})["seconds"] = {**(cfg["judge"].get("seconds") or {}), **opts.judge_seconds()}
+        cfg["judge"]["experimental_speed"] = opts.experimental_speed
         level = PF.level_of(opts.perf)
         ok, note = PF.apply(sim.status.pid, level)
         if level != PF.DEFAULT or not ok:
@@ -350,7 +381,8 @@ def main(argv: list[str] | None = None, soak: int = 0) -> int:
         profile = profiles.current()
         gbook = GD.GuildBook(profile.guilds)
         shared = {"event_defaults": event.load_defaults(paths.PROJECT_ROOT / "data"), "soak": soak,
-                  "soak_file": profile.root / "logs" / "soak.json", "judge_times": judge_times, "enemies": enemies}
+                  "soak_file": profile.root / "logs" / "soak.json", "judge_times": judge_times, "enemies": enemies,
+                  "check_sim": sim.check_live}
         if opts.equip:
             opts = ex_exclude(opts, dev, human, log, stop)
         session = Session(runner, pages, opts, cfg, judge, eyes, gbook, recovery, shared)
@@ -359,31 +391,30 @@ def main(argv: list[str] | None = None, soak: int = 0) -> int:
         out = session.run()
         code = out.code
     except Stopped as e:
-        out.ending = ""                          # 你自己点的停止：不用再通知
-        log.say(f"\n  已停止：{e}。手指已经抬起，游戏停在当前画面。")
-        log.say("  这一局还在进行中：不想要这一局，在地图上手动点「撤退（无报酬）」即可，门票不会少。")
-        log.event("stopped", why=str(e))
-    except JudgeDown as e:
+        out.stopped, out.ending = True, f"已停止，{out.stop_phase}"
+        log.say(f"\n  已停止：{e}。{out.stop_phase}。")
+        log.event("stopped", why=str(e), phase=out.stop_phase)
+    except (JudgeDown, SimNet) as e:
         out.ending, code = f"停下了：{e}", 1
         log.say(f"\n  停下了：{e}")
-        log.say("  游戏停在当前画面，没有继续点。这一局还在进行中：不想要这一局，在地图上手动点「撤退（无报酬）」即可，门票不会少。")
+        log.say(f"  {out.stop_phase}。")
         log.event("halt", why=str(e))
     except Halt as e:
         out.ending, code = f"停下了：{e}", 1
         log.say(f"\n  停下了：{e}")
-        log.say("  游戏停在当前画面，没有继续点。这一局还在进行中：不想要这一局，在地图上手动点「撤退（无报酬）」即可，门票不会少。")
+        log.say(f"  {out.stop_phase}。")
         log.event("halt", why=str(e))
         log.dump_recent("halt")
     except KeyboardInterrupt:
-        out.ending = ""
-        log.say("\n  已停止（Ctrl+C）。这一局还在进行中，需要的话手动撤退。")
+        out.stopped, out.ending = True, f"已停止，{out.stop_phase}"
+        log.say(f"\n  已停止（Ctrl+C）。{out.stop_phase}。")
     except DeviceError as e:
         out.ending, code = f"设备出错：{e}", 1
         log.say(f"\n  × 设备出错：{e}")
     except Exception as e:  # noqa: BLE001 —— 程序自己的错：写进记录再停，别让它只在黑窗口里闪一下
         out.ending, code = f"工具自己出错了：{type(e).__name__}", 1
         log.crash(e)
-        log.say("  这一局还在进行中：不想要这一局，在地图上手动点「撤退（无报酬）」即可，门票不会少。")
+        log.say(f"  {out.stop_phase}。")
     finally:
         if judge is not None:
             judge.close()
@@ -401,7 +432,7 @@ def main(argv: list[str] | None = None, soak: int = 0) -> int:
                     log.say("  " + line)
         except OSError:
             pass
-        if out.ending and bool(cfg.get("notify", True)):
+        if out.ending and not out.stopped and bool(cfg.get("notify", True)):
             NT.toast(TITLE, out.ending)
         if awake:
             AFK.keep_awake(False)

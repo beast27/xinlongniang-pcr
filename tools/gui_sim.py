@@ -153,8 +153,10 @@ class SimKeeper:
             if ok:
                 got = f"，这一次下载了 {sim.net.files} 个资源文件（{sim.net.bytes / 1e6:.0f} MB）" if sim.net is not None and sim.net.files else ""
                 self.note(f"  模拟程序热身好了（{time.time() - t0:.0f} 秒{got}）。")
+                if sim.warm_report is not None and sim.warm_report.text():
+                    self.note(f"  热身：{sim.warm_report.text()}")
                 if sim.warm_failed:
-                    self.note(f"  ! 热身里有 {sim.warm_failed} 场没打成（资源没下下来：{sim.net.why if sim.net else ''}），真用到时模拟程序会再下。")
+                    self.note(f"  热身有 {sim.warm_failed} 场没有成功结果。{sim.net.why if sim.net else ''}")
         except SimDown as e:                       # 模拟程序退出了、资源连着下不成、很久没动静：原因写在界面「模拟」那一行
             self.warm_error = str(e)
             self.last_error = f"热身没做完：{e}"
@@ -399,8 +401,9 @@ class SimKeeper:
                 "newer": bool(self.update.get("newer")), "latest": self.update.get("latest", "")}
 
     def warm_text(self, sim: Simulator) -> str:
-        """「模拟」那一行热身那半句。热身记录是共用的：界面这边没热完（比如超时了），点开始以后跑迷宫的程序会自己热，
-        热好了记在运行目录的 sim_server.json 里——这里也看那一份（2026-12-04：以前只看界面自己那次，跑了几个小时还写「还没热身」）。"""
+        """显示当前账号在便携资源目录里的热身状态。"""
+        if int((self.cfg_loader().get("maze") or {}).get("difficulty", 5) or 5) != 5:
+            return "仅为难度 5 热身"
         if self.shared_warm(sim):
             return "热身好了"
         if self.warm_error:
@@ -413,19 +416,15 @@ class SimKeeper:
         """这个模拟程序是不是已经按现在的账号数据热身过（界面自己热的，或者跑迷宫的程序热的）。"""
         try:
             account_path = self.account_path()
-            stamp = (sim.state_file.stat().st_mtime_ns if sim.state_file.is_file() else 0,
-                     account_path, account_path.stat().st_mtime_ns if account_path.is_file() else 0, sim.status.port)
+            stamp = (sim.warm_dir.stat().st_mtime_ns if sim.warm_dir.is_dir() else 0,
+                     account_path, account_path.stat().st_mtime_ns if account_path.is_file() else 0,
+                     sim.status.program, sim.data_key())
         except OSError:
-            return bool(sim.status.warm)
+            return False
         if self._warm_seen and self._warm_seen[0] == stamp:
             return self._warm_seen[1]
-        d = sim._read_state() or {}
-        shared = str(d.get("warm") or "") if int(d.get("port") or 0) == sim.status.port else ""
         acc = self.account()
-        want = sim.warm_key(acc) if acc is not None and acc.units else ""
-        ok = bool(want) and want in (shared, sim.status.warm)
-        if ok and not sim.status.warm:
-            sim.status.warm = want
+        ok = acc is not None and bool(acc.units) and sim.warm_ready(acc)
         if ok:
             self.warm_error = ""
         self._warm_seen = (stamp, ok)

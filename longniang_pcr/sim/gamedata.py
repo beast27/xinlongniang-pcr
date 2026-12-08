@@ -15,10 +15,14 @@ from pathlib import Path
 KINDS = {1: "normal", 2: "extreme", 3: "boss"}          # labyrinth_quest_data.quest_type
 KIND_CN = {"normal": "普通战斗", "extreme": "极难战斗", "boss": "首领战"}
 SNAPSHOT_FORMAT = 2
-EX_FORMAT = 6                                     # 资料读法的版本（旧快照低于它就重读数据库）：2 = 特别装备主属性、词条、强化上限都读了；3 = 公会成员；4 = 公主庆典角色；
+EX_FORMAT = 7                                     # 资料读法的版本（旧快照低于它就重读数据库）：2 = 特别装备主属性、词条、强化上限都读了；3 = 公会成员；4 = 公主庆典角色；
                                                   # 5 = 公会成员按公会名对（黎明界的公会编号和游戏公会表的编号不是同一套，2026-12-03 用户指出对错了）；
-                                                  # 6 = 公主庆典（fes）角色照游戏自己的表 labyrinth_unit_highlighting（2026-12-03 用户：开局没有 fes 角色）
+                                                  # 6 = 公主庆典（fes）角色照游戏自己的表 labyrinth_unit_highlighting（2026-12-03 用户：开局没有 fes 角色）；
+                                                  # 7 = 会召唤、会变身的技能，带战斗技能的遗物（热身要把它们都放一遍，见 sim/simulator.py 的热身）
 FES_FALLBACK = (106801, 107101, 106101, 107001)   # 旧快照没有那张表时：菈比莉斯塔、克莉丝提娜、矛依未、似似花 + 18 开头的 + 按扭蛋说明推的
+SUMMON, MODE_CHANGE = 15, 14                      # skill_action.action_type：召唤、变身（PCRCalculator 的 eActionType.SUMMON / MODE_CHANGE）
+MODE_RELEASE = 3                                  # 变身的 action_detail_1 = 3 是「解除变身」，不读新资源
+RELIC_SKILL_EFFECT = 1                            # labyrinth_relic_effect.effect_type = 1：遗物效果是一个战斗技能（PCRCalculator 的 BattleSkillEffectType）
 
 
 @dataclass(frozen=True)
@@ -148,6 +152,9 @@ class GameData:
     unit_training: dict[int, UnitTrainingLimit] = field(default_factory=dict)
     mastery_limits: dict[int, tuple[int, int]] = field(default_factory=dict)
     mark_thresholds: dict[int, tuple[int, ...]] = field(default_factory=dict)
+    lazy: dict[int, tuple[tuple[int, int], ...]] = field(default_factory=dict)
+    enemy_lazy: dict[int, tuple[tuple[int, int, int], ...]] = field(default_factory=dict)
+    skill_relics: tuple[int, ...] = ()
 
     def fes_units(self) -> frozenset[int]:
         """公主庆典（fes）角色。有游戏自己的表就照表；旧快照没有时，用 4 个手写的限定角色 + 18 开头的（公主版、双人三人）+ 按扭蛋说明推的。"""
@@ -224,6 +231,7 @@ class GameData:
              "ex_items": [asdict(x) for x in self.ex_items.values()],
              "ex_slots": {str(k): list(v) for k, v in self.ex_slots.items()}, "ex_format": self.ex_format,
              "training_limits": self.training_limits,
+             "lazy": self.lazy, "enemy_lazy": self.enemy_lazy, "skill_relics": self.skill_relics,
              "unit_training": {str(k): [v.rank, list(v.gear)] for k, v in self.unit_training.items()},
              "mastery_limits": {str(k): list(v) for k, v in self.mastery_limits.items()}}
         return json.dumps(d, ensure_ascii=False, separators=(",", ":"))
@@ -260,6 +268,9 @@ class GameData:
                              for x in d.get("ex_items", [])},
                    ex_slots={int(k): tuple(v) for k, v in d.get("ex_slots", {}).items()},
                    ex_format=int(d.get("ex_format", 0) or 0), training_limits=d.get("training_limits", {}),
+                   lazy={int(k): tuple(tuple(x) for x in v) for k, v in d.get("lazy", {}).items()},
+                   enemy_lazy={int(k): tuple(tuple(x) for x in v) for k, v in d.get("enemy_lazy", {}).items()},
+                   skill_relics=tuple(d.get("skill_relics", ())),
                    unit_training={int(k): UnitTrainingLimit(v[0], tuple(v[1])) for k, v in d.get("unit_training", {}).items()},
                    mastery_limits={int(k): tuple(v) for k, v in d.get("mastery_limits", {}).items()})
 
@@ -290,16 +301,19 @@ def read_db(db: Path, version: str) -> GameData:
     c.row_factory = sqlite3.Row
     try:
         units = _units(c)
+        quests = _quests(c)
+        lazy, enemy_lazy = _lazy(c, units, quests)
         training, unit_training = _training_limits(c, units)
         mastery_limits = {r[0]: (r[1], r[2]) for r in _rows(c, "select mastery_id,max(slot_level),max(enhance_level) "
                                                           "from unit_role_mastery_level group by mastery_id")}
-        return GameData(version=str(version), quests=_quests(c), relics=_relics(c), marks=_marks(c),
+        return GameData(version=str(version), quests=quests, relics=_relics(c), marks=_marks(c),
                         mark_thresholds=_mark_thresholds(c),
                         guilds=_guilds(c), units=units, enhance_nodes=_nodes(c), npc=_npc(c), story_links=_story_links(c),
                         talent_nodes=_talent_nodes(c), master_nodes=_master_nodes(c), mastery_ids=_mastery_ids(c),
                         talent_bonus=_talent_bonus(c), master_bonus=_master_bonus(c), ex_items=_ex_items(c), ex_slots=_ex_slots(c),
                         ex_format=EX_FORMAT, festival=_festival(c, units), fes=_fes(c), training_limits=training,
-                        unit_training=unit_training, mastery_limits=mastery_limits)
+                        unit_training=unit_training, mastery_limits=mastery_limits,
+                        lazy=lazy, enemy_lazy=enemy_lazy, skill_relics=_skill_relics(c))
     finally:
         c.close()
 
@@ -604,3 +618,99 @@ def _ex_slots(c: sqlite3.Connection) -> dict[int, tuple[int, int, int]]:
         return {}
     return {int(r["unit_id"]): (int(r["slot_category_1"]), int(r["slot_category_2"]), int(r["slot_category_3"])) for r in rows}
 
+
+
+def _lazy(c: sqlite3.Connection, units: dict[int, Unit], quests: dict[int, Quest]) -> tuple[
+        dict[int, tuple[tuple[int, int], ...]], dict[int, tuple[tuple[int, int, int], ...]]]:
+    """战斗打到一半才读资源的技能：召唤（SUMMON）、变身（MODE_CHANGE，不算解除变身）。
+    PCRCalculator 开打时只读上场的角色和敌人；技能里召唤出来的单位、变身后的样子，要等技能放出来那一刻才读
+    （它把游戏原来「开打前预读召唤物」的那一行注释掉了：Assets/Scrips/Elements/BattleActions/SummonAction.cs）。
+    - 玩家角色：unit_skill_data 里任何一格（UB、技能、SP、EX、强化后的版本）的动作里有召唤或变身；
+    - 关卡：敌人召唤的单位在哪一关里都没有直接出现过（出现过的话，热身打那一关时就读过了），或者敌人会变身。
+    技能的动作按 skill_data 的 action_1～10 取；编号属于这个技能（动作编号 ÷ 100 = 技能编号）却没列进去的也算上（宁多勿少）。
+    召唤：action_detail_1 = 1 召唤角色类的单位、3 分身（编号都在 action_detail_2），2 召唤敌人（action_detail_2 是敌人编号）。"""
+    try:
+        acts = {int(r["action_id"]): (int(r["action_type"]), int(r["action_detail_1"] or 0), int(r["action_detail_2"] or 0))
+                for r in _rows(c, "select action_id, action_type, action_detail_1, action_detail_2 from skill_action "
+                                  "where action_type in (?, ?)", SUMMON, MODE_CHANGE)}
+        skill_rows = _rows(c, "select * from skill_data")
+        unit_rows = _rows(c, "select * from unit_skill_data")
+    except sqlite3.Error:                         # 旧的数据库、表不全：热身就照旧（不放召唤、变身）
+        return {}, {}
+    in_skill: dict[int, set[int]] = {}
+    for r in skill_rows:
+        for k in r.keys():
+            if k.startswith("action_") and r[k] and int(r[k]) in acts:
+                in_skill.setdefault(int(r["skill_id"]), set()).add(int(r[k]))
+    for a in acts:
+        in_skill.setdefault(a // 100, set()).add(a)
+    unit_skills = {int(r["unit_id"]): {int(r[k]) for k in r.keys() if k != "unit_id" and r[k]} for r in unit_rows}
+
+    def found(unit: int) -> list[tuple[int, int, int, int]]:
+        """(动作类型, 技能, action_detail_1, action_detail_2)"""
+        out = []
+        for s in sorted(unit_skills.get(unit, ())):
+            for a in sorted(in_skill.get(s, ())):
+                typ, d1, d2 = acts[a]
+                if typ == MODE_CHANGE and d1 == MODE_RELEASE:
+                    continue
+                out.append((typ, s, d1, d2))
+        return out
+
+    lazy = {}
+    for u in units:
+        got = sorted({(typ, s) for typ, s, _d1, _d2 in found(u)})
+        if got:
+            lazy[u] = tuple(got)
+    try:
+        lab = {int(r["enemy_id"]): int(r["unit_id"]) for r in _rows(c, "select enemy_id, unit_id from labyrinth_enemy_parameter")}
+        waves = {int(r["wave_group_id"]): [int(r[f"enemy_id_{i}"]) for i in range(1, 6) if r[f"enemy_id_{i}"]]
+                 for r in _rows(c, "select * from labyrinth_wave_group_data")}
+    except sqlite3.Error:
+        return lazy, {}
+    try:
+        other = {int(r["enemy_id"]): int(r["unit_id"]) for r in _rows(c, "select enemy_id, unit_id from enemy_parameter")}
+    except sqlite3.Error:
+        other = {}
+    try:
+        prefab = {int(r["unit_id"]): int(r["prefab_id"] or r["unit_id"]) for r in _rows(c, "select unit_id, prefab_id from unit_enemy_data")}
+    except sqlite3.Error:
+        prefab = {}
+    data = GameData(version="", quests=quests)
+    selected = {q.id for kind in KINDS.values() for area in range(1, 6) for q in data.quests_for(kind, area, 5)}
+    direct = {prefab.get(lab[e], lab[e]) for qid in selected for e in waves.get(quests[qid].wave_group, []) if e in lab}
+    enemy_lazy = {}
+    for qid in sorted(selected):
+        got = set()
+        for e in waves.get(quests[qid].wave_group, []):
+            u = lab.get(e)
+            if u is None:
+                continue
+            for typ, s, d1, d2 in found(u):
+                if typ == SUMMON:
+                    target = (lab.get(d2) or other.get(d2)) if d1 == 2 else d2
+                    if target is not None and prefab.get(target, target) in direct:
+                        continue                  # 召唤出来的在别的关卡里直接出现过：热身打那一关时已经读过
+                got.add((u, typ, s))
+        if got:
+            enemy_lazy[qid] = tuple(sorted(got))
+    return lazy, enemy_lazy
+
+
+def _skill_relics(c: sqlite3.Connection) -> tuple[int, ...]:
+    """效果里有战斗技能的遗物：遗物 → 效果组 → 效果，effect_type = 1 而且这个技能在 relic_skill_exec_time 里有发动时间
+    （和 PCRCalculator 的 LabyrinthRelicTempData.CreateBattleSkillSpecs 一样）。带着这样的遗物打，模拟程序会多加一个看不见的
+    「迷宫效果用敌人」（敌人 770999901，模型 299900）来放这些技能；国服 11-13 的库里 101 件遗物有 48 件是这样的。"""
+    try:
+        effects = {int(r["effect_id"]): (int(r["effect_type"]), int(r["effect_value_1"] or 0))
+                   for r in _rows(c, "select effect_id, effect_type, effect_value_1 from labyrinth_relic_effect")}
+        groups = {int(r["effect_group_id"]): [int(r[k]) for k in r.keys() if k.startswith("effect_id_") and r[k]]
+                  for r in _rows(c, "select * from labyrinth_relic_effect_group")}
+        timed = {int(r["skill_id"]) for r in _rows(c, "select skill_id from relic_skill_exec_time")}
+        relics = [(int(r["relic_id"]), int(r["effect_group_id"] or 0)) for r in _rows(c, "select relic_id, effect_group_id from labyrinth_relic")]
+    except sqlite3.Error:
+        return ()
+
+    def battle_skill(group: int) -> bool:
+        return any(effects.get(e, (0, 0))[0] == RELIC_SKILL_EFFECT and effects[e][1] in timed for e in groups.get(group, ()))
+    return tuple(sorted(r for r, g in relics if battle_skill(g)))

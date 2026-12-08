@@ -88,7 +88,8 @@ function drawHero(){
   queue = spec('queue').value.map(r => [r[0], r[1]]);
   const old = hero.querySelector('details.adv');
   // 「使用门票」下面是「到多少分才结算」；「更多选项」从上到下：性能档位和判断时间（加换算那一行）→ 别的开关 → 选遗物只选高星和四个重开选项（2026-12-04 15:50 用户定）
-  const perf = m.specs.filter(s => s.group === 'perf');
+  const perf = m.specs.filter(s => s.group === 'perf' && s.kind !== 'bool');
+  const gpu = spec('gpu_acceleration');
   const rest = m.specs.filter(s => s.kind === 'bool' && s.group === 'main' && !['spend', 'resume', 'brush_before'].includes(s.key));
   const lower = m.specs.filter(s => s.kind === 'bool' && (s.group === 'pick' || s.group === 'reroll'));
   hero.innerHTML = '<h2>' + esc(m.title) + '</h2>' +
@@ -100,6 +101,8 @@ function drawHero(){
     '<details class="adv"' + (old && old.open ? ' open' : '') + '><summary>更多选项</summary>' +
     '<div class="optrow perf">' + perf.map(s => s.kind === 'choice' ? choiceHtml(s, ' onchange="perfNote()"') : numberHtml(s, ' oninput="perfNote()"')).join('') + '</div>' +
     '<div class="note perfnote" id="perfnote"></div>' +
+    '<div class="optrow">' + checkHtml(gpu) + '</div>' +
+    '<div class="note perfnote">' + esc(gpu.note) + '</div>' +
     '<div class="optrow">' + rest.map(s => checkHtml(s)).join('') + '</div>' +
     '<div class="optrow reroll">' + lower.map(s => checkHtml(s)).join('') + '</div></details>' +
     '<div class="gorow"><button class="primary" data-key="maze" onclick="runMaze(false)"' + (m.ready ? '' : ' disabled') + '>开始</button>' +
@@ -224,6 +227,7 @@ async function changeOpeningAccount(body){
       menu = fresh;
       statsGame = '';
       statsData = null;
+      statsFilters = {from: '', to: '', guild: ''};
       $('statsbody').textContent = '正在读取统计……';
       drawHero();
       drawOpening();
@@ -446,6 +450,7 @@ function tbl(head, rows){
     rows.map(r => '<tr>' + r.map(c => '<td>' + esc(c === null || c === undefined ? '—' : c) + '</td>').join('') + '</tr>').join('') + '</table>';
 }
 let statsData = null, statsGame = '';
+let statsFilters = {from: '', to: '', guild: ''};
 const relicSeries = ['加速', '削弱', '暴击', '强化', '守备'];
 function gameDuration(seconds){
   if (seconds == null) return '未记录';
@@ -454,7 +459,7 @@ function gameDuration(seconds){
 }
 function gameScore(score){ return score == null ? '未记录' : Number(score).toLocaleString('zh-CN') + ' 分'; }
 function gameDate(at){
-  return new Date(at * 1000).toLocaleString('zh-CN', {month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit'});
+  return new Date(at * 1000).toLocaleString('zh-CN', {year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit'});
 }
 async function loadStats(){
   const profile = menu.profile;
@@ -462,33 +467,60 @@ async function loadStats(){
     const data = await api('/api/stats');
     if (profile !== menu.profile || data.profile !== profile) return;
     statsData = data;
-    if (!data.games.some(game => game.id === statsGame)) statsGame = data.games[0]?.id || '';
     drawStats();
   } catch {
     if (profile === menu.profile) $('statsbody').textContent = '统计读取失败。';
   }
 }
 function selectStatsGame(id){ statsGame = id; drawStats(); }
+function statsGames(){
+  const {from, to, guild} = statsFilters;
+  const start = from ? new Date(from + 'T00:00:00').getTime() : -Infinity;
+  const end = to ? new Date(to + 'T00:00:00') : null;
+  if (end) end.setDate(end.getDate() + 1);
+  return statsData.games.filter(game => game.at * 1000 >= start && (!end || game.at * 1000 < end.getTime()) &&
+    (!guild || guild === (game.guild ?? '未记录')));
+}
+function setStatsFilter(key, value){
+  statsFilters[key] = value;
+  drawStats();
+  $('stats-' + key)?.focus();
+}
 function stepStatsGame(step){
-  const index = statsData.games.findIndex(game => game.id === statsGame);
-  const next = statsData.games[index + step];
+  const games = statsGames();
+  const index = games.findIndex(game => game.id === statsGame);
+  const next = games[index + step];
   if (next) selectStatsGame(next.id);
 }
 function drawStats(){
-  const {summary, games} = statsData;
+  const games = statsGames();
+  if (!games.some(game => game.id === statsGame)) statsGame = games[0]?.id || '';
   const index = games.findIndex(record => record.id === statsGame);
   const game = games[index];
-  let h = '<div class="account-actions"><button type="button" onclick="loadStats()">刷新</button>' +
-    (games.length ? '<button id="stats-clear" type="button" onclick="clearStats()">清除记录</button>' : '') + '</div>';
+  const guilds = Array.from(new Set(statsData.games.map(game => game.guild ?? '未记录'))).sort((a, b) => a.localeCompare(b, 'zh-CN'));
+  let h = '<div class="stats-filters"><label>开始日期<input type="date" id="stats-from" value="' + esc(statsFilters.from) +
+    '" onchange="setStatsFilter(\'from\',this.value)"></label>' +
+    '<label>结束日期<input type="date" id="stats-to" value="' + esc(statsFilters.to) +
+    '" onchange="setStatsFilter(\'to\',this.value)"></label>' +
+    '<label>公会<select id="stats-guild" onchange="setStatsFilter(\'guild\',this.value)"><option value="">全部公会</option>' +
+    guilds.map(guild => '<option value="' + esc(guild) + '"' + (guild === statsFilters.guild ? ' selected' : '') +
+      '>' + esc(guild) + '</option>').join('') + '</select></label>' +
+    '<div class="account-actions"><button type="button" onclick="loadStats()">刷新</button>' +
+    (statsData.games.length ? '<button id="stats-clear" type="button" onclick="clearStats()">清除记录</button>' : '') + '</div></div>';
   if (game) {
-    h += tbl(['通关次数', '未通关次数', '平均通关用时'],
-      [[summary.cleared, summary.uncleared, gameDuration(summary.avg_seconds)]]);
-    h += tbl(['平均实得分', '最高实得分', '得分记录'],
-      [[gameScore(summary.avg_score), gameScore(summary.best_score), summary.scored + ' 局']]);
-    if (summary.timed < summary.cleared) h += '<p>平均用时按 ' + summary.timed + ' 局有全程用时的通关记录计算。</p>';
+    const wins = games.filter(row => row.cleared);
+    const scores = wins.map(row => row.actual_score).filter(Number.isFinite);
+    const times = wins.filter(row => !row.partial).map(row => row.seconds).filter(Number.isFinite);
+    const avg = values => values.length ? values.reduce((sum, value) => sum + value, 0) / values.length : null;
+    h += '<div class="stats-columns">' + tbl(['通关次数', '未通关次数', '平均通关用时'],
+      [[wins.length, games.length - wins.length, gameDuration(avg(times))]]) +
+      tbl(['平均实得分', '最高实得分', '得分记录'],
+      [[gameScore(scores.length ? Math.round(avg(scores)) : null), gameScore(scores.length ? Math.max(...scores) : null), scores.length + ' 局']]) + '</div>';
+    if (times.length < wins.length) h += '<p>平均用时按 ' + times.length + ' 局有全程用时的通关记录计算。</p>';
     h += '<label>选择单局<select id="stats-run" onchange="selectStatsGame(this.value)">' + games.map(row =>
       '<option value="' + esc(row.id) + '"' + (row.id === statsGame ? ' selected' : '') + '>' +
-        esc((row.approximate_at ? '约 ' : '') + gameDate(row.at) + ' · 第 ' + row.number + ' 局 · ' + (row.cleared ? '通关' : row.result)) + '</option>').join('') + '</select></label>';
+        esc((row.approximate_at ? '约 ' : '') + gameDate(row.at) + ' · ' + (row.guild ?? '公会未记录') +
+          ' · 第 ' + row.number + ' 局 · ' + (row.cleared ? '通关' : row.result)) + '</option>').join('') + '</select></label>';
     h += '<div class="account-actions"><button id="stats-prev" type="button" onclick="stepStatsGame(1)"' + (index + 1 === games.length ? ' disabled' : '') + '>上一局</button>' +
       '<button id="stats-next" type="button" onclick="stepStatsGame(-1)"' + (index === 0 ? ' disabled' : '') + '>下一局</button></div>';
     const duration = gameDuration(game.seconds);
@@ -502,14 +534,14 @@ function drawStats(){
       ['第 3 层击败首领', game.bosses?.['3'] ?? '未记录'],
       ['第 5 层击败首领', game.bosses?.['5'] ?? '未记录'],
     ];
-    h += tbl(['本局详情', '记录'], lines);
+    h += '<div class="stats-columns"><section>' + tbl(['本局详情', '记录'], lines);
     if (game.reason && game.reason !== game.result) h += '<p>' + esc(game.reason) + '</p>';
-    h += '<h4>遗物强化</h4>' + tbl(['系列', '等级', '标记'], relicSeries.map(name => {
+    h += '</section><section><h4>遗物强化</h4>' + tbl(['系列', '等级', '标记'], relicSeries.map(name => {
       const strength = game.strength?.[name];
       return [name, strength?.level ?? '未记录', strength?.marks ?? '—'];
-    }));
+    })) + '</section></div>';
   } else {
-    h += '<p>当前账号还没有单局记录。</p>';
+    h += statsData.games.length ? '<p>筛选范围内没有单局记录。</p>' : '<p>当前账号还没有单局记录。</p>';
   }
   $('statsbody').innerHTML = h;
   setButtons();

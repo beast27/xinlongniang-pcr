@@ -17,7 +17,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable
 
@@ -26,20 +26,33 @@ from longniang_pcr.account.store import Account
 from longniang_pcr.sim import install
 from longniang_pcr.sim import request as R
 from longniang_pcr.sim.cache import ResultCache
-from longniang_pcr.sim.gamedata import GameData, read_db
-from longniang_pcr.sim.netwatch import QUIET_LIMIT, NetWatch
+from longniang_pcr.sim.gamedata import KIND_CN, MODE_CHANGE, SUMMON, GameData, read_db
+from longniang_pcr.sim.netwatch import QUIET_LIMIT, NetWatch, explain_stall
 from longniang_pcr.sim.server import Server, ServerInfo, find_exe, memory_mb, open_local, port_in_use
 
 READY = "在"
 PREPARING = "模拟正在准备"
 OFF = "没接模拟"
+DECISION_TIMEOUT = "PCRCalculator 未在本次判断时限内返回结果"
+RESOURCE_WAIT = "模拟程序正在下载战斗资源"
 CN_VERSION = re.compile(r"^\d{12}$")              # 国服数据版本就是时间：202611302102 = 2026-11-30 21:02
 DEFAULT_VERSION_DATA = {"useJP": False}           # 只改「用国服数据」这一项，别的（日服角色数据版本、取最新国服数据）用模拟程序自己的默认
 MEMO_MAX = 200_000                                # 内存里记多少场结果（再多就清掉重记）
 RETRY_WAITS = (3.0, 7.0, 15.0)                    # 模拟程序一时没回答（训练里每半小时左右有一次 WinError 10060）：隔这么久重发，三次都不通才算它出问题
 WARM_CHUNK = 16                                   # 热身每批几场（第一次要下载资源时一批要很久，批小一点进度报得勤）
+WARM_TRIES = 3                                    # 热身里召唤、变身没看到放出来：最多试几次（每次换一关）
+WARM_SEED = 666
+SKILL_DONE_FRAMES = 300                           # 技能开始以后战斗又打了这么多帧（5 秒）还没记到结束：也算放出来了
+STUCK_AGAIN = "这一场上次在模拟程序里卡住了（60 秒没算完），这次不再算"
 WATCHED_TIMEOUT = 6 * 3600.0                      # 热身那种「边等边看」的请求：连接本身的时限（真正决定放弃的是日志很久没动静）
 WATCH_EVERY = 1.0                                 # 边等边看：每隔这么久看一眼（停止、日志、模拟程序还在不在）
+# 一局里面的模拟请求（不是热身）等久了也看模拟程序自己的日志（2026-12-06 排查包 182357：它在现下热身没用到的战斗资源、连不上日服的服务器，
+# 判断模块等它，工具一声不响地停在三选一上 25 分钟）
+MIN_LIMIT = 60.0                                  # 一批模拟最少等这么久才算没回答（一场 3 秒，少于 20 场的批也按 60 秒）
+STUCK_GRACE = 10.0                                 # 给服务端 60 秒的单场看门狗留出回报结果的时间
+SLOW_SAY = 20.0                                   # 一批等了这么久还在现下资源：每隔这么久往运行记录里写一句下到哪了
+DL_STALL = 180.0                                  # 现下资源从第一次没下成起，这么久一个也没下好：多半连不上，不等了
+DL_MOVING = 150.0                                 # 模拟程序的日志这么久内还有下载的新消息：算它还在下，不按「没回答」的时限算
 
 
 @dataclass
@@ -56,6 +69,161 @@ class SimStatus:
     owner_pid: int = 0                            # 开它的那个进程（新龙娘pcr 的窗口或者单独跑的子程序）
     version: str = ""                             # PCRCalculator 的版本（例 2.11.1；认不出是空的）
     warm: str = ""                                # 热身过的账号数据和游戏数据（一样就不用再热身）
+
+
+@dataclass(frozen=True)
+class WarmCheck:
+    """热身里这一场要看到放出来的技能（召唤、变身）。"""
+    groups: tuple[frozenset[tuple[int, int]], ...]  # (释放者编号, 技能编号)，同一释放者的模型和敌人编号等价
+    name: str                                     # 说给人听的，例「千歌（召唤）」「黄蜂女王（召唤，极难战斗 770421301）」
+    unit: int = 0                                 # 玩家角色编号（敌人那一项是 0）
+    npc: bool = False                             # 按借来的 NPC 版练度打的那一种
+    quest: int = 0                                # 敌人那一项：哪一关
+
+
+@dataclass
+class WarmItem:
+    """热身的一场。"""
+    battle: R.Battle
+    check: WarmCheck | None = None
+    tries: int = 0                                # 第几次试（0 起）
+    outcome: R.Outcome | None = None
+
+
+@dataclass
+class WarmReport:
+    """一次热身里召唤、变身放没放出来，遗物那一场打成了没有。"""
+    units: int = 0                                # 要放的角色（这个账号能用的、会召唤或变身的；两种练度各算一个）
+    enemies: int = 0                              # 要放的敌人（关卡）
+    seen: list = field(default_factory=list)
+    missed: list = field(default_factory=list)    # 试了 WARM_TRIES 次都没看到放出来
+    unknown: list = field(default_factory=list)   # 模拟程序没给技能记录，看不出来
+    relics: int = 0                               # 带着打的有战斗技能的遗物几件（0 = 没打这一场）
+    relic_ok: bool = False
+    stuck: int = 0                                # 模拟程序自己放弃了几场（一场算了 60 秒还没完）
+    battles: int = 0                              # 一共打了几场
+
+    def text(self) -> str:
+        """一两句话（写进运行记录、界面的日志）。"""
+        parts = []
+        if self.units or self.enemies:
+            s = f"会召唤、会变身的角色 {self.units} 个（两种练度都会上场的各算一个）和会召唤的敌人 {self.enemies} 关"
+            if not self.missed and not self.unknown:
+                s += "，召唤、变身都放出来了"
+            else:
+                s += f"，放出来了 {len(self.seen)} 个"
+                if self.missed:
+                    s += f"；重试后仍有 {len(self.missed)} 项技能未覆盖（{'、'.join(self.missed)}）"
+                if self.unknown:
+                    s += f"；{len(self.unknown)} 项缺少技能记录（{'、'.join(self.unknown)}）"
+            parts.append(s)
+        if self.relics:
+            parts.append(f"带 {self.relics} 件有战斗技能的遗物打的那一场{'打成了' if self.relic_ok else '没打成'}（让模拟程序读进「迷宫效果用敌人」299900）")
+        if self.stuck:
+            parts.append(f"有 {self.stuck} 场模拟程序卡住了、60 秒后自己放弃（不影响别的）")
+        return "；".join(parts) + ("。" if parts else "")
+
+
+@dataclass
+class _WarmCtx:
+    difficulty: int
+    plan: list
+    first: tuple
+    strong: list                                  # 能上场的角色按练度从强到弱（会召唤、变身的角色的队友从这里挑）
+    setups: list                                  # 会召唤、变身的角色依次试的关卡
+    relics: tuple
+    outline: str = ""                             # 一句话：热身打哪几样、各几场
+
+
+def _bucket(rarity: int) -> int:
+    """战斗里的样子按星级分三档（PCRCalculator 的 UnitUtility.GetSkinId：角色编号 + 10 / 30 / 60）。"""
+    return 1 if rarity <= 2 else (3 if rarity <= 5 else 6)
+
+
+def _own_used(account: Account, gd: GameData, u: int) -> bool:
+    """这个角色上场时用自己的练度（有，而且不低于 NPC 标准）。"""
+    own, npc = account.units.get(u), gd.npc.get(u)
+    return own is not None and (npc is None or not R.below_npc(own, npc, gd.units.get(u)))
+
+
+def _npc_too(account: Account, gd: GameData, u: int) -> bool:
+    """自己的练度会上场，名单上借来的那一张（NPC 版）也会上场，而且两种星级档次不一样：战斗里的样子、★6 的 UB 都不一样，两种都要热身。"""
+    npc = gd.npc.get(u)
+    return npc is not None and _own_used(account, gd, u) and _bucket(account.units[u].rarity) != _bucket(npc.rarity)
+
+
+def _variants(account: Account, gd: GameData, u: int) -> list[bool]:
+    """这个角色上场时会用哪几种练度：False = 自己的，True = 借来的 NPC 版。"""
+    if _own_used(account, gd, u):
+        return [False, True] if _npc_too(account, gd, u) else [False]
+    return [True] if u in gd.npc else []
+
+
+def _strength(account: Account, gd: GameData, u: int) -> tuple:
+    """练度强弱（挑队友用）：上场时用的那一份的星级、等级、品级、专武等级。"""
+    try:
+        b = R.unit_build(account, gd, u)
+    except KeyError:
+        return (0, 0, 0, 0, -u)
+    return (b.rarity, b.level, b.rank, b.uniqueEqLv, -u)
+
+
+def _hp(q: Any) -> int:
+    return sum(e.hp for e in q.enemies)
+
+
+def _trigger_quests(gd: GameData, difficulty: int) -> list[int]:
+    """会召唤、变身的角色依次试的关：
+    1. 这个难度血最厚的那一关（多半是最后一个区域的首领：打不死，只要自己的队撑得住就打满时间，UB 一定放得出来）；
+    2. 第 1 区域单个敌人血最厚的那一关（敌人等级低、血厚：自己的队不容易死，也不会一下子打完）；
+    3. 第 3 区域血最厚的普通战（五个敌人，中等）。"""
+    mine = [q for kind in ("boss", "extreme", "normal") for a in range(1, 6) for q in gd.quests_for(kind, a, difficulty)]
+    area1 = [q for q in mine if q.area == 1 and q.enemies]
+    n3 = gd.quests_for("normal", 3, difficulty)
+    out: list[int] = []
+    for pick in (max(mine, key=lambda q: (_hp(q), q.id)) if mine else None,
+                 max(area1, key=lambda q: (max(e.hp for e in q.enemies), q.id)) if area1 else None,
+                 max(n3, key=lambda q: (_hp(q), q.id)) if n3 else None):
+        if pick is not None and pick.id not in out:
+            out.append(pick.id)
+    return out
+
+
+def _trigger_battle(u: int, npc: bool, quest: int, strong: list[int], difficulty: int) -> R.Battle:
+    """会召唤、变身的角色 + 练度最强的四个队友（撑得久，技能放得出来）。npc：按借来的 NPC 版打。"""
+    team = (u,) + tuple(x for x in strong if x != u)[:4]
+    return R.Battle(quest, difficulty, team, team, (), 0, WARM_SEED, borrowed=(u,) if npc else ())
+
+
+def _unit_check(gd: GameData, u: int, npc: bool) -> WarmCheck:
+    summon = frozenset(s for t, s in gd.lazy.get(u, ()) if t == SUMMON)
+    mode = frozenset(s for t, s in gd.lazy.get(u, ()) if t == MODE_CHANGE)
+    what = "、".join(w for w, g in (("召唤", summon), ("变身", mode)) if g)
+    name = gd.units[u].name if u in gd.units else str(u)
+    groups = tuple(frozenset({(u, skill)}) for skill in sorted(summon | mode))
+    return WarmCheck(groups, f"{name}（{what}{'，借来的 NPC 版' if npc else ''}）", unit=u, npc=npc)
+
+
+def _enemy_check(gd: GameData, qid: int) -> WarmCheck | None:
+    """这一关的敌人会召唤（召唤出来的在别的关卡里没直接出现过）或者会变身：要看到它放出来。"""
+    lz = gd.enemy_lazy.get(qid)
+    q = gd.quests.get(qid)
+    if not lz or q is None:
+        return None
+    units = {u for u, _t, _s in lz}
+    summon = frozenset(s for _u, t, s in lz if t == SUMMON)
+    mode = frozenset(s for _u, t, s in lz if t == MODE_CHANGE)
+    names = "、".join(sorted({e.name for e in q.enemies if e.unit in units}))
+    what = "、".join(w for w, g in (("召唤", summon), ("变身", mode)) if g)
+    groups = tuple(frozenset((i, skill) for i in {u} | {e.id for e in q.enemies if e.unit == u})
+                   for u, skill in sorted({(u, skill) for u, _typ, skill in lz}))
+    return WarmCheck(groups, f"{names}（{what}，{KIND_CN.get(q.kind, q.kind)} {qid}）", quest=qid)
+
+
+def _used_skills(o: R.Outcome) -> set[tuple[int, int]]:
+    """只计已结束的技能，或放出后战斗仍持续了至少 5 秒的技能。"""
+    return {(u, s) for u, s, a, b in o.skills or ()
+            if a >= 0 and (b >= a or o.frames - a >= SKILL_DONE_FRAMES)}
 
 
 def cn_time_text(version: str) -> str:
@@ -91,6 +259,11 @@ class Simulator:
         self.cache = ResultCache(cache_path or paths.runtime_dir() / "sim_cache.sqlite")
         self.gamedata: GameData | None = None
         self._lock = threading.Lock()
+        self._reply_slot = threading.Lock()
+        self._background_reply_slot = threading.Lock()
+        self._dl_said = 0.0
+        self.live_error: str | None = None
+        self.cancel_check: Callable[[], None] | None = None
         self._tl = threading.local()
         self._memo: dict[str, dict[str, Any]] = {}
         self._fp: dict[int, tuple[Account, str]] = {}
@@ -100,6 +273,8 @@ class Simulator:
         self.busy_seconds = 0.0                       # 等模拟程序回答一共等了多久
         self.net: NetWatch | None = None              # 最近一次热身时模拟程序下载资源的进度
         self.warm_failed = 0                          # 最近一次热身里，资源没下下来、没打成的场数
+        self.warm_report: WarmReport | None = None    # 最近一次热身：召唤、变身放出来了几个，哪些没放出来
+        self._stuck_keys: set[str] = set()            # 卡住过的那几场（缓存键）：同一场再要就不发了，免得再等 60 秒
 
     # ---------------------------------------------------------------- 启动和关闭
     @property
@@ -291,27 +466,37 @@ class Simulator:
         self._fp = {id(account): (account, fp)}
         return fp
 
-    def key(self, b: R.Battle, account: Account, hits: bool) -> str:
+    def key(self, b: R.Battle, account: Account, hits: bool, skills: bool = False) -> str:
         """一场的缓存键：模拟程序身份 + 游戏数据版本 + 账号数据 + 这一仗。拼出来的请求只由这几样决定。"""
         text = f"{R.REQUEST_FORMAT}|{self.status.program}|{self.data_key()}|{self._account_fp(account)}|{int(hits)}|" \
                f"{b.quest}|{b.difficulty}|{sorted(b.team)}|{sorted(b.owned)}|{sorted(b.relics)}|{b.coins}|{b.seed}"
         lent = sorted(set(b.team) & set(b.borrowed))
         if lent:                                    # 上场的人里有借来的（按 NPC 版算）：和自己的那份算出来的不一样
             text += f"|lent{lent}"
+        if skills:                                  # 要了技能记录的（热身用）：结果里多一项，和平常的分开
+            text += "|skills"
         return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
     def run(self, battles: list[R.Battle], account: Account, deadline: float | None = None, chunk: int = 96,
             boss_hp: bool = False, use_cache: bool = True, store: bool = True,
-            watch: Callable[[float], None] | None = None) -> list[R.Outcome | None]:
+            watch: Callable[[float], None] | None = None, skills: bool = False,
+            interrupt: Callable[[], bool] | None = None) -> list[R.Outcome | None]:
         """按顺序模拟一组战斗，返回同样顺序的结果。缓存里有的不算第二遍（use_cache=False 时都重算，体检用）。
         store=False：算出来的不写进缓存（训练用：几百万场，存了也用不上，只会把缓存文件撑大）。
         deadline（time.time() 的值）：到点就不再发新的一批，没算到的位置是 None。
         boss_hp：首领战要算主敌人剩多少血（请求里多要每一下命中的记录）。
-        watch：热身用。给了就不按固定时限等回答，而是每秒调用一次 watch(这一批已经等了几秒)，由它决定要不要放弃（抛异常）。"""
+        watch：热身用。给了就不按固定时限等回答，而是每秒调用一次 watch(这一批已经等了几秒)，由它决定要不要放弃（抛异常）。
+        skills：热身用。请求里多要每次放技能的记录（Outcome.skills），看召唤、变身放没放出来。"""
+        batch_started = time.perf_counter()
+        live_deadline = getattr(self._tl, "decision_deadline", None)
+        deadline = min(v for v in (deadline, live_deadline, float("inf")) if v is not None)
+        background = interrupt is not None and live_deadline is None
         if not self.ready:
             raise SimDown(self.status.reason or "模拟程序没在运行")
+        if watch is None:
+            self.check_live()
         gd = self.gamedata
-        keys = [self.key(b, account, boss_hp) for b in battles]
+        keys = [self.key(b, account, boss_hp, skills) for b in battles]
         out: list[R.Outcome | None] = [None] * len(battles)
         missing = []
         for i, k in enumerate(keys):
@@ -326,23 +511,87 @@ class Simulator:
                 if keys[i] in found:
                     self._remember(keys[i], found[keys[i]])
                     out[i] = R.Outcome.from_dict(found[keys[i]])
+        with self._lock:
+            for i, o in enumerate(out):
+                if o is None and keys[i] in self._stuck_keys:
+                    out[i] = R.Outcome(False, STUCK_AGAIN)
         todo = [i for i, o in enumerate(out) if o is None]
         self.hits += len(battles) - len(todo)
+        self._timing("cache", time.perf_counter() - batch_started, hits=len(battles) - len(todo))
         self._tl.sent = 0                              # 这一次（这个线程）真发给模拟程序算了几场：判断模块按它量每秒算几场
         for start in range(0, len(todo), chunk):
             if deadline is not None and time.time() >= deadline:
                 break
             part = todo[start:start + chunk]
-            reqs = [R.build(battles[i], account, gd, hits=boss_hp) for i in part]
+            with self._lock:
+                retry_part = part
+                part = [i for i in retry_part if keys[i] not in self._stuck_keys]
+                for i in retry_part:
+                    if keys[i] in self._stuck_keys:
+                        out[i] = R.Outcome(False, STUCK_AGAIN)
+            if not part:
+                continue
+            reqs = [R.build(battles[i], account, gd, hits=boss_hp, skills=skills) for i in part]
             t0 = time.time()
-            answers = self._post(reqs, timeout=max(60.0, 3.0 * len(part)), watch=watch)
+            limit = max(MIN_LIMIT, 3.0 * len(part))
+            net = NetWatch(self.server_log(), clock=time.monotonic) if watch is None else None
+            mine = self._slow_watch(limit, len(part), net) if net is not None else watch
+            timed = deadline != float("inf") or interrupt is not None
+
+            def bounded(waited: float) -> None:
+                self.check_live()
+                if self.status.owner and self.server is not None and not self.server.alive():
+                    raise SimDown("模拟程序中途退出了")
+                if interrupt is not None and interrupt():
+                    raise _BatchAbandoned("abandoned")
+                if not background and time.time() >= deadline:
+                    if net is not None:
+                        net.poll()
+                    self._tl.decision_issue = (RESOURCE_WAIT if net is not None and
+                                               (net.last_download is not None or net.fail_at is not None)
+                                               else DECISION_TIMEOUT)
+                    raise _BatchAbandoned("foreground_expired")
+
+            post_started = time.perf_counter()
+            result = "completed"
+            try:
+                if timed:
+                    answers = self._post(reqs, timeout=limit, watch=mine, net=net, budget_watch=bounded,
+                                         background=background, deadline=None if background else deadline)
+                else:
+                    answers = self._post(reqs, timeout=limit, watch=mine, net=net)
+            except _BatchAbandoned as exc:
+                result = str(exc)
+                break
+            except (SimDown, OSError):
+                result = "service_fault"
+                raise
+            except BaseException:
+                result = "abandoned"
+                raise
+            finally:
+                if self.log is not None and timed:
+                    self.log.event("sim_batch", background=background, outcome=result, battles=len(part),
+                                   seconds=round(time.perf_counter() - post_started, 3),
+                                   issue=self.decision_issue() if result == "foreground_expired" else "")
+                self._timing("reply", time.perf_counter() - post_started)
+                if net is not None:
+                    net.poll()
+                    self._timing("resource_download", net.download_ms / 1000, files=net.files)
+            stuck = self._stuck_in_batch(net, reqs) if net is not None else set()
             self.busy_seconds += time.time() - t0
             self._tl.sent += len(part)
             fresh = {}
-            for i, a in zip(part, answers):
+            skipped = 0
+            for j, (i, a) in enumerate(zip(part, answers)):
                 q = gd.quests[battles[i].quest]
                 ids = (q.main.id, q.main.unit) if boss_hp else ()
-                o = R.read(a, ids)
+                o = R.read(a, ids, skills=skills)
+                if not o.ok and j in stuck:
+                    with self._lock:
+                        self._stuck_keys.add(keys[i])
+                    o = R.Outcome(False, STUCK_AGAIN)
+                    skipped += 1
                 out[i] = o
                 if o.ok and store:
                     d = o.to_dict()
@@ -350,7 +599,66 @@ class Simulator:
                     self._remember(keys[i], d)
             if fresh:
                 self.cache.put_many(fresh)
+            if skipped:
+                self._say(f"（模拟程序在约 60 秒后弃算 {skipped} 场。已核对日志中的请求，本次运行将跳过这些相同请求。）")
         return out
+
+    def begin_decision(self, deadline: float | None) -> None:
+        self._tl.decision_deadline = deadline
+        self._tl.decision_issue = ""
+        self._tl.decision_metrics = {"cache_s": 0.0, "cache_hits": 0, "reply_s": 0.0, "reply_queue_s": 0.0,
+                                     "resource_download_s": 0.0, "resource_download_files": 0}
+
+    def end_decision(self) -> dict:
+        self._tl.decision_deadline = None
+        return getattr(self._tl, "decision_metrics", {})
+
+    def decision_issue(self) -> str:
+        return getattr(self._tl, "decision_issue", "")
+
+    def _timing(self, key: str, seconds: float, **counts: int) -> None:
+        if getattr(self._tl, "decision_deadline", None) is None:
+            return
+        stats = self._tl.decision_metrics
+        stats[key + "_s"] += seconds
+        for name, count in counts.items():
+            stats[key + "_" + name] += count
+
+    def check_live(self) -> None:
+        if self.cancel_check is not None:
+            self.cancel_check()
+        if self.live_error is not None:
+            raise SimNet(self.live_error)
+
+    def _slow_watch(self, limit: float, n: int, net: NetWatch) -> Callable[[float], None]:
+        def watch(waited: float) -> None:
+            self.check_live()
+            now = time.monotonic()
+            with self._lock:
+                net.poll()
+                loading = net.last_download is not None and now - net.last_download < DL_MOVING
+                failed_for = now - net.fail_at if net.fail_at is not None else None
+                why = net.stuck()
+                if why:
+                    self.live_error = why.replace("再点一次开始", "再点「接着打」")
+                elif failed_for is not None and failed_for >= DL_STALL:
+                    self.live_error = explain_stall(net.refused, net.cause or net.why, failed_for)
+                say = (loading or failed_for is not None) and waited >= SLOW_SAY and now - self._dl_said >= SLOW_SAY
+                if say:
+                    self._dl_said = now
+                    brief = net.brief()
+                # 给服务端的单场 60 秒看门狗留出回报结果的时间。
+                grace = STUCK_GRACE if net.stuck_battles or limit == MIN_LIMIT else 0
+            self.check_live()
+            if say:
+                self._say(f"（等待模拟程序下载战斗资源，这一批 {n} 场已等 {waited:.0f} 秒：{brief}）")
+            if waited >= limit + grace and not loading and failed_for is None:
+                raise _ReplyTimeout(f"等了 {waited:.0f} 秒没回答")
+        return watch
+
+    def _stuck_in_batch(self, net: NetWatch, requests: list[dict]) -> set[int]:
+        net.poll()
+        return {i for i, req in enumerate(requests) if any(_matches_logged_request(req, got) for got in net.stuck_requests)}
 
     def sent_last(self) -> int:
         """这个线程上一次 run() 真发给模拟程序算了几场（缓存里查到的不算）。"""
@@ -358,23 +666,98 @@ class Simulator:
 
     # ---------------------------------------------------------------- 热身
     def warm_key(self, account: Account) -> str:
-        return f"{self.status.program}|{self.data_key()}|{self._account_fp(account)}"
+        return f"warm-2-d5|{self.status.program}|{self.data_key()}|{self._account_fp(account)}"
+
+    @property
+    def warm_dir(self) -> Path:
+        return cache_dir(self.cfg) / ".lnpcr-warm"
+
+    def _warm_marker(self, account: Account) -> Path:
+        key = hashlib.sha256(self.warm_key(account).encode("utf-8")).hexdigest()
+        return self.warm_dir / key
+
+    def warm_ready(self, account: Account) -> bool:
+        return bool(self.gamedata and self.gamedata.ex_complete() and self._warm_marker(account).is_file())
 
     def warm_battles(self, account: Account, difficulty: int) -> list[R.Battle]:
-        """热身用的战斗：账号里的角色（和黎明界能借来的角色）每五个一队打一场；这个难度会出现的每一关各打一场。
-        模拟程序第一次用到一个角色、一个敌人时要读它的资源（这台电脑上第一次用还要从日服的服务器下载），
-        热身一遍以后，判断模块的几秒钟时限才够用。"""
+        """热身第一轮要打的战斗（没放出来的召唤、变身后面还会换一关再试，不在这里面）。"""
+        return [it.battle for it in self.warm_plan(account, difficulty)]
+
+    def warm_plan(self, account: Account, difficulty: int) -> list[WarmItem]:
+        """热身要打的战斗，顺序就是打的顺序。目标：第一次热身做完以后，跑的时候模拟程序不用再现下任何资源，不用再开代理
+        （2026-12-07 用户：「尽量让玩家在第一次热身完成之后，后续都不用挂代理运行」）。
+        PCRCalculator 开打时读上场的角色和敌人；战斗打到一半才读的是召唤物和变身后的样子（技能放出来那一刻才读）。所以：
+        1. 账号里的角色和黎明界能借来的角色每五个一队打一场（按上场时的练度：自己的，或者练度不够换成的 NPC 版）；
+        2. 自己有、练度也够、但星级档次和 NPC 版不一样的（★6 对 NPC 的 ★3～5 之类），再按借来的 NPC 版打一场：
+           战斗里的样子按星级分三档，★6 的 UB 也不一样，编队名单上「借来的」那一张用的就是 NPC 版；
+        3. 难度 5 的关卡各打一场，会召唤的敌人要看到它放出召唤；
+        4. 会召唤、会变身的角色各打一场（两种练度都会上场的，两种各一场），要看到召唤、变身放出来；
+        5. 带着全部有战斗技能的遗物打一场：模拟程序会多加一个看不见的「迷宫效果用敌人」（模型 299900）来放遗物的技能，
+           不带遗物就一直读不到它（2026-12-06 排查包 193603：代理断了以后卡在现下它的资源上）。
+        召唤、变身放没放出来看模拟程序给的技能记录（请求里 CalcStats 带 16），没看到的换一关再打，最多试 WARM_TRIES 次。"""
+        return self._warm_ctx(account, difficulty).plan
+
+    def _warm_ctx(self, account: Account, difficulty: int) -> "_WarmCtx":
         gd = self.gamedata
+        if difficulty != 5:
+            return _WarmCtx(difficulty, [], (), [], [], (), "仅为难度 5 热身")
         units = sorted(set(account.units) | {u for u in gd.npc if u in gd.units})
-        units = [u for u in units if u in account.units or u in gd.npc]
-        quests = [q.id for kind in ("normal", "extreme", "boss") for area in range(1, 6) for q in gd.quests_for(kind, area, difficulty)]
+        quests = [q.id for kind in ("normal", "extreme", "boss") for area in range(1, 6)
+                  for q in gd.quests_for(kind, area, difficulty)]
         if not units or not quests:
-            return []
+            return _WarmCtx(difficulty, [], (), [], [], (), "没有能上场的角色或关卡")
+        end = quests[-1]
         teams = [tuple(units[i:i + 5]) for i in range(0, len(units), 5)]
         first = teams[0]
-        out = [R.Battle(quests[-1], difficulty, t, t, (), 0, 666) for t in teams]
-        out += [R.Battle(q, difficulty, first, first, (), 0, 666) for q in quests]
-        return out
+        plan = [WarmItem(R.Battle(end, difficulty, t, t, (), 0, WARM_SEED)) for t in teams]
+        alt = [u for u in units if _npc_too(account, gd, u)]
+        plan += [WarmItem(R.Battle(end, difficulty, t, t, (), 0, WARM_SEED, borrowed=t))
+                 for t in (tuple(alt[i:i + 5]) for i in range(0, len(alt), 5))]
+        for q in quests:
+            plan.append(WarmItem(R.Battle(q, difficulty, first, first, (), 0, WARM_SEED), _enemy_check(gd, q)))
+        strong = sorted(units, key=lambda u: _strength(account, gd, u), reverse=True)
+        setups = _trigger_quests(gd, difficulty)
+        for u in sorted(gd.lazy):
+            if u not in units or not setups:
+                continue
+            for npc in _variants(account, gd, u):
+                plan.append(WarmItem(_trigger_battle(u, npc, setups[0], strong, difficulty), _unit_check(gd, u, npc)))
+        relics = gd.skill_relics if gd.ex_complete() else tuple(sorted(gd.relics))
+        if relics:
+            plan.append(WarmItem(R.Battle(quests[0], difficulty, first, first, relics, 0, WARM_SEED)))
+        trig = [it.check for it in plan if it.check is not None and it.check.unit]
+        summon = {c.unit for c in trig if any(t == SUMMON for t, _s in gd.lazy.get(c.unit, ()))}
+        mode = {c.unit for c in trig if any(t == MODE_CHANGE for t, _s in gd.lazy.get(c.unit, ()))}
+        enemy = sum(1 for it in plan if it.check is not None and it.check.quest)
+        alt_teams = (len(alt) + 4) // 5
+        parts = [f"账号里的角色和能借来的角色每五个一队 {len(teams)} 场"]
+        if alt_teams:
+            parts.append(f"自己的和借来的 NPC 版星级不同的 {len(alt)} 个角色按 NPC 版再打 {alt_teams} 场")
+        parts.append(f"难度 5 关卡 {len(quests)} 场")
+        if trig:
+            parts.append(f"会召唤的角色 {len(summon)} 个、会变身的 {len(mode)} 个各打到放出来（按上场的练度共 {len(trig)} 场）")
+        if enemy:
+            parts.append(f"会召唤的敌人 {enemy} 关要看到它放出来")
+        if relics:
+            parts.append(f"带 {len(relics)} 件有战斗技能的遗物打 1 场")
+        return _WarmCtx(difficulty, plan, first, strong, setups, relics, "、".join(parts))
+
+    def warm_outline(self, account: Account, difficulty: int) -> str:
+        """一句话：热身打哪几样、各几场（运行记录里热身开头那一句）。"""
+        return self._warm_ctx(account, difficulty).outline
+
+    def _warm_again(self, ctx: "_WarmCtx", it: WarmItem) -> WarmItem | None:
+        """没看到放出来的那一项换一种打法再试（试满 WARM_TRIES 次返回 None）。
+        角色：换下一关（ctx.setups 的顺序），队友不变；敌人：第 2 次用最强的五个人（撑得久），第 3 次换一个随机种子。"""
+        k = it.tries + 1
+        if k >= WARM_TRIES or it.check is None:
+            return None
+        c, b = it.check, it.battle
+        if c.unit:
+            got = _trigger_battle(c.unit, c.npc, ctx.setups[k % len(ctx.setups)], ctx.strong, ctx.difficulty)
+            return WarmItem(replace(got, seed=WARM_SEED + k), c, k)
+        team = tuple(ctx.strong[:5]) if k == 1 else ctx.first
+        return WarmItem(R.Battle(b.quest, b.difficulty, team, team, (), 0, WARM_SEED + k), c, k)
 
     def server_log(self) -> Path:
         """模拟程序自己的输出写在哪（接上别人开的那一个时，是同一个运行目录里的 logs/sim_server.log）。"""
@@ -383,25 +766,30 @@ class Simulator:
 
     def warm_up(self, account: Account, difficulty: int, progress: Callable[[int, int], None] | None = None,
                 stop: Callable[[], bool] | None = None) -> bool:
-        """热身。已经用同样的账号数据和游戏数据热身过（这一个模拟程序）就跳过。返回 True = 热好了；中途停止返回 False。
+        """热身（打哪些见 warm_plan）。同版本、同一账号数据的完成标记可以跨进程复用。中途停止返回 False。
         模拟程序退出了、连着好几个资源文件都下不成、很久没有一点动静：抛 SimDown，原因写在里面。
 
         第一次在这台电脑上用，资源要从日服的服务器现下，网络慢的时候一批要好几分钟（2026-12-04 的排查包：平均 2.3 秒一个文件，
-        三百个角色要下一千多个）。所以不按固定时限等：只要模拟程序还在、日志还在动，就一直等，同时每秒调用一次 progress，
-        下载的进度在 self.net（NetWatch：下了几个、多大、失败几次），界面和运行记录拿去报。
-        下载失败、没打成的那几场，最后再打一遍（第二次一般就下下来了）；还不成的记在 self.warm_failed，不挡着开打：
-        真用到那个角色时模拟程序会再下。"""
+        三百个角色要下一千多个）。所以不按固定时限等：只要模拟程序还在、日志还在动，就一直等，同时每秒调用一次 progress(打完几场, 一共几场)，
+        下载的进度在 self.net（NetWatch：下了几个、多大、失败几次），界面和运行记录拿去报。没看到放出来的召唤、变身会换一关再打，
+        「一共几场」会跟着变多。下载失败、没打成的那几场，最后再打一遍（第二次一般就下下来了）；还不成的记在 self.warm_failed，
+        不挡着开打：真用到那个角色时模拟程序会再下。召唤、变身放没放出来记在 self.warm_report。"""
         if not self.ready:
             return False
+        if difficulty != 5:
+            return True
         key = self.warm_key(account)
-        st = self._read_state() or {}
-        if st.get("warm") == key and int(st.get("port") or 0) == self.status.port:
+        self.warm_failed, self.warm_report, self.net = 0, None, None
+        if self.warm_ready(account):
             self.status.warm = key
             return True
-        battles = self.warm_battles(account, difficulty)
+        ctx = self._warm_ctx(account, difficulty)
         net = NetWatch(self.server_log())
-        self.net, self.warm_failed = net, 0
-        done = 0
+        report = WarmReport(units=len({(it.check.unit, it.check.npc) for it in ctx.plan if it.check and it.check.unit}),
+                            enemies=len({it.check.quest for it in ctx.plan if it.check and it.check.quest}),
+                            relics=len(ctx.relics))
+        self.net, self.warm_failed, self.warm_report = net, 0, report
+        count = {"done": 0, "total": len(ctx.plan)}
         checked = [time.time()]
 
         def watch(waited: float) -> None:
@@ -420,34 +808,80 @@ class Simulator:
             if net.quiet() >= QUIET_LIMIT:
                 raise SimDown(f"模拟程序 {net.quiet() / 60:.0f} 分钟没有一点动静：日志没有新内容，这一批热身（{waited:.0f} 秒）也没算完")
             if progress:
-                progress(done, len(battles))
+                progress(count["done"], count["total"])
 
-        failed: list[R.Battle] = []
-        try:
-            for i in range(0, len(battles), WARM_CHUNK):
+        ran: list[WarmItem] = []
+        used: dict[WarmCheck, set[tuple[int, int]]] = {}
+
+        def covered(check: WarmCheck) -> bool:
+            return all(group & used.get(check, set()) for group in check.groups)
+
+        def go(items: list[WarmItem]) -> list[WarmItem]:
+            """按 WARM_CHUNK 一批打完，结果记在每一项上；返回没打成的（资源没下下来之类）。"""
+            ran.extend(items)
+            bad = []
+            for i in range(0, len(items), WARM_CHUNK):
                 if stop is not None and stop():
-                    return False
-                part = battles[i:i + WARM_CHUNK]
-                got = self.run(part, account, use_cache=False, watch=watch)
-                failed += [b for b, o in zip(part, got) if o is None or not o.ok]
-                done += len(part)
+                    raise _Stopped()
+                part = items[i:i + WARM_CHUNK]
+                for group, skills in (([it for it in part if it.check is None], False), ([it for it in part if it.check is not None], True)):
+                    if not group:
+                        continue
+                    got = self.run([it.battle for it in group], account, use_cache=False, store=not skills, watch=watch, skills=skills)
+                    for it, o in zip(group, got):
+                        it.outcome = o
+                        if it.check is not None and o is not None and o.ok and o.skills is not None:
+                            used.setdefault(it.check, set()).update(_used_skills(o))
+                        if o is None or not o.ok:
+                            bad.append(it)
+                count["done"] += len(part)
                 if progress:
-                    progress(done, len(battles))
-            if failed and net.gave_up:
-                got = self.run(failed, account, use_cache=False, watch=watch)
-                failed = [b for b, o in zip(failed, got) if o is None or not o.ok]
+                    progress(count["done"], count["total"])
+            return bad
+
+        latest: dict[WarmCheck, WarmItem] = {it.check: it for it in ctx.plan if it.check is not None}
+        try:
+            failed = go(ctx.plan)
+            if failed and net.gave_up:                    # 资源没下下来、没打成的：最后再打一遍（第二次一般就下下来了）
+                redo = [WarmItem(it.battle, it.check, it.tries) for it in failed]
+                count["total"] += len(redo)
+                failed = go(redo)
+                for it in redo:
+                    if it.check is not None:
+                        latest[it.check] = it
+            for _ in range(1, WARM_TRIES):              # 没看到放出来的（或者这一场没打成、卡住了）：换一关再打
+                again = [x for x in (self._warm_again(ctx, it) for c, it in latest.items() if not covered(c))
+                         if x is not None]
+                if not again:
+                    break
+                count["total"] += len(again)
+                go(again)
+                for it in again:
+                    latest[it.check] = it
         except _Stopped:
             return False
         net.poll()
-        self.warm_failed = len(failed) if net.gave_up else 0
-        self.status.warm = key
-        st = self._read_state() or {}
-        if int(st.get("port") or 0) == self.status.port:
-            st["warm"] = key
+        for c, it in latest.items():
+            if covered(c):
+                report.seen.append(c.name)
+            elif c in used or it.outcome is None or not it.outcome.ok:
+                missing = sorted({skill for group in c.groups if not group & used.get(c, set()) for _, skill in group})
+                report.missed.append(f"{c.name} {missing}")
+            else:
+                report.unknown.append(c.name)
+        report.relic_ok = any(it.check is None and it.battle.relics and it.outcome is not None and it.outcome.ok for it in ran)
+        report.stuck, report.battles = net.stuck_battles, count["total"]
+        self.warm_failed = len(failed)
+        if ctx.plan and self.gamedata.ex_complete() and not (failed and net.gave_up):
+            marker = self._warm_marker(account)
             try:
-                self.state_file.write_text(json.dumps(st, ensure_ascii=False), encoding="utf-8")
-            except OSError:
-                pass
+                marker.parent.mkdir(parents=True, exist_ok=True)
+                marker.touch(exist_ok=True)
+                self.status.warm = key
+            except OSError as exc:
+                self._say(f"热身完成标记写入失败：{exc}")
+        elif not self.gamedata.ex_complete():
+            self._say("当前游戏资料快照缺少难度 5 热身数据，补齐国服数据库后会重新生成热身计划。")
         return True
 
     def _remember(self, key: str, d: dict[str, Any]) -> None:
@@ -456,19 +890,49 @@ class Simulator:
         self._memo[key] = d
 
     def _post(self, body: list[dict[str, Any]], timeout: float,
-              watch: Callable[[float], None] | None = None) -> list[dict[str, Any]]:
-        data = json.dumps(body, ensure_ascii=False).encode("utf-8")
-        answers: Any = None
+              watch: Callable[[float], None] | None = None, net: NetWatch | None = None,
+              budget_watch: Callable[[float], None] | None = None, *, background: bool = False,
+              deadline: float | None = None) -> list[dict[str, Any]]:
+        pending = list(range(len(body)))
+        answers: list[dict[str, Any]] = [{} for _ in body]
+        sent = 0
         err: Exception | None = None
         for i, wait in enumerate((0.0,) + RETRY_WAITS):
+            if self.cancel_check is not None:
+                self.cancel_check()
+            if budget_watch is not None:
+                budget_watch(0.0)
             if wait:                                   # 模拟程序一时没接（WinError 10060 之类）：隔一会儿再发同一批（模拟没有副作用，重发不碍事）
                 if (self.status.owner and self.server is not None and not self.server.alive()) or not port_in_use("127.0.0.1", self.status.port):
                     break                              # 程序已经不在了：不用再等，交给上面重新开
-                time.sleep(wait)
+                if watch is None:
+                    time.sleep(wait)
+                else:
+                    end = time.monotonic() + wait
+                    while time.monotonic() < end:
+                        if budget_watch is not None:
+                            budget_watch(0.0)
+                        watch(0.0)
+                        time.sleep(min(0.05 if budget_watch is not None else WATCH_EVERY, max(0.0, end - time.monotonic())))
+            data = json.dumps([body[j] for j in pending], ensure_ascii=False).encode("utf-8")
             req = urllib.request.Request(f"http://127.0.0.1:{self.status.port}/simulate", data=data, method="POST",
                                          headers={"Content-Type": "application/json"})
             try:
-                answers = _send(req, timeout) if watch is None else _send_watched(req, watch)
+                sent += len(pending)
+                if budget_watch is not None:
+                    # 现场放弃等待由预算控制。后台连接得留出真实计算时间，避免活跃请求被反复重发。
+                    socket_timeout = (max(1.0, deadline - time.time() + 1.0) if deadline is not None
+                                      else WATCHED_TIMEOUT)
+                    slot = self._background_reply_slot if background else self._reply_slot
+                    got = _send_watched(req, watch or budget_watch, budget_watch=budget_watch,
+                                        timeout=socket_timeout, slot=slot,
+                                        queued=lambda seconds: self._timing("reply_queue", seconds))
+                else:
+                    got = _send(req, timeout) if watch is None else _send_watched(req, watch)
+                if not isinstance(got, list) or len(got) != len(pending):
+                    raise SimDown("模拟程序回答的条数和请求对不上")
+                for j, answer in zip(pending, got):
+                    answers[j] = answer
                 err = None
                 if i:
                     self.retried += 1
@@ -477,22 +941,41 @@ class Simulator:
             except ValueError as e:                    # 回答不是 JSON：重发也一样
                 err = e
                 break
+            except _ReplyTimeout as e:                 # 监控已确认服务长期无响应，旧的 HTTP 仍可能在处理
+                raise SimDown(f"模拟程序没回答：{e}") from e
             except (urllib.error.URLError, OSError) as e:
                 err = e
+                if net is not None:
+                    stuck = self._stuck_in_batch(net, body)
+                    for j in stuck:
+                        answers[j] = {"Success": False, "Message": STUCK_AGAIN}
+                    pending = [j for j in pending if j not in stuck]
+                    if not pending:
+                        err = None
+                        break
         if err is not None:
             e = err
-            if self.server is None or (self.status.owner and not self.server.alive()) or not port_in_use("127.0.0.1", self.status.port):
+            if (self.status.owner and self.server is not None and not self.server.alive()) or not port_in_use("127.0.0.1", self.status.port):
                 self.status = SimStatus(OFF, f"模拟程序中途退出了：{e}")
+                raise SimDown(self.status.reason) from e
             raise SimDown(f"模拟程序没回答：{e}") from e
-        if not isinstance(answers, list) or len(answers) != len(body):
-            raise SimDown("模拟程序回答的条数和请求对不上")
         with self._lock:
-            self.sent += len(body)
+            self.sent += sent
         return answers
 
     def _say(self, text: str) -> None:
         if self.log is not None:
             self.log.say(f"  {text}")
+
+
+def _matches_logged_request(request: Any, logged: Any) -> bool:
+    """服务端把默认字段也写进日志。核对请求里实际发送的全部字段。"""
+    if isinstance(request, dict):
+        return isinstance(logged, dict) and all(k in logged and _matches_logged_request(v, logged[k]) for k, v in request.items())
+    if isinstance(request, list):
+        return (isinstance(logged, list) and len(request) == len(logged)
+                and all(_matches_logged_request(a, b) for a, b in zip(request, logged)))
+    return request == logged
 
 
 def _send(req: urllib.request.Request, timeout: float) -> Any:
@@ -501,7 +984,9 @@ def _send(req: urllib.request.Request, timeout: float) -> Any:
         return json.loads(r.read())
 
 
-def _send_watched(req: urllib.request.Request, watch: Callable[[float], None]) -> Any:
+def _send_watched(req: urllib.request.Request, watch: Callable[[float], None], *,
+                  budget_watch: Callable[[float], None] | None = None, timeout: float = WATCHED_TIMEOUT,
+                  slot: Any = None, queued: Callable[[float], None] | None = None) -> Any:
     """发一批，边等边看：请求放在后台线程里等，这边每秒调用一次 watch(已经等了几秒)，它抛异常就不等了
     （那一批模拟程序还在算，算完的回答没人要，不碍事）。"""
     box: dict[str, Any] = {}
@@ -509,15 +994,44 @@ def _send_watched(req: urllib.request.Request, watch: Callable[[float], None]) -
 
     def go() -> None:
         try:
-            box["answers"] = _send(req, WATCHED_TIMEOUT)
+            box["answers"] = _send(req, timeout)
         except BaseException as e:  # noqa: BLE001 —— 原样交给等的那一边
             box["error"] = e
         finally:
+            if slot is not None:
+                slot.release()
             done.set()
-    threading.Thread(target=go, name="sim-post", daemon=True).start()
-    t0 = time.time()
-    while not done.wait(WATCH_EVERY):
-        watch(time.time() - t0)
+
+    if slot is not None:
+        queue_start = last = time.monotonic()
+        try:
+            while not slot.acquire(timeout=0.05):
+                budget_watch(0.0)
+                now = time.monotonic()
+                if now - last >= WATCH_EVERY:
+                    watch(now - queue_start)
+                    last = now
+        finally:
+            if queued is not None:
+                queued(time.monotonic() - queue_start)
+    try:
+        if budget_watch is not None:
+            budget_watch(0.0)
+        threading.Thread(target=go, name="sim-post", daemon=True).start()
+    except BaseException:
+        if slot is not None:
+            slot.release()
+        raise
+    t0 = last = time.monotonic()
+    while not done.wait(0.05 if budget_watch is not None else WATCH_EVERY):
+        now = time.monotonic()
+        if budget_watch is not None:
+            budget_watch(now - t0)
+        if now - last >= WATCH_EVERY:
+            watch(now - t0)
+            last = now
+    if budget_watch is not None:
+        budget_watch(time.monotonic() - t0)
     if "error" in box:
         raise box["error"]
     return box["answers"]
@@ -527,8 +1041,20 @@ class _Stopped(Exception):
     """热身时点了停止。"""
 
 
+class _BatchAbandoned(Exception):
+    """现场到期或后台让路，迟到的回包留在该次请求线程。"""
+
+
+class _ReplyTimeout(TimeoutError):
+    """日志监控确认这一批长期没有回应。"""
+
+
 class SimDown(Exception):
     """模拟程序不能用（没启动、退出了、没回答）。"""
+
+
+class SimNet(SimDown):
+    """战斗资源无法下载，当前迷宫任务可以续打。"""
 
 
 def latest_snapshot(folder: Path) -> GameData | None:

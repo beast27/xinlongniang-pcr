@@ -55,20 +55,25 @@ class Ctx:
     def ev(self, sit: Situation, t: Target) -> Evaluator:
         return Evaluator(self.sim, self.account, sit, {t.quest: t.info}, chunk=96)
 
-    def run(self, sit: Situation, jobs: list[tuple[Target, tuple]], seeds: tuple) -> dict[tuple[int, tuple], float]:
+    def run(self, sit: Situation, jobs: list[tuple[Target, tuple]], seeds: tuple,
+            stop: Callable[[], bool] | None = None, deadline: float | None = None) -> dict[tuple[int, tuple], float]:
         """在这个局面下打这些（关, 队），每支队按 seeds 打，返回（关, 队）→ 平均的平滑分。同一关的一起发。"""
         out: dict[tuple[int, tuple], float] = {}
         for t in self.targets:
+            if (stop is not None and stop()) or (deadline is not None and time.time() >= deadline):
+                break
             teams = list(dict.fromkeys(tm for tg, tm in jobs if tg is t and tm))
             if not teams:
                 continue
             ev = self.ev(sit, t)
+            ev.halt = stop
             ev.top[t.quest] = t.top
-            ev.run(ev.need(teams, [t.quest], seeds), None)
+            ev.run(ev.need(teams, [t.quest], seeds), deadline)
             self.sims += ev.sims
             for tm in teams:
-                vals = [value(ev.memo.get((tm, t.quest, s)), t.info, t.top) for s in seeds]
-                out[(t.quest, tm)] = sum(vals) / len(vals)
+                results = [ev.memo.get((tm, t.quest, s)) for s in seeds]
+                if all(o is not None and o.ok for o in results):
+                    out[(t.quest, tm)] = sum(value(o, t.info, t.top) for o in results) / len(results)
         return out
 
 
@@ -104,7 +109,7 @@ def find_bases(ctx: Ctx, quick: Budget | None, rng_seed: int = 0) -> None:
         find_base(ctx, i, part, rng_seed)
 
 
-def find_base(ctx: Ctx, i: int, quick: Budget | None, rng_seed: int = 0) -> None:
+def find_base(ctx: Ctx, i: int, quick: Budget | None, rng_seed: int = 0, openings: Sequence[tuple] = ()) -> None:
     """第 i 个要看的关找基准队（find_bases 里的一关；道中提前算印记时一关一关找，被打断了能接着找）。quick = 这一关能用的时间。"""
     roster = list(ctx.sit.roster)
     size = min(5, len(roster))
@@ -118,7 +123,8 @@ def find_base(ctx: Ctx, i: int, quick: Budget | None, rng_seed: int = 0) -> None
         else:
             sh = full_one(ev, [t.quest], roster, size, rng_seed=rng_seed + i, cores=1, patience=2, prior=prior)
     else:
-        sh, _f = quick_one(ev, [t.quest], roster, size, quick, prior, rng_seed=rng_seed + i, finals=0)
+        ev.halt = quick.stop
+        sh, _f = quick_one(ev, [t.quest], roster, size, quick, prior, rng_seed=rng_seed + i, finals=0, openings=openings)
     ranked = sh.ranked()
     ctx.sims += ev.sims
     if ranked:
@@ -218,10 +224,11 @@ def relic_values(ctx: Ctx, relics: Sequence[int], quick: Budget | None, table: d
 
 # ---------------------------------------------------------------- 选人 / 印记：池里每个人值多少
 def person_gains(ctx: Ctx, people: Sequence[int], quick: Budget | None, positions: int = 2, order: Sequence[int] | None = None,
-                 batch: int = 8) -> dict[int, dict[int, float]]:
+                 batch: int = 8, deadline: float | None = None) -> dict[int, dict[int, float]]:
     """每个人在每关的提升：换进基准队最弱的 positions 个位置各打一次，取好的；进不了最好的队就是 0（不算负的）。
     快速判断按 order 的先后一批一批打，时间到就停（第一批一定做）；没打到的人不在结果里。"""
     seeds = ctx.seeds if quick is None else S0
+    stop = quick.stop if quick is not None else None
     people = list(order if order is not None else people)
     out: dict[int, dict[int, float]] = {}
     for i in range(0, len(people), batch if quick is not None else max(1, len(people))):
@@ -230,9 +237,13 @@ def person_gains(ctx: Ctx, people: Sequence[int], quick: Budget | None, position
         chunk = people[i:i + (batch if quick is not None else len(people))]
         t0 = time.time()
         for u in chunk:
+            if (stop is not None and stop()) or (deadline is not None and time.time() >= deadline):
+                break
             sit = ctx.sit.plus_units([u])
             plan = [(t, tm) for t in ctx.targets if t.team for tm in swap_in(t.team, t.weak, u, positions if t.weak_known else 5)]
-            got = ctx.run(sit, plan, seeds)
+            got = ctx.run(sit, plan, seeds, stop, deadline) if deadline is not None else ctx.run(sit, plan, seeds, stop)
+            if (stop is not None and stop()) or (deadline is not None and not got and time.time() >= deadline):
+                break
             g: dict[int, float] = {}
             for (q, _tm), v in got.items():
                 tg = next(x for x in ctx.targets if x.quest == q)
@@ -357,8 +368,10 @@ class MarkRun:
     再按 mark_order 一批一批把人换进基准队最弱的位置，没量到的按先验差估——只是拆成能停、能接着算的几段：
     后台算到一半被当场要答的题打断，或者人已经走到印记页面了，都从停下的地方接着算，算过的不重算。"""
 
-    def __init__(self, ctx: Ctx, specs: Sequence[MarkSpec], rng_seed: int = 0, batch: int = 8):
+    def __init__(self, ctx: Ctx, specs: Sequence[MarkSpec], rng_seed: int = 0, batch: int = 8,
+                 starts: dict[int, tuple] | None = None):
         self.ctx, self.specs, self.rng_seed, self.batch = ctx, list(specs), rng_seed, batch
+        self.starts = starts or {}
         self.people = sorted({u for s in self.specs for u in s.pool})
         self.next_base = 0                         # 下一个要找基准队的关
         self.order: list[int] | None = None        # 基准队都找好以后排：先量谁
@@ -397,7 +410,7 @@ class MarkRun:
             share = max(0.2, (base_seconds - self.base_seconds) * weights[i] / (sum(weights[i:]) or 1.0))
             end = time.time() + share if deadline is None else min(time.time() + share, deadline)
             t0 = time.time()
-            find_base(self.ctx, i, Budget(deadline=end, stop=interrupted), self.rng_seed)
+            find_base(self.ctx, i, Budget(deadline=end, stop=interrupted), self.rng_seed, self.starts.get(targets[i].quest, ()))
             spent = time.time() - t0
             self.base_seconds += spent
             self.seconds += spent
@@ -411,10 +424,14 @@ class MarkRun:
                 return
             chunk = self.order[self.pos:self.pos + self.batch]
             t0 = time.time()
-            got = person_gains(self.ctx, chunk, Budget(stop=interrupted), positions=1, order=chunk, batch=self.batch)
+            end = t0 + max(0.0, total_seconds - self.seconds)
+            if deadline is not None:
+                end = min(end, deadline)
+            got = person_gains(self.ctx, chunk, Budget(stop=interrupted),
+                               positions=1, order=chunk, batch=self.batch, deadline=end)
             self.seconds += time.time() - t0
             self.gains.update(got)
-            self.pos += len(chunk)
+            self.pos += len(got)
 
     def values(self, specs: Sequence[MarkSpec] | None = None) -> list[float]:
         """每个印记现在值多少（量到的人照量的，没量到的按先验差估）。specs 不给 = 全部。"""

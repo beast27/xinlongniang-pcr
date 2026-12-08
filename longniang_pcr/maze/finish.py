@@ -4,6 +4,7 @@
 """
 from __future__ import annotations
 
+from longniang_pcr.maze import checkpoint
 from longniang_pcr.ops.layout import BOX
 from longniang_pcr.ops.runner import Seen
 from longniang_pcr.maze.state import INSIDE
@@ -15,12 +16,20 @@ from longniang_pcr.ui import console
 CHEST_TAPS = 4
 
 
+def confirm_settlement(ctx: Ctx) -> None:
+    s = ctx.state
+    if not s.cleared:
+        checkpoint.restore_settlement(ctx)
+        s.cleared = True
+        s.settlement_relics = list(s.relics) if s.settlement_relics is None else s.settlement_relics
+        checkpoint.save_settlement(ctx)
+        ctx.log.event("settlement_confirmed", game_id=s.game_id, page=s.last_page)
+
+
 def on_result(ctx: Ctx, seen: Seen) -> None:
     """RESULT：先是「下一步」，分数数完以后是「关闭」。按钮没出来的时候不点。"""
     s = ctx.state
-    s.cleared = True
-    if s.settlement_relics is None:
-        s.settlement_relics = list(s.relics)
+    confirm_settlement(ctx)
     btn = ctx.eyes.result_button(seen.img)
     if btn is None:
         ctx.keep_going()
@@ -32,6 +41,7 @@ def on_result(ctx: Ctx, seen: Seen) -> None:
             s.actual_score = ctx.eyes.result_score(seen.img)
             ctx.log.event("result_score", actual=s.actual_score, estimated=s.final_score)
             if s.actual_score is not None:
+                checkpoint.save_settlement(ctx)
                 ctx.log.say(f"      本局实得 {s.actual_score:,} 分。")
                 console.progress(score=f"{s.actual_score:,}")
     tap_key(ctx, seen, "result.btn", "关闭（结算）" if btn == "close" else "下一步（结算）")
@@ -39,8 +49,7 @@ def on_result(ctx: Ctx, seen: Seen) -> None:
 
 def on_chest(ctx: Ctx, seen: Seen) -> None:
     """宝箱开封结果：宝箱一开始是盖着的，点一下翻开，翻开以后才有「确认」。"""
-    s = ctx.state
-    s.cleared = True
+    confirm_settlement(ctx)
     if ctx.eyes.chest_open(seen.img):
         ctx.log.shot(seen.img, "chest_result", png=True)
         note_relics(ctx, ctx.eyes.relic_names_in(seen.img) or [])

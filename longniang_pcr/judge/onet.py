@@ -100,7 +100,7 @@ class Shooter:
         vals = []
         for q in self.quests:
             o = self.ev.memo.get((team, q, S0[0]))
-            if o is None:
+            if o is None or not o.ok:
                 return None
             vals.append(value(o, self.ev.quests[q], self.ev.top.get(q, 0.0)))
         return sum(vals) / len(vals) if vals else None
@@ -413,6 +413,8 @@ def quick_one(ev: Evaluator, quests: Sequence[int], roster: Sequence[int], size:
     if len(first) < batch:
         first += [t for t in balanced(roster, size, batch - len(first), rng) if t not in bad]
     sh.shoot(first[:batch])
+    if budget.stop is not None and budget.stop():
+        return sh, []
     total = math.comb(len(roster), size)
     cb_all = _Combos(roster, size, QUICK_ENUM_CAP) if total <= QUICK_ENUM_CAP else None
     focus_key: tuple = ()

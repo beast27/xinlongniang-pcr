@@ -199,8 +199,9 @@ class Evaluator:
                 piece = part[i:i + size]
                 i += len(piece)
                 t0 = time.perf_counter()
+                options = {"interrupt": self.halt} if self.halt is not None and hasattr(self.sim, "begin_decision") else {}
                 got = self.sim.run([self.sit.battle(q, t, s, self.owned_for(t) if self.owned_for else None) for t, q, s in piece],
-                                   self.account, deadline=None, boss_hp=boss)
+                                   self.account, deadline=deadline, boss_hp=boss, **options)
                 if timed:
                     learn_rate(boss, self.sim.sent_last(), time.perf_counter() - t0)
                 for k, o in zip(piece, got):
@@ -212,7 +213,7 @@ class Evaluator:
                             self.top[k[1]] = float(o.damage)
                         done += 1
                 self.version += 1
-                self.sims += len(piece)
+                self.sims += sum(o is not None and o.ok for o in got)
         return done
 
     def score(self, team: Team, quests: list[int], seeds: Iterable[int]) -> Score:

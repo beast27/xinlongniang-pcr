@@ -8,7 +8,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
-from longniang_pcr.maze import events, shopplan, shoprules
+from longniang_pcr.maze import events, score, shopplan, shoprules
 from longniang_pcr.ops import rules
 from longniang_pcr.ops.layout import BOX
 from longniang_pcr.ops.runner import Seen
@@ -35,6 +35,7 @@ class Visit:
     skip: set[tuple] = field(default_factory=set)        # 核对金额没对上的商品，这家店里不再买
     pending: dict[str, Any] | None = None                # 刚点了「购买」的那一件
     late_receipt: dict[str, Any] | None = None            # 货架等待结束的上一笔购买，可能还会收到回执
+    interrupted_buy: bool = False                      # 断线前有未核对的购买，这家店只核对这笔
     refresh_wait: bool = False                           # 刚点了「更新」
     no_refresh: bool = False
     blur: int = 0
@@ -85,6 +86,8 @@ def _close(ctx: Ctx, seen: Seen, why: str) -> None:
 
 
 def _record_purchase(ctx: Ctx, v: Visit, pend: dict[str, Any], how: str) -> None:
+    if pend.get("done"):
+        return
     pend["done"] = True
     kind, stars, series, _role, price, _state = pend["item"]
     record = pend["record"] = pend["item"][:5]
@@ -119,6 +122,7 @@ def _wait_purchase(ctx: Ctx, seen: Seen, v: Visit, view: SH.ShopView) -> bool:
                     ctx.r.pause(0.5)
                     return True
                 pend["missed"] = True
+                v.skip.add(tuple(pend["item"][:5]))
                 ctx.log.say(f"      买 {pend['text']} 未收到回执，金币也未对上（读到 {view.coins}，应剩 {pend['left']}）。")
                 ctx.log.event("shop_buy_lost", item=pend["item"][:5], coins=view.coins, left=pend["left"])
         if pend.get("receipt_waits", 0) > 0:
@@ -131,6 +135,18 @@ def _wait_purchase(ctx: Ctx, seen: Seen, v: Visit, view: SH.ShopView) -> bool:
         v.misses += 1
     v.pending = None
     return False
+
+
+def interrupt_purchase(ctx: Ctx) -> None:
+    v: Visit | None = ctx.services.get("shop")
+    if v is None or v.interrupted_buy:
+        return
+    pend = v.pending or v.late_receipt
+    if pend is None or pend.get("receipt_seen"):
+        return
+    v.interrupted_buy = True
+    v.pending = pend if pend.get("confirmed") else None
+    ctx.log.event("shop_buy_interrupted", item=pend["item"][:5], confirmed=bool(pend.get("confirmed")))
 
 
 def _start_purchase(ctx: Ctx, seen: Seen, v: Visit, view: SH.ShopView, it: SH.Item, why: str) -> None:
@@ -207,6 +223,19 @@ def _expected(ctx: Ctx, seen: Seen, v: Visit, view: SH.ShopView) -> None:
         ctx.log.say(f"      商店期望分数策略，手里 {coins:,} 金币。{choice.why}。")
         ctx.log.event("shop_plan", area=ctx.state.area, rest=rest, coins=coins, factor=factor, act=choice.act,
                       refreshes=v.refreshes, plan=[[g.kind, g.stars, g.price, n] for g, n in choice.plan], value=round(choice.value, 1))
+        s = ctx.state
+        if (s.area == 5 and ctx.opts.spend and ctx.opts.settle and not s.history_unseen and not v.interrupted_buy and v.bottom
+                and s.hud.chars is not None and s.hud.relics is not None and s.area_map is not None and s.area_map.complete
+                and s.area_map.last == s.col + 1 and set(s.area_map.rows.get(s.col + 1, {}).values()) == {"boss"}):
+            difficulty = int(ctx.cfg["maze"].get("difficulty", 5))
+            chars = s.hud.chars + sum(p[0] == "random" for p in v.bought)
+            relics = s.hud.relics + sum(p[0] == "relic" for p in v.bought)
+            base = score.score_if_cleared(chars, relics, s.score_wins["normal"], s.score_wins["extreme"], difficulty)
+            shadow = planner.target_shadow(goods, coins, v.refreshes, view.refresh and not v.no_refresh,
+                                           ctx.opts.settle - base, difficulty)
+            ctx.log.event("shop_score_shadow", current=choice.act, expected_current=round(choice.value),
+                          base_score=base, threshold=ctx.opts.settle, proposal=shadow,
+                          why="按当前货架和既有刷新概率比较，达标机会相同取购买、刷新动作更少的方案")
     if choice.act == "buy":
         _find_purchase(ctx, seen, v, view, choice)
     elif choice.act == "refresh":
@@ -252,6 +281,9 @@ def on_shop(ctx: Ctx, seen: Seen) -> None:
     ctx.keep_going()                             # 在这一页上要做很多步，原地不动由下面各自的上限管
     view = ctx.eyes.shop(seen.img)
     if _wait_purchase(ctx, seen, v, view):
+        return
+    if v.interrupted_buy:
+        _close(ctx, seen, "断线前有待核对的购买，结束本次购物")
         return
     v.refresh_wait = False
     r.pause(0.25)                                # 列表拖完会回弹、买完东西会重新排：隔一小会儿再看一眼，两眼一样才动手

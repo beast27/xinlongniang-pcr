@@ -2,11 +2,14 @@
 from __future__ import annotations
 
 from itertools import count
+import json
 import os
 from pathlib import Path
 import subprocess
 import sys
 import time
+from contextlib import ExitStack
+from tempfile import TemporaryDirectory
 from typing import Any, Callable
 
 from longniang_pcr import paths
@@ -19,6 +22,7 @@ REVISION = "da44af773c03064f22b56c06288e9f9a93dea695"
 DIFFICULTY = 5
 CAPTCHA_WAIT_SECONDS = 120
 ACCOUNT_ENV = "LNPCR_OPENING_ACCOUNT_ID"
+MAP_ENV = "LNPCR_OPENING_MAP_FILE"
 TYPES = dict(start=1, normal=2, extreme=3, mark=4, event=5, relic=6, shop=7, boss=8)
 LABELS = dict(zip(TYPES.values(), ("起点", "普通", "极难", "角色", "事件", "遗物", "商店", "首领")))
 FLEX = {"遗物": TYPES["relic"], "事件": TYPES["event"], "商店": TYPES["shop"]}
@@ -138,7 +142,8 @@ def find_routes(blocks: list, opts: RunOptions, targets: dict[int, set[int]],
 
 
 async def reroll(client: Any, top: Any, guild: int, opts: RunOptions, targets: dict[int, set[int]],
-                 boss_id: Callable, stop: StopFlag, say: Callable, *, until_match: bool = False) -> bool:
+                 boss_id: Callable, stop: StopFlag, say: Callable, *, until_match: bool = False,
+                 matched: Callable[[Any], None] | None = None) -> bool:
     stop.check()
     status = await top()
     cleared = [x.difficulty for x in status.guild_cleared_difficulty_list or [] if x.difficulty is not None]
@@ -168,6 +173,8 @@ async def reroll(client: Any, top: Any, guild: int, opts: RunOptions, targets: d
             raise OpeningError("未收到完整开局数据，请查看游戏当前进度。")
         routes, reason = find_routes(entered.map_list, opts, targets, boss_id)
         if routes:
+            if matched is not None:
+                matched(entered)
             say("  已命中，服务器已保留这一局。")
             for area, route in routes.items():
                 tiles = " → ".join(LABELS.get(block.block_type, "未知") for block in route[1:])
@@ -182,8 +189,17 @@ async def reroll(client: Any, top: Any, guild: int, opts: RunOptions, targets: d
         await retire(entered.enter_id)
 
 
+def map_payload(entered: Any, guild: str, profile: str, revision: str) -> dict:
+    blocks = [{"id": b.block_id, "area": b.area, "col": b.column, "row": b.row,
+               "type": int(b.block_type), "quest": b.quest_id, "next": list(b.next_block_id_list or []),
+               "changed": int(b.ChangeBlockType) if b.ChangeBlockType is not None else None,
+               "visited": b.is_visited, "last": b.IsAreaLastPoint} for b in entered.map_list]
+    return {"version": 1, "enter_id": entered.enter_id, "profile": profile, "revision": revision,
+            "guild": guild, "difficulty": DIFFICULTY, "blocks": blocks}
+
+
 def run_worker(opts: RunOptions, guild: str, stop: StopFlag, *, until_match: bool = False,
-               account_revision: str | None = None) -> bool:
+               account_revision: str | None = None, snapshot: dict | None = None) -> bool:
     """凭据由子进程从 DPAPI 读取，父进程负责取消和超时。"""
     script = paths.PROJECT_ROOT / "tools" / "opening.py"
     args = [str(worker_python()), str(script), "--worker", guild, *opts.to_args()]
@@ -192,8 +208,14 @@ def run_worker(opts: RunOptions, guild: str, stop: StopFlag, *, until_match: boo
     env = dict(paths.portable_env(), PYTHONUNBUFFERED="1", PYTHONIOENCODING="utf-8")
     stop.check()
     env[ACCOUNT_ENV] = account_revision or load_login().revision
-    with subprocess.Popen(args, env=env, stdin=subprocess.PIPE,
-                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) as proc:
+    env.pop(MAP_ENV, None)
+    with ExitStack() as stack:
+        if snapshot is not None:
+            folder = stack.enter_context(TemporaryDirectory(prefix="opening-map-", dir=paths.tmp_dir()))
+            result_file = Path(folder) / "map.json"
+            env[MAP_ENV] = str(result_file)
+        proc = stack.enter_context(subprocess.Popen(args, env=env, stdin=subprocess.PIPE,
+                                   creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)))
         deadline = None if until_match else time.monotonic() + 180 + CAPTCHA_WAIT_SECONDS + 25 * opts.opening_tries
         try:
             while proc.poll() is None:
@@ -201,6 +223,17 @@ def run_worker(opts: RunOptions, guild: str, stop: StopFlag, *, until_match: boo
                     raise OpeningError("刷开局连接超时，请查看游戏当前进度。")
                 stop.sleep(0.15)
             stop.check()
+            if proc.returncode == 0 and snapshot is not None:
+                from longniang_pcr import profiles
+                try:
+                    data = json.loads(result_file.read_text(encoding="utf-8"))
+                    if (data.get("version") == 1 and data.get("profile") == profiles.current().key
+                            and data.get("revision") == env[ACCOUNT_ENV] and data.get("guild") == guild
+                            and data.get("difficulty") == DIFFICULTY and data.get("enter_id")):
+                        data.pop("revision")
+                        snapshot.update(data)
+                except (OSError, ValueError, AttributeError):
+                    pass
             return proc.returncode == 0
         finally:
             if proc.poll() is None:

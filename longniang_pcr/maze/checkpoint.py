@@ -64,8 +64,10 @@ def restore(ctx: Ctx, key: dict) -> None:
     ctx.services["resume_checked"] = True
     try:
         data = json.loads(_path(ctx).read_text(encoding="utf-8"))
+        if data.get("settlement"):
+            return
         saved_guild = guilds.canon(data["guild"])
-        if data["version"] != 1 or not saved_guild or not same_map(data["map"], key):
+        if data["version"] not in (1, 2) or not saved_guild or not same_map(data["map"], key):
             ctx.log.say("      续打记录与当前地图或计数不一致，无法接续之前的计分。")
             ctx.log.event("resume_checkpoint_mismatch", area=key["area"])
             return
@@ -73,6 +75,8 @@ def restore(ctx: Ctx, key: dict) -> None:
         wins, score_wins = dict(data["wins"]), dict(data["score_wins"])
         losses, bosses = int(data["losses"]), list(data["bosses"])
         history_unseen = bool(data["history_unseen"])
+        col = int(data.get("col", len(area_moves)))
+        ly = data.get("cur_ly")
     except FileNotFoundError:
         return
     except (OSError, TypeError, ValueError, KeyError) as error:
@@ -81,8 +85,11 @@ def restore(ctx: Ctx, key: dict) -> None:
     s.guild = saved_guild
     s.moves, s.area_moves, s.wins, s.score_wins = moves, area_moves, wins, score_wins
     s.losses, s.bosses, s.history_unseen = losses, bosses, history_unseen
+    s.col, s.cur_ly = max(0, col), ly if isinstance(ly, int) else None
     if isinstance(data.get("game_id"), str) and data["game_id"]:
         s.game_id = data["game_id"]
+    if isinstance(data.get("game_at"), (int, float)):
+        s.game_at = data["game_at"]
     played = data.get("played_seconds")
     if isinstance(played, (int, float)) and played >= 0:
         s.played_before = played
@@ -100,11 +107,62 @@ def save(ctx: Ctx, key: dict) -> None:
     s = ctx.state
     if s.ended or s.retreat or s.cleared or not same_map(key, key):
         return
-    data = {"version": 1, "guild": s.guild, "map": key, "moves": s.moves, "area_moves": s.area_moves,
+    data = {"version": 2, "guild": s.guild, "map": key, "moves": s.moves, "area_moves": s.area_moves,
+            "col": s.col, "cur_ly": s.cur_ly,
             "wins": s.wins, "score_wins": s.score_wins, "losses": s.losses, "bosses": s.bosses,
-            "history_unseen": s.history_unseen, "game_id": s.game_id, "defeated_bosses": s.defeated_bosses}
+            "history_unseen": s.history_unseen, "game_id": s.game_id, "game_at": s.game_at, "defeated_bosses": s.defeated_bosses}
     if s.game_started and (not s.took_over or s.played_before is not None):
         data["played_seconds"] = (s.played_before or 0) + time.monotonic() - s.game_started
+    _write(ctx, data)
+
+
+def save_settlement(ctx: Ctx, *, recorded: bool = False) -> None:
+    s = ctx.state
+    _write(ctx, {"version": 2, "settlement": True, "recorded": recorded or s.settlement_recorded,
+                 "game_id": s.game_id, "guild": s.guild, "actual_score": s.actual_score,
+                 "page": s.last_page, "game_at": s.game_at,
+                 "chars": s.hud.chars, "relics": s.hud.relics, "inventory": s.settlement_relics,
+                 "bosses": s.defeated_bosses, "partial": s.took_over and s.played_before is None,
+                 "seconds": (s.played_before or 0) + (time.monotonic() - s.game_started if s.game_started else 0)})
+
+
+def _settlement(ctx: Ctx) -> dict:
+    try:
+        data = json.loads(_path(ctx).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) and data.get("settlement") and isinstance(data.get("game_id"), str) else {}
+
+
+def has_settlement(ctx: Ctx) -> bool:
+    return bool(_settlement(ctx))
+
+
+def restore_settlement(ctx: Ctx) -> None:
+    s = ctx.state
+    # RESULT 可以是后来打完的另一局。分数或停在 RESULT 本身都不能证明是旧局。
+    # 只在直接接手已经记录的收尾页时续用其身份。
+    if (not s.took_over or s.cleared or ctx.came_from
+            or s.last_page not in ("dlg_chest_result", "dlg_items")):
+        return
+    data = _settlement(ctx)
+    if not data.get("recorded") or data.get("page") != s.last_page:
+        return
+    s.game_id, s.guild = data["game_id"], data.get("guild", s.guild)
+    if isinstance(data.get("game_at"), (int, float)):
+        s.game_at = data["game_at"]
+    s.settlement_recorded = bool(data.get("recorded"))
+    s.actual_score = data.get("actual_score")
+    s.hud.chars, s.hud.relics = data.get("chars"), data.get("relics")
+    s.settlement_relics = data.get("inventory")
+    s.defeated_bosses = {int(area): name for area, name in (data.get("bosses") or {}).items()}
+    if not data.get("partial"):
+        s.played_before = data.get("seconds")
+    ctx.log.event("settlement_resume", game_id=s.game_id, recorded=s.settlement_recorded, actual=s.actual_score)
+    s.cleared = True
+
+
+def _write(ctx: Ctx, data: dict) -> None:
     path, tmp = _path(ctx), None
     try:
         with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as f:

@@ -17,6 +17,9 @@ import time
 from dataclasses import dataclass
 from typing import Any
 
+import cv2
+import numpy as np
+
 from longniang_pcr.ops import ocr as OCR
 from longniang_pcr.ops.rules import BLOCK, PAY_WORDS
 from longniang_pcr.ops.vision.pages import to_norm
@@ -29,6 +32,7 @@ MAINT_WORDS = ("维护中", "正在维护", "停服维护", "服务器维护")  
 RESUME_CUES = ("进行中", "未完成", "继续挑战", "继续探索", "继续上次", "中断的", "是否继续", "要继续")   # 往回走时：问要不要接着打没打完的那一局
 NET_CUES = ("连接", "通信", "网络", "超时", "错误", "失败", "中断", "异常")     # 弹窗里有这些字 = 和服务器没说上话
 RETRY = ("重试", "再试", "重新连接", "重连")
+RETRY_CUES = ("连接", "通信", "网络", "服务器", "错误代码", "请求处理异常", "超时")
 DOWNLOAD_CUES = ("数据", "资源", "MB", "追加")                                    # 对话框里写着“下载”，又有这些字：进游戏前要先下一点数据（更新以后常有），这是进游戏必经的一步
 CLIENT_CUES = ("版本", "客户端", "商店", "前往", "安装", "升级")                  # 写着“下载 / 更新”，又有这些字：是要去应用商店更新客户端——那就出了游戏，不碰
 OKAY = ("返回标题", "回到标题", "确认", "确定", "OK")
@@ -114,8 +118,42 @@ def _find(texts: list[tuple[str, tuple[int, int, int, int]]], words: tuple[str, 
     return None
 
 
+def _dialog_body(norm: np.ndarray, bar_y: int) -> tuple[int, int, int, int] | None:
+    """用标题栏下方的亮色底板量出前景正文的四边。"""
+    white = norm.min(axis=2) >= 225
+    for top in range(bar_y + 29, bar_y + 51):
+        span = np.flatnonzero(white[top:top + 6].all(axis=0))
+        if len(span) < 350 or span[-1] - span[0] + 1 != len(span):
+            continue
+        left, right = int(span[0]), int(span[-1]) + 1
+        if abs(left + right - 1280) > 24:
+            continue
+        sides = white[top:, [left + 12, left + 22, right - 23, right - 13]].sum(axis=1)
+        ends = np.flatnonzero((sides[:-2] <= 1) & (sides[1:-1] <= 1) & (sides[2:] <= 1))
+        if len(ends) and ends[0] >= 100:
+            return left, top, right, top + int(ends[0])
+    return None
+
+
+def _dialog_buttons(norm: np.ndarray, body: tuple[int, int, int, int]) -> list[NBox]:
+    left, top, right, bottom = body
+    panel = norm[top:bottom, left:right].astype(np.int16)
+    blue = ((panel[..., 0] > 145) & (panel[..., 0] - panel[..., 2] > 45)).astype(np.uint8)
+    _, _, boxes, _ = cv2.connectedComponentsWithStats(blue)
+    return [(left + int(x), top + int(y), int(w), int(h)) for x, y, w, h, n in boxes[1:]
+            if 70 <= w <= (right - left) * 0.8 and 22 <= h <= 76 and n >= w * h * 0.45
+            and y >= (bottom - top) / 2]
+
+
+def _inside(box: NBox, bounds: tuple[float, float, float, float]) -> bool:
+    x, y, w, h = box
+    left, top, right, bottom = bounds
+    return left <= x and top <= y and x + w <= right and y + h <= bottom
+
+
 def decide(items: list[tuple[str, tuple[int, int, int, int], float]], dialog: bool, recovering: bool,
-           poke_ok: bool, generic_ok: bool = False, bar_y: float | None = None) -> Act | Block | None:
+           poke_ok: bool, generic_ok: bool = False, bar_y: float | None = None,
+           img: np.ndarray | None = None) -> Act | Block | None:
     """看着读到的字决定点哪里。items = 文字识别的结果（1280×720 坐标）；dialog = 画面上有蓝色标题栏的对话框；
     recovering = 正在从游戏外面往迷宫走；poke_ok = 现在可以“点一下画面中间”；bar_y = 最上面那个对话框标题栏的 y。拿不准返回 None。
 
@@ -127,7 +165,14 @@ def decide(items: list[tuple[str, tuple[int, int, int, int], float]], dialog: bo
     for w in BLOCK:
         if w in faint:
             return Block(f"画面上有「{w}」两个字")
-    if dialog and bar_y is not None:                                                 # 只留最上面这个对话框范围里的字
+    network_6002 = "6002" in faint
+    norm = to_norm(img) if dialog and bar_y is not None and img is not None and network_6002 else None
+    body = _dialog_body(norm, int(bar_y)) if norm is not None and bar_y is not None else None
+    if body is not None:
+        left, _top, right, bottom = body
+        items = [i for i in items if _inside(i[1], (left, bar_y - 4, right, bottom + 4))]
+        faint = guard_text(items)
+    elif dialog and bar_y is not None:
         top, bottom = float(bar_y) - DIALOG_PAD, NORM_H - float(bar_y) + DIALOG_PAD
         items = [i for i in items if top <= i[1][1] + i[1][3] / 2.0 <= bottom]
         faint = guard_text(items)
@@ -140,7 +185,7 @@ def decide(items: list[tuple[str, tuple[int, int, int, int], float]], dialog: bo
             # 写着“下载”的对话框（“消耗流量”里的“消耗”不算要花东西）。两种：去应用商店更新客户端——出了游戏，停下；进游戏前下一点数据——必经的一步，点「确认」
             if any(w in faint for w in CLIENT_CUES):
                 return Block("游戏要更新客户端（要去应用商店下载新版本）")
-            b = _find(texts, RETRY) if any(w in joined for w in NET_CUES) else None
+            b = _find(texts, RETRY, exact=True) if any(w in joined for w in RETRY_CUES) else None
             if b is not None:                            # 下载到一半出错了
                 return Act("retry", "重试（下载 / 连接出错）", _pad(b))
             if recovering and "下载" in joined and any(w in joined.upper() for w in DOWNLOAD_CUES):
@@ -151,12 +196,26 @@ def decide(items: list[tuple[str, tuple[int, int, int, int], float]], dialog: bo
         if any(w in faint for w in PAY_WORDS):          # 计划里定的：付费确认一律取消或停下。走回迷宫的路上点「取消」/「关闭」，平时停下交给你
             b = _find(texts, ("取消", "关闭")) if recovering else None
             return Act("cancel", "取消（像是要花宝石 / 买东西的确认，一律不点「确认」）", _pad(b)) if b is not None else None
+        if network_6002:
+            if body is None or norm is None:
+                return None
+            buttons = _dialog_buttons(norm, body)
+            labels = [(t, b) for t, b in texts if any(_inside(b, (x, y - 4, x + w, y + h + 4))
+                                                     for x, y, w, h in buttons)]
+            message = "".join(t for t, b in texts if b[1] >= body[1] and (t, b) not in labels)
+            if "6002" not in message or not any(w in message for w in RETRY_CUES):
+                return None
+            retry = _find(labels, RETRY, exact=True)
+            if retry is not None:
+                return Act("retry", "重试（连接出错 6002）", _pad(retry))
+            back = _find(labels, ("返回标题", "回到标题"), exact=True)
+            return Act("neterr", "返回标题（连接中断 6002）", _pad(back)) if back is not None else None
         if "日期" in joined and "变更" in joined:
             b = _find(texts, OKAY)
             if b is not None:
                 return Act("daychange", "确认（日期变更：游戏会回到标题画面）", _pad(b))
         if any(w in joined for w in NET_CUES):
-            b = _find(texts, RETRY)
+            b = _find(texts, RETRY, exact=True) if any(w in joined for w in RETRY_CUES) else None
             if b is not None:
                 return Act("retry", "重试（连接出错）", _pad(b))
             b = _find(texts, OKAY)
@@ -253,6 +312,7 @@ class Recovery:
         self.relaunches = 0
         self.last_fg = 0.0
         self.net_times: list[float] = []
+        self.retry_times: list[float] = []
         self.generic = 0                            # 一局里面替你关掉 / 点掉的不认识的对话框有几个
         self.recovering = False                 # 正在从游戏外面往迷宫走
         self.why = ""
@@ -298,12 +358,12 @@ class Recovery:
     def try_fix(self, seen: Any, waited: float) -> bool:
         """seen = 认不出的那张画面；waited = 已经连续认不出多少秒。点了一下返回 True。"""
         from longniang_pcr.ops.runner import Halt
-        if not self.on or waited < ACT_GAP:
+        dialog = seen.res.bar_y is not None
+        if waited < ACT_GAP or (not self.on and not dialog):
             return False
         now = time.time()
         if now - self.last_act < ACT_GAP:
             return False
-        dialog = seen.res.bar_y is not None
         items = read_screen(seen.img)
         if items is None:                            # 看不见字：不点。正在往回走的话连着几次都看不见就停下说明
             self.blind += 1
@@ -317,7 +377,11 @@ class Recovery:
         gap = POKE_GAPS[min(self.pokes, len(POKE_GAPS) - 1)]
         poke_ok = self.recovering and self.pokes < MAX_POKES and now - self.last_poke >= gap and waited >= min(gap, 3.0)
         generic_ok = dialog and waited >= GENERIC_AFTER and self.generic < GENERIC_MAX
-        act = decide(items, dialog, self.recovering, poke_ok, generic_ok, bar_y=seen.res.bar_y if dialog else None)
+        act = decide(items, dialog, self.recovering, poke_ok, generic_ok, bar_y=seen.res.bar_y,
+                     img=seen.img)
+        if not self.on and (not isinstance(act, Act) or act.kind != "retry"):
+            self.last_act = now
+            return False
         if isinstance(act, Act) and act.kind in ("nav", "lab"):
             self.nav_streak += 1                     # 连着点「冒险」/「黎明界迷宫」都没走掉：上面多半盖着没有「关闭」的东西（登录奖励之类），改成点一下把它翻过去
             if self.nav_streak > 2 and poke_ok and not any(w in guard_text(items) for w in NO_POKE):
@@ -345,12 +409,19 @@ class Recovery:
             shot = self.r.log.shot(seen.img, "afk_block", png=True)
             self.r.log.event("halt", why="afk_block", note=act.why, shot=shot, texts=texts)
             raise Halt(f"{act.why}，停下交给你" if "维护" in act.why or "更新客户端" in act.why else f"{act.why}（登录、验证、付费这类画面我不碰），停下交给你")
-        if act.kind in ("neterr", "retry"):          # “重试”是原地再试一次，不算回到游戏外面；点「确认」的那种才会退回标题画面
+        if act.kind == "retry":
+            self.retry_times = [t for t in self.retry_times if now - t < NET_WINDOW]
+            if len(self.retry_times) >= NET_MAX - 1:
+                self.r.log.shot(seen.img, "afk_net", png=True)
+                raise Halt(f"{NET_WINDOW / 60:.0f} 分钟里已原地重试 {len(self.retry_times)} 次，连接仍不稳定，停下")
+            shot = self.r.log.shot(seen.img, "net_retry", png=True)
+            self.r.log.say(f"      游戏连接出错，点「重试」原地继续。截图：{shot}")
+        if act.kind == "neterr":
             self.net_times = [t for t in self.net_times if now - t < NET_WINDOW] + [now]
             if len(self.net_times) >= NET_MAX:
                 self.r.log.shot(seen.img, "afk_net", png=True)
                 raise Halt(f"连接出错的弹窗 {NET_WINDOW / 60:.0f} 分钟里出了 {len(self.net_times)} 次，网络多半真有问题，停下")
-        if self.acts >= MAX_ACTS:
+        if act.kind != "retry" and self.acts >= MAX_ACTS:
             raise Halt(f"处理系统弹窗 / 回迷宫的路上已经点了 {MAX_ACTS} 下还没走回去，停下")
         if act.kind in ("daychange", "neterr", "title") and not self.recovering:
             self.begin({"daychange": "游戏换日了（每天 5 点）", "neterr": "和服务器的连接出了问题", "title": "游戏回到了标题画面"}[act.kind])
@@ -366,9 +437,11 @@ class Recovery:
         res = self.r.tap(seen, act.box, act.label)
         self.last_act = time.time()
         if res == "tapped":
+            if act.kind == "retry":
+                self.retry_times.append(self.last_act)
             if self.opening and act.kind == "lab":
                 self.opened_maze = True
-            if act.kind not in ("relic_result", "battle_resume"):       # 一局里的正常画面，不算「替你点的」次数
+            if act.kind not in ("retry", "relic_result", "battle_resume"):
                 self.acts += 1
             self.r.limits.max_taps += 1          # 这些不算进本来的点击额度
             if act.kind in ("poke", "title"):

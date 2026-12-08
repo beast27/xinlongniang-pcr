@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import json
 import os
 from pathlib import Path
 import shutil
@@ -228,7 +229,16 @@ async def worker(opts: RunOptions, guild_name: str, enemies: dict, stop: StopFla
         async def top():
             return await client.request(LabyrinthTopRequest())
 
-        return await opening.reroll(client, top, guild, opts, targets, boss_id, stop, print, until_match=until_match)
+        def matched(entered):
+            path = Path(os.environ[opening.MAP_ENV])
+            try:
+                data = opening.map_payload(entered, guild_name, profiles.current().key, login.revision)
+                path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+            except (OSError, TypeError, ValueError, AttributeError) as exc:
+                print(f"  开局地图未能交给主流程（{type(exc).__name__}），将使用屏幕地图。", flush=True)
+
+        return await opening.reroll(client, top, guild, opts, targets, boss_id, stop, print, until_match=until_match,
+                                    matched=matched if os.environ.get(opening.MAP_ENV) else None)
 
 
 def main(argv: list[str]) -> int:

@@ -84,6 +84,12 @@ details.runs>summary::before{content:"▸ ";color:var(--ink2)}details.runs[open]
 .runlist pre{margin:2px 0 4px;font-family:inherit;font-size:11px;white-space:pre-wrap;line-height:1.5;color:var(--ink)}
 #stats-run{display:block;width:100%;min-width:0;margin:3px 0;padding:3px 5px;font:inherit}
 #stats-trip{margin-top:5px}
+#statsbody .st{width:100%}
+.stats-filters{display:flex;flex-wrap:wrap;align-items:end;gap:6px 12px;margin-bottom:8px}
+.stats-filters label{display:grid;gap:2px}
+.stats-filters input,.stats-filters select{padding:3px 5px;font:inherit;border:1px solid var(--line);border-radius:6px;color:var(--ink);background:#fff}
+.stats-filters .account-actions{margin:0 0 0 auto}
+.stats-columns{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,260px),1fr));gap:4px 18px}
 .hint{font-size:12px;color:var(--ink2);padding:0 16px 8px}
 body{font-size:13px}
 header{padding:5px 12px;gap:10px}header img{height:36px;width:36px}header b{font-size:16px}

@@ -4,6 +4,7 @@
 """
 from __future__ import annotations
 
+import time
 from typing import Any
 
 from longniang_pcr.maze import events
@@ -14,12 +15,19 @@ from longniang_pcr.maze.loop import Ctx, Page
 
 BUTTON_WAITS = 6            # 页面刚出来时「选择」按钮还在飞进来：最多等这么多轮
 CARD_WAITS = 4              # 卡片、图标还没到位：最多等这么多轮
+SETTLE_WAITS, SETTLE_PX = 8, 3
 
 
 def _buttons(ctx: Ctx, seen: Seen, what: str) -> list | None:
     """页面上的「选择」按钮。还没出来就等一等（返回 None）；等了几轮都没有就停。"""
     t = ctx.state.tmp
     btns = ctx.eyes.choose_buttons(seen.img)
+    ys = [y + h / 2 for _x, y, _w, h in btns]
+    if t.settle_tries < SETTLE_WAITS and (len(ys) < 3 or max(ys) - min(ys) > SETTLE_PX):
+        t.settle_tries += 1
+        ctx.keep_going()
+        ctx.r.pause(0.25)
+        return None
     if btns:
         return btns
     t.choice_tries += 1
@@ -86,6 +94,7 @@ def on_item(ctx: Ctx, seen: Seen) -> None:
         _record(ctx, "印记", marks, pick, ch)
         if tap_wait(ctx, seen, btns[pick], f"选择第 {pick + 1} 个（{what}）", think=True) != "changed":
             t.choice_tries = 0
+            t.mark_wait_until = time.monotonic() + 4.0
         return
     relics = ctx.eyes.relics(seen.img)
     if all(r is None for r in relics) and _not_ready(ctx):

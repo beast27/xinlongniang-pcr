@@ -113,7 +113,7 @@ class Bench:
         if not jobs:
             return 0
         t0 = time.time()
-        self.ev.run(jobs, None)
+        self.ev.run(jobs, self.budget.deadline)
         self.budget.charge(len(jobs), time.time() - t0)
         return len(jobs)
 
