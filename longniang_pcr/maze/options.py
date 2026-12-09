@@ -43,6 +43,9 @@ class RunOptions:
     recover: bool = _opt(False, "换日 / 掉线后自己走回迷宫", "bool")
     shop_expected: bool = _opt(False, "商店按期望分数购买（V1.05）", "bool",
                                note="先扫完整批货，再比较购买、刷新和留钱的预期得分。关闭时沿用原有购买规则")
+    early_retreat: bool = _opt(True, "进最后一家店前先算一次分", "bool",
+                               note="进最后一个商店之前，按「现在的分数 + 商店最多再加 3600 分」算一次：连这个上限都到不了分数线，就直接撤退，省下逛商店的时间。"
+                                    "不会误杀——只有商店给满也到不了的局才会撤。")
     high_star: bool = _opt(False, "选遗物奖励只选高星", "bool", group=PICK,
                            note="遗物三选一只在星数最高的几件里挑（挑哪件还是判断模块定）：高星的拿走了，商店更新出来的低星遗物更多，买起来更划算")
     perf: str = _opt(PF.DEFAULT, "性能档位", "choice", choices=PF.LEVELS, group=PERF, extra={"equiv": dict(PF.EQUIV)},

@@ -129,6 +129,8 @@ def on_map(ctx: Ctx, seen: Seen) -> LapResult | None:
     tile = _choose_tile(ctx, rc, view)
     if tile is None:
         return None
+    if _early_retreat_before_shop(ctx, tile):
+        return None
     ctx.services["resume_checked"] = True        # 已经接手路线，战斗准备时无需再回地图
     next_kind = _next_kind(ctx, tile)
     if ctx.opts.experimental_speed:
@@ -707,6 +709,39 @@ def _choose_tile(ctx: Ctx, rc: list, view):
 
 
 # ---------------------------------------------------------------- 最终首领跟前、撤退
+SHOP_BEST = 3600             # 最后一家商店乐观能加的分（9 件遗物 × 400）
+
+
+def _early_retreat_before_shop(ctx: Ctx, tile) -> bool:
+    """进最后一家店之前先算一次：连「商店给满」都到不了分数线，就不进店、直接撤退，省下逛商店的时间。
+
+    只在区域 5、最后一格是首领的那家店、勾了使用门票并设了分数线时生效；用的是乐观上限，不会误杀。
+    """
+    s, o = ctx.state, ctx.opts
+    if not getattr(o, "early_retreat", False) or not o.spend or not o.settle:
+        return False
+    if s.area != 5 or s.history_unseen or (tile.kind or tile.label) != "shop":
+        return False
+    m = s.area_map
+    col = s.col + 1
+    if m is None or not m.complete or col != m.last - 1 or set(m.rows.get(m.last, {}).values()) != {"boss"}:
+        return False
+    chars, relics = s.hud.chars, s.hud.relics
+    if chars is None or relics is None:
+        return False
+    difficulty = int(ctx.cfg["maze"].get("difficulty", 5))
+    projected = score_if_cleared(chars, relics, s.score_wins["normal"], s.score_wins["extreme"], difficulty)
+    if projected + SHOP_BEST >= o.settle:
+        return False
+    why = (f"现在 {projected:,} 分，就算商店给满 {SHOP_BEST:,} 分也只有 {projected + SHOP_BEST:,}，"
+           f"到不了 {o.settle:,}")
+    s.want_retreat(why, restart=True)
+    ctx.log.say(f"      {why}：不进商店了，撤退重开。")
+    ctx.log.event("early_retreat", area=s.area, col=s.col, chars=chars, relics=relics,
+                  projected=projected, bound=SHOP_BEST, threshold=o.settle)
+    return True
+
+
 def _final_score(ctx: Ctx) -> int | None:
     """走到最终首领跟前时估一下分：把它打掉的话最终分数是多少（公式见 score.py，和 V1.14 一样）。"""
     s = ctx.state
