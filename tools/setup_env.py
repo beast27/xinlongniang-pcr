@@ -12,7 +12,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from longniang_pcr import paths
 from longniang_pcr.maze import opening
-from tools import opening as opening_setup
 
 NEEDED = [("numpy", "numpy"), ("cv2", "opencv-python"), ("psutil", "psutil"),
           ("onnxruntime", "onnxruntime"), ("rapidocr", "rapidocr")]
@@ -38,7 +37,8 @@ def ensure() -> bool:
             if missing():
                 print(" 运行依赖准备失败。请重新启动程序。")
                 return False
-        opening_setup.setup()
+        # 刷开局的依赖不在这里装：等第一次真正用「刷开局」时再准备（见 tools/opening.py:setup），
+        # 免得联网不通时连主界面都打不开。这里只准备迷宫本身要用的 5 个包。
         marker = runtime / MARK
         if not marker.is_file():
             marker.write_text(json.dumps({"needed": [pkg for _mod, pkg in NEEDED]}), encoding="utf-8")

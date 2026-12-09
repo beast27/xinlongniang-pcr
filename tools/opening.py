@@ -256,6 +256,7 @@ def main(argv: list[str]) -> int:
         if rest:
             raise opening.OpeningError("刷开局收到未知参数。")
         enemies = load_enemies(paths.PROJECT_ROOT / "data")
+        setup()                    # 第一次真正用「刷开局」时才准备依赖与资料（已准备好会立即返回）
         opening.preflight(opts, enemies)
         if as_worker:
             guild = guilds.canon(argv[1]) if len(argv) > 1 else None
