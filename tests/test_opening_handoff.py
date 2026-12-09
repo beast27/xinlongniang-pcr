@@ -78,13 +78,19 @@ class OpeningHandoffTest(unittest.TestCase):
     def test_slow_navigation_keeps_refresh_pending_until_leaving_maze_home(self):
         self.runner.observe.side_effect = [frame(page) for page in
                                            ("lab_home", "lab_home", "adventure", "lab_home", "dlg_pick3", "map")]
-        self.runner.wait_leave.side_effect = [False, True, True, True]
+        waits = {"n": 0}
+
+        def wait_leave(_page, _timeout=8.0):
+            waits["n"] += 1
+            return waits["n"] > 1                    # 第一次导航超时；补发抬手以后当页面走了
+        self.runner.wait_leave.side_effect = wait_leave
         self.assertIs(Loop(self.ctx, self.pages).run(), self.result)
         labels = [call.args[2] for call in self.runner.tap.call_args_list]
         self.assertEqual(labels[:2], ["冒险（重新打开黎明界刷新开局）"] * 2)
         self.assertEqual(labels[2:], ["黎明界迷宫", "出发"])
-        self.assertEqual([call.args[1] for call in self.runner.wait_leave.call_args_list],
-                         [depart.OPENING_NAV_TIMEOUT] * 4)
+        nav_waits = [call.args[1] for call in self.runner.wait_leave.call_args_list
+                     if call.args[1] == depart.OPENING_NAV_TIMEOUT]
+        self.assertEqual(nav_waits, [depart.OPENING_NAV_TIMEOUT] * 4)
 
     def test_stalled_refresh_stops_without_departing_and_restores_recovery(self):
         self.runner.observe.return_value = frame("lab_home")

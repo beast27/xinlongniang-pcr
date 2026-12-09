@@ -6,16 +6,19 @@
 """
 from __future__ import annotations
 
+import threading
 import time
 from typing import Any, Protocol
 
 import numpy as np
 
 from longniang_pcr.ops.device import discover
-from longniang_pcr.ops.device.nemu_ipc import call_with_timeout
+from longniang_pcr.ops.device.nemu_ipc import NemuError
 
 
 UP_TRIES = 2                 # 抬手最多发几次（第一次没成功就补发）
+CAPTURE_TIMEOUT = 5.0        # MuMu 接口截一张图最多等这么久
+BACK_TO_MUMU_S = 60.0        # 截图退到 ADB 以后，隔这么久试一次 MuMu 接口，好了就换回来（ADB 截图慢）
 
 
 class DeviceError(RuntimeError):
@@ -62,6 +65,10 @@ class Device:
         self.last_down: Any = None                 # 最近一次按下，接口的返回值（0 = 成功）
         self.last_up: list[Any] = []               # 最近一次抬手，每次发送的返回值；发了两次说明第一次没成功、补发过
         self.up_failed = 0                         # 补发以后还是没成功的次数
+        self.notes: list[str] = []                 # 截图方式换了这类要告诉你的事，运行器看完一眼就写进日志（drain_notes）
+        self._cap_thread: threading.Thread | None = None   # 最近一次 MuMu 接口截图的线程（超时了还卡着就不再往里塞）
+        self._adb_since: float | None = None       # 截图从什么时候起退到了 ADB（None = 没退）
+        self._adb_tried = 0.0                      # 上次试着换回 MuMu 接口的时间
 
     # ---- 连接 ----
     @classmethod
@@ -91,26 +98,90 @@ class Device:
 
     # ---- 截图 ----
     def screenshot(self) -> np.ndarray:
+        """截一张图。MuMu 接口连着三次截不到（超过 5 秒没返回、截出来是空的）：当场换成 ADB 截图接着走；
+        退到 ADB 以后每过一分钟试一次 MuMu 接口，好了就换回来。ADB 也截不到才抛 DeviceError（运行器还会等一会儿再试）。"""
+        self._back_to_mumu()
+        img, last = self._tries(3)
+        if img is not None:
+            return img
+        if self.grabber.name == "MuMu 接口" and self._to_adb(last):
+            img, again = self._tries(2)
+            if img is not None:
+                return img
+            last = again or last
+        raise DeviceError(f"截图失败：{type(last).__name__}: {last}")
+
+    def drain_notes(self) -> list[str]:
+        out, self.notes = self.notes, []
+        return out
+
+    def _tries(self, n: int) -> tuple[np.ndarray | None, Exception | None]:
         last: Exception | None = None
-        for attempt in range(3):
+        for attempt in range(n):
             try:
                 if self.grabber.name == "MuMu 接口":
-                    img = call_with_timeout(self.grabber.grab, 5.0)
+                    img = self._timed(self.grabber.grab, CAPTURE_TIMEOUT)
                 else:
                     img = self.grabber.grab()
                 if isinstance(img, np.ndarray) and img.ndim == 3 and img.shape[0] > 100:
                     self._fail = 0
-                    return img
+                    return img, None
                 last = DeviceError("截图是空的")
             except Exception as e:  # noqa: BLE001
                 last = e
             time.sleep(0.2 * (attempt + 1))
         self._fail += 1
-        if self.grabber.name == "MuMu 接口" and self._fail >= 2:
-            self.grabber.nemu = None                      # MuMu 接口连续失败：退到 ADB 截图
-            if self.grabber.pick(None):
-                return self.grabber.grab()
-        raise DeviceError(f"截图失败：{type(last).__name__}: {last}")
+        return None, last
+
+    def _timed(self, fn: Any, timeout: float) -> Any:
+        """同 call_with_timeout，但记着那个线程：上一次截图超时了、还卡在 MuMu 接口里，就不再往里塞。"""
+        th = self._cap_thread
+        if th is not None and th.is_alive():
+            raise NemuError("上一次截图还卡在 MuMu 接口里没回来")
+        box: dict[str, Any] = {}
+
+        def run() -> None:
+            try:
+                box["value"] = fn()
+            except BaseException as e:  # noqa: BLE001
+                box["error"] = e
+
+        th = threading.Thread(target=run, daemon=True, name="mumu-capture")
+        self._cap_thread = th
+        th.start()
+        th.join(timeout)
+        if th.is_alive():
+            raise NemuError(f"调用超过 {timeout:.0f} 秒没有返回")
+        if "error" in box:
+            raise box["error"]
+        return box.get("value")
+
+    def _to_adb(self, why: Exception | None) -> bool:
+        """MuMu 接口截不到：换成 ADB 截图。"""
+        self.grabber.nemu = None
+        if not self.grabber.pick(None):
+            return False
+        self._adb_since = self._adb_tried = time.time()
+        self.notes.append(f"MuMu 接口截图连着 3 次没成（{type(why).__name__}: {why}），换成 ADB 截图（{self.grabber.name}，慢一些）接着走；"
+                          f"每过 {BACK_TO_MUMU_S:.0f} 秒试一次 MuMu 接口，好了就换回来。")
+        return True
+
+    def _back_to_mumu(self) -> None:
+        """退到 ADB 以后，每过一分钟试一次 MuMu 接口，截得到就换回来。"""
+        if self._adb_since is None or self.nemu is None or self.grabber.name == "MuMu 接口":
+            return
+        if time.time() - self._adb_tried < BACK_TO_MUMU_S:
+            return
+        self._adb_tried = time.time()
+        try:
+            img = self._timed(self.nemu.capture, CAPTURE_TIMEOUT)
+        except Exception:  # noqa: BLE001
+            return
+        if isinstance(img, np.ndarray) and img.ndim == 3 and img.shape[0] > 100:
+            self.grabber.nemu = self.nemu
+            self.grabber.name, self.grabber._fn = "MuMu 接口", self.nemu.capture
+            self.notes.append(f"MuMu 接口又能截图了（用 ADB 截了 {time.time() - self._adb_since:.0f} 秒），换回来。")
+            self._adb_since = None
 
     # ---- 触摸 ----
     def _clamp(self, x: float, y: float) -> tuple[int, int]:
@@ -143,6 +214,19 @@ class Device:
                 self.up_failed += 1
         self._pressed = False
         self.last_up = codes
+
+    def release(self) -> list[Any]:
+        """补一次抬手，不管工具这边记的是不是已经抬起来了。
+        2026-12-08 排查包 132931：接口回的是抬手成功，游戏里按钮却一直按着——抬手没送进游戏。
+        这时补一次：游戏里还按着就松开（等于把原来那一下点完）；没按着什么也不做。"""
+        codes: list[Any] = []
+        if self.nemu is not None:
+            for _ in range(UP_TRIES):
+                codes.append(self._send_up())
+                if codes[-1] == 0:
+                    break
+        self._pressed = False
+        return codes
 
     def _send_up(self) -> Any:
         try:

@@ -69,6 +69,7 @@ class Scratch:
     join_tries: int = 0                          # 「角色加入」上名字还没显示全，等了几次
     join_done: bool = False                      # 这一个「角色加入」已经记过了
     choice_tries: int = 0                        # 三选一页面上的字还没显示全，等了几次
+    stuck_pick: tuple[str, str, int] | None = None   # 三选一点了「选择」页面一直没走：(哪种题, 候选, 选的第几个)，再见到照它再点
     settle_tries: int = 0                        # 等三张卡片对齐的次数
     position_doubt: tuple[int, int | None] | None = None
     mark_wait_until: float = 0.0

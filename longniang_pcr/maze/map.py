@@ -20,7 +20,7 @@ from longniang_pcr.maze.state import CONFIRMED, INSIDE, Fight, LapResult, RunSta
 from longniang_pcr.ops.vision.routes import EDGE_THR
 from longniang_pcr.ops.vision import tiles as TL
 from longniang_pcr.maze import checkpoint, openingmap, status, team
-from longniang_pcr.maze.common import halt, tap_key, tap_wait
+from longniang_pcr.maze.common import halt, tap_key, tap_wait, took
 from longniang_pcr.maze.loop import Ctx, Page
 
 ARRIVE_WAITS = 4            # 发出移动点击后等画面确认的轮数
@@ -139,11 +139,10 @@ def on_map(ctx: Ctx, seen: Seen) -> LapResult | None:
         team.pre_marks(ctx)
     r.log.say(f"      能走的格子有 {len(rc)} 个（{'、'.join(x.row_name + ':' + KIND_NAMES.get(x.label, '？') for x in rc)}）"
               + (f"；按路线走{tile.row_name}边，后面是 {s.route.text()}" if s.route and s.route.path else ""))
-    result = r.tap(seen, tile.tap_box, f"第 {len(s.moves) + 1} 格：{tile.row_name}边那格（{KIND_NAMES.get(tile.label, '？')}）", think=True)
-    if result == "tapped":
+    result = tap_wait(ctx, seen, tile.tap_box, f"第 {len(s.moves) + 1} 格：{tile.row_name}边那格（{KIND_NAMES.get(tile.label, '？')}）", think=True)
+    if took(result):
+        # 点成了才算「点了这一格」；画面先变了（changed）或点了没弹确认（stuck）都不记，免得回到地图多记一步
         t.pending_ly, t.pending_kind, t.arrive_wait = tile.ly, next_kind, 0
-    if result != "changed":
-        r.wait_leave(seen.page, 6.0)
     return None
 
 

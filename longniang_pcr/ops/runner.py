@@ -21,6 +21,8 @@ from longniang_pcr.ops.stop import StopFlag, Stopped
 from longniang_pcr.ops.vision.pages import NORM_H, NORM_W, PageBook, PageResult
 
 NBox = tuple[float, float, float, float]         # 1280×720 坐标的 x, y, w, h
+SHOT_WAIT_S = 180.0          # 截不到画面时最多等这么久（模拟器一时卡住）
+SHOT_POLL_S = 10.0           # 其间每隔这么久再试一次
 
 
 class Halt(Exception):
@@ -132,9 +134,49 @@ class Runner:
 
     # ---- 看 ----
     def look(self) -> Seen:
-        img = self.dev.screenshot()
+        img = self._screenshot()
         self.log.keep(img)
         return Seen(img, self.book.recognize(img))
+
+    def _screenshot(self) -> np.ndarray:
+        try:
+            img = self.dev.screenshot()
+        except Exception as e:  # noqa: BLE001 —— 设备那边截不到：先等等再说
+            if type(e).__name__ != "DeviceError":
+                raise
+            img = self._wait_for_screen(e)
+        self._device_notes()
+        return img
+
+    def _device_notes(self) -> None:
+        fn = getattr(self.dev, "drain_notes", None)
+        for note in (fn() if callable(fn) else []):
+            self.log.say(f"      {note}")
+            self.log.event("device_note", note=note)
+
+    def _wait_for_screen(self, first: Exception) -> np.ndarray:
+        """MuMu 接口、ADB 都截不到：模拟器可能一时卡住了。每 SHOT_POLL_S 秒再试一次，最多等 SHOT_WAIT_S 秒
+        （这段时间不算进时间上限，按停止照常停）；还截不到才停。"""
+        self._device_notes()
+        self.log.say(f"      截不到模拟器的画面（{first}）：模拟器可能一时卡住了，每 {SHOT_POLL_S:.0f} 秒再试一次，"
+                     f"最多等 {SHOT_WAIT_S / 60:.0f} 分钟。")
+        self.log.event("screen_lost", why=str(first))
+        t0, last = time.time(), first
+        while time.time() - t0 < SHOT_WAIT_S:
+            self.stop.sleep(SHOT_POLL_S)
+            try:
+                img = self.dev.screenshot()
+            except Exception as e:  # noqa: BLE001
+                if type(e).__name__ != "DeviceError":
+                    raise
+                last = e
+                continue
+            waited = time.time() - t0
+            self.t0 += waited                        # 等画面的这段时间不算进时间上限
+            self.log.say(f"      又截到画面了（等了 {waited:.0f} 秒），接着走。")
+            self.log.event("screen_back", seconds=round(waited))
+            return img
+        raise type(first)(f"{last}（等了 {SHOT_WAIT_S / 60:.0f} 分钟还是截不到）")
 
     def observe(self, quiet: bool = False, *, unknown_timeout: float = 0.0) -> Seen:
         """等到出现一个认识的、可以操作的页面（连续两次看到同一个页面才算数）。
@@ -252,6 +294,13 @@ class Runner:
     def pause(self, seconds: float) -> None:
         self._check_limits()
         self.stop.sleep(seconds)
+
+    def release(self, seen: Seen, label: str) -> None:
+        """点了以后等了一会儿页面没走：补发一次抬手（游戏可能没收到刚才那一下的抬手，还当按着）。"""
+        fn = getattr(self.dev, "release", None)
+        codes = fn() if callable(fn) else []
+        self.log.say(f"      点了「{label}」以后页面没变：补发一次抬手（游戏可能没收到刚才那一下的抬手，还当按着）。")
+        self.log.event("release_extra", page=seen.page, label=label, up=codes)
 
     def wait_leave(self, page: str, timeout: float = 8.0) -> bool:
         """等当前页面消失（点击生效的标志）。超时返回 False。"""

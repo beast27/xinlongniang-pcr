@@ -49,7 +49,7 @@ def on_status(ctx: Ctx, seen: Seen) -> None:
         _fail(ctx, seen, "「现在的状况」上的字读不了（读字的组件不可用），遗物清单没法核对")
     if not got and not job["found"] and not job.get("tabbed"):
         job["tabbed"] = True                     # 一件都没读到：也许停在「角色」页签上
-        tap_key(ctx, seen, "status.tab_relics", "迷宫遗物页签（这一屏上没看到遗物）")
+        tap_key(ctx, seen, "status.tab_relics", "迷宫遗物页签（这一屏上没看到遗物）", release=False)   # 换页签：本来就还是这一页
         return
     bad = [t for rid, t in got if rid is None]
     if bad:

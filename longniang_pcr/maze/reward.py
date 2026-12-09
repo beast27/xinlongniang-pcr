@@ -4,9 +4,11 @@
 """
 from __future__ import annotations
 
+import json
 import time
 from typing import Any
 
+from longniang_pcr.judge.answers import Choice
 from longniang_pcr.maze import events
 from longniang_pcr.ops.runner import Seen
 from longniang_pcr.maze.state import INSIDE
@@ -49,6 +51,37 @@ def _not_ready(ctx: Ctx) -> bool:
     return True
 
 
+AGAIN = "上一下点了「选择」没成，照刚才选的再点一次（不重新判断）"
+
+
+def _key(options: list[Any]) -> str:
+    return json.dumps(options, ensure_ascii=False, sort_keys=True, default=str)
+
+
+def _again(ctx: Ctx, kind: str, options: list[Any]) -> Choice | None:
+    """上一下点「选择」页面一直没走（补发抬手也没走）：同一道题再见到时照上次选的再点，不重新判断。"""
+    last = ctx.state.tmp.stuck_pick
+    if last is not None and last[0] == kind and last[1] == _key(options):
+        return Choice(last[2], reason=AGAIN, seconds=0.0)
+    return None
+
+
+def _after(ctx: Ctx, kind: str, options: list[Any], pick: int, res: str) -> bool:
+    """点完「选择」以后：点成了返回 True（调用的地方接着记账）。
+    页面一直没走（"stuck"）：先不记账，记下选的第几个，下一眼照它再点。"""
+    t = ctx.state.tmp
+    if res == "stuck":
+        t.stuck_pick = (kind, _key(options), pick)
+        ctx.log.say(f"      这一下没点成（补发抬手以后页面还在）：先不记账，下一眼还点第 {pick + 1} 个，不重新判断。")
+        ctx.log.event("choice_stuck", 种类=kind, 选=pick)
+        return False
+    t.stuck_pick = None
+    if res == "changed":
+        return False
+    t.choice_tries = 0
+    return True
+
+
 def _record(ctx: Ctx, kind: str, options: list[Any], pick: int, ch: Any) -> None:
     ctx.log.event("choice", **events.choice(种类=kind, 层=ctx.state.area, 候选=options, 选=pick, 谁定的=ch.by, 模拟=ch.sims, 理由=ch.reason,
                                             耗时=ch.seconds))
@@ -64,18 +97,17 @@ def on_recruit(ctx: Ctx, seen: Seen) -> None:
     if all(seat.unit is None for seat in seats) and _not_ready(ctx):
         return
     cands = [seat.unit for seat in seats]
-    ch = ctx.judge.pick_unit(s, cands)
+    ch = _again(ctx, "选人", cands) or ctx.judge.pick_unit(s, cands)
     pick = min(ch.index, len(btns) - 1)
     show = "、".join(ctx.eyes.names.name(u) if u is not None else "（没认出来）" for u in cands)
     who = ctx.eyes.names.name(cands[pick]) if pick < len(cands) and cands[pick] is not None else "没认出来的那个"
     ctx.log.say(f"      招募三选一：{show}。{ch.by}选第 {pick + 1} 个（{who}）。{ch.reason}")
     _record(ctx, "选人", cands, pick, ch)
-    if tap_wait(ctx, seen, btns[pick], f"选择第 {pick + 1} 个（{who}）", think=True) != "changed":
-        t.choice_tries = 0
-        if pick < len(cands) and cands[pick] is not None:
-            unit = cands[pick]                 # 认不出来的等「角色加入」对话框再认一次
-            borrowed_of = ctx.services.get("expected_borrowed")
-            s.join(unit, borrowed=bool(borrowed_of(unit)) if borrowed_of is not None else False)
+    res = tap_wait(ctx, seen, btns[pick], f"选择第 {pick + 1} 个（{who}）", think=True)
+    if _after(ctx, "选人", cands, pick, res) and pick < len(cands) and cands[pick] is not None:
+        unit = cands[pick]                     # 点成了才记进名单；认不出来的等「角色加入」对话框再认一次
+        borrowed_of = ctx.services.get("expected_borrowed")
+        s.join(unit, borrowed=bool(borrowed_of(unit)) if borrowed_of is not None else False)
 
 
 def on_item(ctx: Ctx, seen: Seen) -> None:
@@ -86,7 +118,7 @@ def on_item(ctx: Ctx, seen: Seen) -> None:
         return
     marks = ctx.eyes.marks(seen.img)
     if any(m is not None for m in marks):
-        ch = ctx.judge.pick_mark(s, marks)
+        ch = _again(ctx, "印记", marks) or ctx.judge.pick_mark(s, marks)
         pick = min(ch.index, len(btns) - 1)
         what = marks[pick] if pick < len(marks) and marks[pick] else "没认出来的那个"
         ctx.log.say(f"      印记三选一：{'、'.join(m or '（没认出来）' for m in marks)}。{ch.by}选第 {pick + 1} 个（{what}）。{ch.reason}")
@@ -94,8 +126,7 @@ def on_item(ctx: Ctx, seen: Seen) -> None:
         if chosen:
             ctx.log.say(f"      这个印记要自己选人的话，判断模块说选：{chosen}。")
         _record(ctx, "印记", marks, pick, ch)
-        if tap_wait(ctx, seen, btns[pick], f"选择第 {pick + 1} 个（{what}）", think=True) != "changed":
-            t.choice_tries = 0
+        if _after(ctx, "印记", marks, pick, tap_wait(ctx, seen, btns[pick], f"选择第 {pick + 1} 个（{what}）", think=True)):
             t.mark_wait_until = time.monotonic() + 4.0
         return
     relics = ctx.eyes.relics(seen.img)
@@ -106,19 +137,20 @@ def on_item(ctx: Ctx, seen: Seen) -> None:
         if not ctx.services.get("relic_unread_shot"):
             ctx.services["relic_unread_shot"] = True
             ctx.log.shot(seen.img, "relic_unread", png=True)
-    if getattr(ctx.opts, "high_star", False):              # 「选遗物奖励只选高星」：判断模块只在最高星的几件里挑
-        ch = ctx.judge.pick_relic(s, relics, stars=getattr(ctx.eyes, "relic_stars", None), high_star=True)
-    else:
-        ch = ctx.judge.pick_relic(s, relics)
+    ch = _again(ctx, "选遗物", relics)
+    if ch is None:
+        if getattr(ctx.opts, "high_star", False):          # 「选遗物奖励只选高星」：判断模块只在最高星的几件里挑
+            ch = ctx.judge.pick_relic(s, relics, stars=getattr(ctx.eyes, "relic_stars", None), high_star=True)
+        else:
+            ch = ctx.judge.pick_relic(s, relics)
     pick = min(ch.index, len(btns) - 1)
     show = "、".join(relic_text(ctx, r) for r in relics)
     what = relic_text(ctx, relics[pick]) if pick < len(relics) else "？"
     ctx.log.say(f"      遗物三选一：{show}。{ch.by}选第 {pick + 1} 个（{what}）。{ch.reason}")
     _record(ctx, "选遗物", relics, pick, ch)
-    if tap_wait(ctx, seen, btns[pick], f"选择第 {pick + 1} 个（{what}）", think=True) != "changed":
-        t.choice_tries = 0
-        if pick < len(relics) and relics[pick] is not None:
-            s.gain_relic(relics[pick])           # 当场记下；连系列都没认出来的记不了，之后地图上的遗物数会对不上、照少一件算
+    res = tap_wait(ctx, seen, btns[pick], f"选择第 {pick + 1} 个（{what}）", think=True)
+    if _after(ctx, "选遗物", relics, pick, res) and pick < len(relics) and relics[pick] is not None:
+        s.gain_relic(relics[pick])               # 点成了当场记下；连系列都没认出来的记不了，之后地图上的遗物数会对不上、照少一件算
 
 
 def relic_text(ctx: Ctx, relic: Any) -> str:
