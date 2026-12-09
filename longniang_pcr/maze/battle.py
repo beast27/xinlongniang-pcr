@@ -489,8 +489,13 @@ def on_defeat(ctx: Ctx, seen: Seen) -> None:
         tap_wait(ctx, seen, box, "重新挑战（换一队）")
         return
     one_shot = team.is_single(ctx)
-    why = (f"{kind}输过的队都排除以后，名单里凑不出别的队了" if no_team
-           else f"{kind}一队没打过（勾了「第三层首领一队过不了就重开」）" if one_shot else f"{kind}打了 {f.attempt} 次都没打过")
+    if no_team:                                   # fail-fast：判断模块没给出能上场的队就撤退，不补算、不硬打
+        s.no_answer = True
+        why = f"{kind}：判断模块没有给出能上场的队（{f.reason or '没写原因'}），撤退重开"
+    elif one_shot:
+        why = f"{kind}一队没打过（勾了「第三层首领一队过不了就重开」）"
+    else:
+        why = f"{kind}打了 {f.attempt} 次都没打过"
     s.want_retreat(why, restart=True)
     s.tmp.arriving = False
     ctx.log.say(f"      {why}：不打了，撤退重开。")

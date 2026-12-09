@@ -22,6 +22,7 @@ from longniang_pcr.maze.state import CONFIRMED, LapResult, RunState
 from longniang_pcr.maze.loop import Ctx, Loop, Page
 
 KIND_CN = {"normal": "普通", "extreme": "极难", "boss": "首领"}
+NO_ANSWER_LIMIT = 2          # 连续这么多局因为判断模块给不出队而撤退：停下（多半是模拟程序或账号数据出了问题）
 
 
 @dataclass
@@ -58,6 +59,7 @@ class Session:
         self.out = Outcome()
         self.opening_account_revision: str | None = None
         self.trips = 0                           # 出发过几次（重开的也算）
+        self.no_answer = 0                       # 连续几局因为判断模块给不出队而撤退
         self.base = (runner.limits.max_taps, runner.limits.max_seconds) if getattr(runner, "limits", None) else None
 
     @property
@@ -315,6 +317,11 @@ class Session:
                 resume = False
                 s = res.state or {}
                 console.progress(restarts=restarts + misses + (1 if res.restart else 0))
+                self.no_answer = self.no_answer + 1 if s.get("no_answer") else 0
+                if self.no_answer >= NO_ANSWER_LIMIT:
+                    self.log.say(f"  ! 连续 {self.no_answer} 局判断模块都拿不出能上场的队，先停下：看一下模拟程序是否正常、账号数据是否需要更新。")
+                    out.ending = f"连续 {self.no_answer} 局判断模块没有给出能上场的队，停下了"
+                    return out
                 if not res.ok:
                     self.log.say("  ! 回到迷宫首页以后门票（通行证）对不上" + (f"：{res.pass_note}" if res.pass_note else "") + "。请看一眼游戏里的门票数量。")
                     out.code, out.ending = 1, "停下了：门票对不上"

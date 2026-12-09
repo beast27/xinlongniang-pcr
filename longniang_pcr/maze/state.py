@@ -137,6 +137,7 @@ class RunState:
     retreat: bool = False                        # 决定撤退：回到地图就点「撤退（无报酬）」
     restart: bool = False                        # 撤退以后重开一局
     why: str = ""                                # 为什么撤退 / 停下
+    no_answer: bool = False                      # 这一局是因为判断模块给不出队才撤退的（连续两次就停）
     ended: bool = False                          # 已经点过撤退或结算
     at_final: bool = False                       # 走到最终首领跟前了
     cleared: bool = False                        # 打完最终首领、结算了
