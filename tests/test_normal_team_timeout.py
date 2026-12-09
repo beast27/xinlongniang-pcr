@@ -57,7 +57,7 @@ class NormalTeamTimeoutTest(unittest.TestCase):
         return [OUTCOME] * len(batch)
 
     def page(self):
-        screen = TeamScreen(tab="all", one_screen=True, member_units=list(ON_SCREEN) * 5,
+        screen = TeamScreen(tab="all", one_screen=True, member_units=list(ON_SCREEN),
                             members=[(500 + i, 600, 10, 20) for i in range(5)],
                             cards=[ListCard(i, u, u in ON_SCREEN, False, (i, 200, 10, 20), 200)
                                    for i, u in enumerate(ROSTER)])

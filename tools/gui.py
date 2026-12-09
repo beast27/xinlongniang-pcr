@@ -1000,8 +1000,9 @@ def open_window(url: str, size: tuple[int, int] | None = None) -> str:
         for env in ("ProgramFiles(x86)", "ProgramFiles", "LOCALAPPDATA"):
             base = os.environ.get(env)
             if base:
-                cands += [Path(base) / "Microsoft" / "Edge" / "Application" / "msedge.exe",
-                          Path(base) / "Google" / "Chrome" / "Application" / "chrome.exe"]
+                # 先用 Chrome：2026-12-10 这台机器上 Edge 158 的 msedge.dll 一起来就崩，应用窗口只剩标题栏里的网址
+                cands += [Path(base) / "Google" / "Chrome" / "Application" / "chrome.exe",
+                          Path(base) / "Microsoft" / "Edge" / "Application" / "msedge.exe"]
         for exe in cands:
             if exe.exists():
                 try:

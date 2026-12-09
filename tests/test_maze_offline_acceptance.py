@@ -312,7 +312,7 @@ class TeamOperations(unittest.TestCase):
                 with patch.object(team, "_tap_tab", side_effect=change_tab):
                     for _ in range(12):
                         frame_view = TeamScreen(tab=tab, boss_tab=boss_tab, members=[boxes[c] for c in sorted(members)],
-                                                member_units=sorted(members) * len(members),
+                                                member_units=sorted(members),
                                                 cards=[ListCard(c, c, c in members, False, boxes[c], 100)
                                                        for c in tags if tags[c] == tab])
                         if team._apply(ctx, frame("dlg_team"), frame_view, ed):
