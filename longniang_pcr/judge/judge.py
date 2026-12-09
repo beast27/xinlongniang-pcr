@@ -848,12 +848,17 @@ class Judge:
         if any(not isinstance(r, int) for r in s.relics):
             return Choice(valid[0][0], by="默认", reason="手里的遗物有没读出编号的，没法模拟，选第一个认出来的", seconds=0.0)
         budget = self._budget("选人", t0)
-        with self._live(budget, "选人"):
-            ctx = self._ctx(s)
-            C.find_bases(ctx, budget.part(BASE_SHARE["选人"]), _stable("base", tuple(s.roster)))
-            prepared = ctx.sims
-            vals = C.unit_values(ctx, [u for _i, u in valid], budget)
-            self._check_choice_budget(ctx.sims - prepared)
+        try:
+            with self._live(budget, "选人"):
+                ctx = self._ctx(s)
+                C.find_bases(ctx, budget.part(BASE_SHARE["选人"]), _stable("base", tuple(s.roster)))
+                prepared = ctx.sims
+                vals = C.unit_values(ctx, [u for _i, u in valid], budget)
+                self._check_choice_budget(ctx.sims - prepared)
+        except _JudgeQueueTimeout as exc:      # 后台占着工作锁：按先验挑一个继续，别把整局停掉
+            return Choice(valid[0][0], by="默认", sims=0,
+                          reason=f"超时备用：{exc}；没有完成选人比较，选第一个认出来的，继续本局",
+                          seconds=round(time.time() - t0, 2))
         return self._decide(vals, [i for i, _u in valid], labels, "招人", ctx.sims, t0)
 
     def _mark_like(self, s: Any, opts: list[P.MarkOption | None], labels: list[str], what: str, limit: str) -> Choice:
@@ -866,12 +871,17 @@ class Judge:
         owned = list(getattr(self.account, "units", {}) or {})
         specs = [C.MarkSpec(o.pick, o.count, tuple(P.pool(self.gd, owned, o, s.roster)), o.describe()) for _i, o in valid]
         budget = self._budget(limit, t0)
-        with self._live(budget, limit):
-            ctx = self._ctx(s)
-            C.find_bases(ctx, budget.part(BASE_SHARE.get(limit, 0.6)), _stable("base", tuple(s.roster)))
-            prepared = ctx.sims
-            vals = C.mark_values(ctx, specs, budget)
-            self._check_choice_budget(ctx.sims - prepared)
+        try:
+            with self._live(budget, limit):
+                ctx = self._ctx(s)
+                C.find_bases(ctx, budget.part(BASE_SHARE.get(limit, 0.6)), _stable("base", tuple(s.roster)))
+                prepared = ctx.sims
+                vals = C.mark_values(ctx, specs, budget)
+                self._check_choice_budget(ctx.sims - prepared)
+        except _JudgeQueueTimeout as exc:      # 后台占着工作锁：按先验挑一个继续，别把整局停掉
+            return Choice(valid[0][0], by="默认", sims=0,
+                          reason=f"超时备用：{exc}；没有完成{what}比较，选第一个认出来的，继续本局",
+                          seconds=round(time.time() - t0, 2))
         ch = self._decide(vals, [i for i, _o in valid], labels, what, ctx.sims, t0)
         approx = sorted({o.approx for _i, o in valid if o.approx})
         if approx:
@@ -1215,11 +1225,16 @@ class Judge:
             st.cancel = True
         for mk in list(self._marks.values()):
             mk.cancel = True
-        with self._work:
-            self._final_lock = None
-            self.evs.clear()
-            self._full.clear()
-            self._marks.clear()
+        got = self._work.acquire(timeout=5.0)       # 后台可能正卡在一段不可抢占的计算里：等不到就先不清账
+        try:
+            if got:
+                self._final_lock = None
+                self.evs.clear()
+                self._full.clear()
+                self._marks.clear()
+        finally:
+            if got:
+                self._work.release()
 
     def _submit(self, jobs: list[tuple], front: bool, replace: bool = False) -> None:
         with self._queue_lock:

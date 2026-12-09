@@ -44,6 +44,7 @@ WARM_TRIES = 3                                    # 热身里召唤、变身没�
 WARM_SEED = 666
 SKILL_DONE_FRAMES = 300                           # 技能开始以后战斗又打了这么多帧（5 秒）还没记到结束：也算放出来了
 STUCK_AGAIN = "这一场上次在模拟程序里卡住了（60 秒没算完），这次不再算"
+STUCK_TTL = 600.0                                  # 卡住的场次只记这么久；过了允许重试（一次抖动不该拉黑一整局）
 WATCHED_TIMEOUT = 6 * 3600.0                      # 热身那种「边等边看」的请求：连接本身的时限（真正决定放弃的是日志很久没动静）
 WATCH_EVERY = 1.0                                 # 边等边看：每隔这么久看一眼（停止、日志、模拟程序还在不在）
 # 一局里面的模拟请求（不是热身）等久了也看模拟程序自己的日志（2026-12-06 排查包 182357：它在现下热身没用到的战斗资源、连不上日服的服务器，
@@ -274,7 +275,17 @@ class Simulator:
         self.net: NetWatch | None = None              # 最近一次热身时模拟程序下载资源的进度
         self.warm_failed = 0                          # 最近一次热身里，资源没下下来、没打成的场数
         self.warm_report: WarmReport | None = None    # 最近一次热身：召唤、变身放出来了几个，哪些没放出来
-        self._stuck_keys: set[str] = set()            # 卡住过的那几场（缓存键）：同一场再要就不发了，免得再等 60 秒
+        self._stuck_keys: dict[str, float] = {}       # 卡住过的那几场（缓存键 → 卡住的时间）：短时间内同一场不再发
+
+    def _is_stuck(self, key: str) -> bool:
+        """这场最近在模拟程序里卡住过吗（过了 STUCK_TTL 就不再算，允许重试）。"""
+        at = self._stuck_keys.get(key)
+        if at is None:
+            return False
+        if time.time() - at >= STUCK_TTL:
+            self._stuck_keys.pop(key, None)
+            return False
+        return True
 
     # ---------------------------------------------------------------- 启动和关闭
     @property
@@ -517,7 +528,7 @@ class Simulator:
                     out[i] = R.Outcome.from_dict(found[keys[i]])
         with self._lock:
             for i, o in enumerate(out):
-                if o is None and keys[i] in self._stuck_keys:
+                if o is None and self._is_stuck(keys[i]):
                     out[i] = R.Outcome(False, STUCK_AGAIN)
         todo = [i for i, o in enumerate(out) if o is None]
         self.hits += len(battles) - len(todo)
@@ -529,9 +540,9 @@ class Simulator:
             part = todo[start:start + chunk]
             with self._lock:
                 retry_part = part
-                part = [i for i in retry_part if keys[i] not in self._stuck_keys]
+                part = [i for i in retry_part if not self._is_stuck(keys[i])]
                 for i in retry_part:
-                    if keys[i] in self._stuck_keys:
+                    if self._is_stuck(keys[i]):
                         out[i] = R.Outcome(False, STUCK_AGAIN)
             if not part:
                 continue
@@ -622,7 +633,7 @@ class Simulator:
                 o = R.read(a, ids, skills=skills)
                 if not o.ok and j in stuck:
                     with self._lock:
-                        self._stuck_keys.add(keys[i])
+                        self._stuck_keys[keys[i]] = time.time()
                     o = R.Outcome(False, STUCK_AGAIN)
                     skipped += 1
                 out[i] = o
