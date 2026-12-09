@@ -23,6 +23,28 @@ def context(target):
 
 
 class TeamIdentityTest(unittest.TestCase):
+    def test_final_boss_degrades_to_the_member_lineup_instead_of_dropping_the_lap(self):
+        c = context([UID])
+        c.state.area = 5
+        c.state.fight = Fight(kind="boss")
+        c.state.roster = [1, 2, 3, 4, 5]
+        ts = TeamScreen(member_units=[1, 2, 3, 4, 5])
+        self.assertTrue(team._degrade_final(c, NS(img=object()), ts, team.EditStuck("身份对不上")))
+        self.assertEqual(c.state.fight.teams, [[1, 2, 3, 4, 5]])
+        self.assertIn("编队核对失败", c.state.fight.reason)
+        c.log.event.assert_called_with("team_degraded", reason="身份对不上", team=[1, 2, 3, 4, 5], area=5, attempt=0)
+
+    def test_degrade_needs_five_known_members_and_a_final_boss(self):
+        c = context([UID])
+        c.state.area = 5
+        c.state.fight = Fight(kind="boss")
+        c.state.roster = [1, 2, 3, 4, 5]
+        bad = TeamScreen(member_units=[1, 2, None, None, None])
+        self.assertFalse(team._degrade_final(c, NS(img=object()), bad, team.EditStuck("x")))
+        c.state.area = 4
+        full = TeamScreen(member_units=[1, 2, 3, 4, 5])
+        self.assertFalse(team._degrade_final(c, NS(img=object()), full, team.EditStuck("x")))
+
     def test_identity_conflicts_and_unknown_never_click_and_report_distinct_evidence(self):
         cases = ((UID + 1, dict(), "unit_conflict"),
                  (UID, dict(identity_ambiguous=True), "identity_unknown"))

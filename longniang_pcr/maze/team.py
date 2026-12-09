@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 
 from longniang_pcr import paths
 from longniang_pcr.judge import NormalTeamTimeout
@@ -33,7 +34,7 @@ MAX_TAB_TAPS = 30
 MAX_CLEARS = 8
 MAX_SEEK = 14               # 为了找一张卡最多翻这么多次
 CHECK_WAITS = 3             # 点了卡以后对勾要半秒左右才变：最多等这么多轮，再补点一次，还不变才停
-MAX_REOPENS = 1
+MAX_REOPENS = 2             # 编队核对失败时最多退出重进几次（第 2 次仍失败：最终首领降级开打，其余停下并留事故记录）
 SORT_TAPS = 3
 IME_TAPS = 2
 EMPTY_WAITS = 3
@@ -191,7 +192,11 @@ def on_team(ctx: Ctx, seen: Seen) -> None:
         if not final and edit is not None and edit.targets is not None and not s.fight.attempt:
             s.fight.teams, s.fight.reserve = [], []
         if ctx.services.get("team_reopens", 0) >= MAX_REOPENS:
-            halt(ctx, seen, "team_retry_exhausted", f"重新进入编组后仍未恢复：{error}。保留当前局")
+            if _degrade_final(ctx, seen, ts, error):     # 最终首领：核对不了就用成员栏现有的 5 人开打，别报废整局
+                return None
+            path = _write_incident(ctx, error)
+            halt(ctx, seen, "team_retry_exhausted",
+                 f"重新进入编组后仍未恢复：{error}。保留当前局" + (f"（事故记录：{path.name}）" if path else ""))
         ctx.services["team_reopens"] = 1
         if s.fight.kept:
             s.fight.teams, s.fight.kept = [], False
@@ -206,6 +211,49 @@ def on_team(ctx: Ctx, seen: Seen) -> None:
 
 class EditStuck(RuntimeError):
     """当前编队无法继续，可以从战斗准备重进一次。"""
+
+
+def _degrade_final(ctx: Ctx, seen: Seen, ts: TeamScreen, error: Exception) -> bool:
+    """最终首领编队核对不了时的降级：用成员栏里已经认全的 5 人直接开打。
+    失败也只是损失这一场（还能重打/撤退），比把整局丢掉便宜。"""
+    s, f = ctx.state, ctx.state.fight
+    if s.area != 5 or f is None or f.kind != "boss":
+        return False
+    members = [u for u in ts.member_units if u is not None]
+    if len(members) != 5 or len(set(members)) != 5 or not set(members) <= set(s.roster):
+        return False
+    f.teams, f.reserve, f.predicted = [list(members)], [], {}
+    f.reason = f"编队核对失败（{error}），用成员栏现有的 5 人直接开打"
+    ed = ctx.services.get("edit")
+    if ed is not None:
+        ed.phase, ed.targets, ed.queue = "done", None, []
+    ctx.log.shot(seen.img, "team_degraded", png=True)
+    ctx.log.event("team_degraded", reason=str(error), team=members, area=s.area, attempt=f.attempt)
+    ctx.log.say(f"      编队核对失败：{error}。改用成员栏里已经确认的 5 人直接开打（输了只损失这一场，不报废整局）。")
+    return True
+
+
+def _write_incident(ctx: Ctx, error: Exception) -> Path | None:
+    """把这次编队卡住的关键信息单独存一份，方便事后核对（写不进就算了，不影响停下）。"""
+    try:
+        ed = ctx.services.get("edit")
+        payload = {
+            "when": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "reason": str(error),
+            "area": ctx.state.area,
+            "battle": getattr(ctx.state.fight, "kind", None),
+            "attempt": getattr(ctx.state.fight, "attempt", None),
+            "reopens": ctx.services.get("team_reopens", 0),
+            "pool_cards": len(getattr(ed, "pool", []) or []),
+            "target_tabs": sorted((getattr(ed, "targets", None) or {}).keys()),
+            "roster": list(ctx.state.roster),
+            "borrowed": list(ctx.state.borrowed),
+        }
+        path = ctx.log.dir / "team_incident.json"
+        path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        return path
+    except (OSError, AttributeError):
+        return None
 
 
 def _reopen(ctx: Ctx, seen: Seen, ts: TeamScreen) -> None:
