@@ -205,9 +205,24 @@ def judge_time_lines(times: list[dict[str, Any]]) -> list[str]:
     return [head] + out
 
 
+def expected_borrowed(account: Account, judge: Any) -> Any:
+    """按账号数据算「这个角色在黎明界里是不是 NPC 版」：不在账号，或练度低于 NPC（规则见 `sim.request.below_npc`）。
+    视觉层不参与这个判断，它只用于模拟换练度、先验选表和统计。"""
+    from longniang_pcr.sim.request import below_npc
+
+    def borrowed(unit: int) -> bool:
+        own = account.units.get(unit)
+        if own is None:
+            return True
+        gd = getattr(judge, "gd", None)
+        npc = gd.npc.get(unit) if gd is not None else None
+        return npc is not None and below_npc(own, npc, gd.units.get(unit))
+
+    return borrowed
+
+
 def exclusion_path() -> Path:
     return profiles.current().root / "data" / "learned" / "ex_exclude.json"
-
 
 def _ex_seen() -> dict[str, Any]:
     try:
@@ -383,7 +398,7 @@ def main(argv: list[str] | None = None, soak: int = 0) -> int:
         gbook = GD.GuildBook(profile.guilds)
         shared = {"event_defaults": event.load_defaults(paths.PROJECT_ROOT / "data"), "soak": soak,
                   "soak_file": profile.root / "logs" / "soak.json", "judge_times": judge_times, "enemies": enemies,
-                  "check_sim": sim.check_live}
+                  "check_sim": sim.check_live, "expected_borrowed": expected_borrowed(account, judge)}
         if opts.equip:
             opts = ex_exclude(opts, dev, human, log, stop)
         session = Session(runner, pages, opts, cfg, judge, eyes, gbook, recovery, shared)

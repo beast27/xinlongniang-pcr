@@ -339,7 +339,7 @@ class Eyes:
             score = CD.borrow_score(self.book, norm, m.cx, m.cy) if m else None
             raw = None if score is None else score >= CD.BORROW_THR
             out.member_lent_read.append(raw)
-            out.member_lent.append(True if self.unowned(unit) else raw)
+            out.member_lent.append(raw)          # 视觉只报读到的徽标；不拿账号状态去覆盖（借来与否由账号规则单独算）
         cards = CD.list_cards(self.book, img, boss)
         used = set()
         indexed = []
@@ -347,7 +347,7 @@ class Eyes:
         selected = _selected_cards(cards, units, out)
         evidence = []
         for unit, c, in_team in zip(units, cards, selected):
-            lent = True if self.unowned(unit) else c.borrowed
+            lent = c.borrowed                    # 同上：视觉只报徽标，不掺账号判断
             if unit is not None and in_team and lent is not True and out.member_units.count(unit) == 1:
                 slot = out.member_units.index(unit)
                 if out.member_lent[slot] is True and sum(uid == unit and sel for uid, sel in zip(units, selected)) == 1:

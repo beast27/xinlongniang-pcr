@@ -643,7 +643,10 @@ def _plan(ctx: Ctx, seen: Seen, ts: TeamScreen, ed: Edit) -> None:
     if ed.boss_tab == 1:
         ctx.services["boss_roster"] = ed
     if ed.boss_tab <= 1 and ed.targets is None:
-        borrowed = sorted(set(lent) - set(own))
+        borrowed_of = ctx.services.get("expected_borrowed")
+        # 正式运行按账号规则算（不在账号 / 低于 NPC）；单测没有这个服务时退回旧的视觉判断
+        borrowed = (sorted(u for u in units if borrowed_of(u)) if borrowed_of is not None
+                    else sorted(set(lent) - set(own)))
         if _review_final_roster(ctx, seen, ts, ed, units, borrowed, unknown):
             return
         corrected = ((ed.rescan or s.roster_hands >= 0) and
