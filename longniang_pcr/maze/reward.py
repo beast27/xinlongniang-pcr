@@ -74,7 +74,8 @@ def on_recruit(ctx: Ctx, seen: Seen) -> None:
         t.choice_tries = 0
         if pick < len(cands) and cands[pick] is not None:
             unit = cands[pick]                 # 认不出来的等「角色加入」对话框再认一次
-            s.join(unit, borrowed=ctx.eyes.unowned(unit))
+            borrowed_of = ctx.services.get("expected_borrowed")
+            s.join(unit, borrowed=bool(borrowed_of(unit)) if borrowed_of is not None else False)
 
 
 def on_item(ctx: Ctx, seen: Seen) -> None:

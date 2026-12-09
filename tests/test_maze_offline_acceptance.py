@@ -292,7 +292,7 @@ class TeamOperations(unittest.TestCase):
                 ctx = Ctx(r, RunState(), RunOptions(), {}, eyes=Mock())
                 ctx.eyes.names.name.side_effect = str
                 ed = team.Edit(boss_tab, phase="apply", tabs=["fire", "water"], queue=list(old_order),
-                               selected=set(initial), borrow_known=set(tags),
+                               selected=set(initial),
                                pool=[(where, i, cid, cid) for i, (cid, where) in enumerate(tags.items())])
 
                 def change_tab(_ctx, _seen, _ed, name):
@@ -312,7 +312,7 @@ class TeamOperations(unittest.TestCase):
                 with patch.object(team, "_tap_tab", side_effect=change_tab):
                     for _ in range(12):
                         frame_view = TeamScreen(tab=tab, boss_tab=boss_tab, members=[boxes[c] for c in sorted(members)],
-                                                member_units=sorted(members), member_lent=[False] * len(members),
+                                                member_units=sorted(members) * len(members),
                                                 cards=[ListCard(c, c, c in members, False, boxes[c], 100)
                                                        for c in tags if tags[c] == tab])
                         if team._apply(ctx, frame("dlg_team"), frame_view, ed):

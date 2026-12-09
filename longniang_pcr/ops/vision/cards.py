@@ -72,7 +72,6 @@ class Card:
     role_s: float = 0.0
     attr_s: float = 0.0
     fp: np.ndarray | None = field(default=None, repr=False, compare=False)     # 头像指纹（见 fingerprint）
-    borrowed: bool | None = False        # 名单里：公会借来的角色（右上角蓝色小人 + 转圈箭头）；None = 被对勾盖着看不清
     team_number: int | None = None
 
     @property
@@ -155,30 +154,6 @@ def _card(book: PageBook, norm: np.ndarray, cx: int, cy: int, **kw) -> Card:
 
 
 ROW_GAP = 60                             # 同一列上下两张卡的属性图标至少隔这么远（行距 147）
-BORROW_BOX = (24, -60, 38, 34)           # 借来的角色右上角那个蓝色小人 + 转圈箭头（相对卡片中心的 x、y、宽、高），模板 team_borrow
-BORROW_THR = 0.6                         # 只看蓝色那几笔的形状：借来的 0.91～1.00，自己的 ≤0.06（2026-12-04 三张截图）
-
-
-def _blue(p: np.ndarray) -> np.ndarray:
-    """哪些点是那个图标的蓝色（选中时整张卡变暗，按差值看，不按亮度看）。"""
-    q = p.astype(np.int16)
-    b, g, r = q[..., 0], q[..., 1], q[..., 2]
-    return ((b > 110) & (b - r > 70) & (b - g > 40)).astype(np.float32)
-
-
-def borrow_score(book: PageBook, norm: np.ndarray, cx: int, cy: int) -> float | None:
-    """这张卡右上角像不像「借来的」那个图标（0～1）；模板没有（老的页面库）返回 None。只比蓝色那几笔的形状，不管背景。"""
-    t = book.tmpl.get("team_borrow")
-    if t is None:
-        return None
-    x, y, w, h = BORROW_BOX
-    x0, y0 = cx + x - 4, cy + y - 4
-    if x0 < 0 or y0 < 0 or x0 + w + 8 > norm.shape[1] or y0 + h + 8 > norm.shape[0]:
-        return None
-    roi, tm = _blue(norm[y0:y0 + h + 8, x0:x0 + w + 8]), _blue(t)
-    if float(roi.std()) < 1e-6:
-        return 0.0
-    return float(cv2.matchTemplate(roi, tm, cv2.TM_CCOEFF_NORMED).max())
 
 
 def icon_rows(book: PageBook, norm: np.ndarray, boss: bool) -> list[int]:
@@ -228,9 +203,7 @@ def list_cards(book: PageBook, img: np.ndarray, boss: bool | None = None) -> lis
     def make(cx: int, cy: int, level: bool = False) -> Card:
         sel = any(abs(x - (cx + 20)) <= 30 and abs(y - (cy - 48)) <= 30 for x, y in checks)
         tag = next((tag for tag in tags if abs(tag[0] - (cx - 23)) <= 30 and abs(tag[1] - (cy + 41)) <= 30), None)
-        bs = borrow_score(book, norm, cx, cy)
-        lent = True if bs is not None and bs >= BORROW_THR else (False if level and not sel and bs is not None else None)
-        return _card(book, norm, cx, cy, selected=sel, busy=tag is not None, borrowed=lent,
+        return _card(book, norm, cx, cy, selected=sel, busy=tag is not None,
                      team_number=tag[2] if tag else None)
 
     found: list[Card] = []

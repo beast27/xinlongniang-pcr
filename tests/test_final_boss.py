@@ -204,7 +204,6 @@ class TeamReplay:
         others = set(itertools.chain.from_iterable(t for i, t in enumerate(self.lineups, 1) if i != self.tab))
         return TeamScreen(tab="all", boss_tab=self.tab, one_screen=True, members=self.slot_boxes[:len(members)] +
                           [None] * (5 - len(members)), member_units=members + [None] * (5 - len(members)),
-                          member_lent=[False] * len(members) + [None] * (5 - len(members)),
                           cards=[ListCard(u, u, u in members, u in others, self.boxes[u], 100) for u in self.boxes])
 
     def tap(self, _seen, box, label, *_args, **_kwargs):

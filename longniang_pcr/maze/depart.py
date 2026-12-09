@@ -268,8 +268,10 @@ def on_join(ctx: Ctx, seen: Seen) -> None:
             ctx.r.pause(0.4)
             ctx.keep_going()
             return
+        borrowed_of = ctx.services.get("expected_borrowed")
         for row in rows:
-            s.join(row.unit, borrowed=ctx.eyes.unowned(row.unit))
+            borrowed = bool(borrowed_of(row.unit)) if borrowed_of is not None and row.unit is not None else False
+            s.join(row.unit, borrowed=borrowed)
         t.join_done = True
         got = [row.unit for row in rows if row.unit is not None]
         if got:

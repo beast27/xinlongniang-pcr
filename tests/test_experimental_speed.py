@@ -60,45 +60,6 @@ class ExperimentalSpeedTest(unittest.TestCase):
         self.assertEqual(self.state.roster, list(range(1, 7)))
         self.ctx.r.swipe.assert_not_called()
 
-    def test_selected_card_uses_member_badge_when_checkmark_covers_list_badge(self):
-        self.state.fight.teams = [[1, 6]]
-        edit = team.Edit(0, phase="scan")
-        box = (0, 0, 1, 1)
-        frame = TeamScreen(tab="fire", members=[box], member_units=[1], member_lent=[False],
-                           cards=[ListCard(1, 1, True, False, box, 0, None), ListCard(2, 6, False, False, box, 0)])
-        seen = SimpleNamespace(img=object())
-        team._target_scan(self.ctx, frame, edit)
-        self.assertTrue(team._scan(self.ctx, seen, frame, edit))
-        team._plan(self.ctx, seen, frame, edit)
-        self.assertEqual(edit.queue, [("add", 2)])
-
-    def test_wrong_borrow_marker_scans_in_place_and_preserves_an_unchanged_plan(self):
-        self.state.fight.teams = [[1]]
-        box = (0, 0, 1, 1)
-        self.ctx.eyes.team.return_value = TeamScreen(tab="fire", cards=[ListCard(1, 1, False, False, box, 0, True)])
-        with patch.object(team, "_reopen") as reopen:
-            team.on_team(self.ctx, SimpleNamespace(img=object(), page="dlg_team"))
-        reopen.assert_not_called()
-        self.assertEqual((self.state.roster_hands, self.state.fight.teams), (-1, [[1]]))
-        edit = self.ctx.services["edit"]
-        self.assertTrue(edit.rescan)
-        edit.tabs, edit.pool = ["fire"], [("fire", i, i, i) for i in self.state.roster]
-        edit.borrow_known = set(self.state.roster)
-        with patch.object(team, "decide") as decide:
-            team._plan(self.ctx, SimpleNamespace(img=object()), TeamScreen(), edit)
-        decide.assert_not_called()
-
-    def test_corrected_borrow_status_forces_the_preview_to_be_recomputed(self):
-        self.state.fight.teams, self.state.fight.reserve = [[1]], [[1], [2], [3]]
-        edit = team.Edit(0, phase="plan", tabs=["fire"], rescan=True,
-                         pool=[("fire", i, i, i) for i in self.state.roster], lent={1}, borrow_known=set(self.state.roster))
-        with patch.object(self.judge, "team", return_value=TeamAnswer([[2]])) as choose:
-            team._plan(self.ctx, SimpleNamespace(img=object()), TeamScreen(), edit)
-        choose.assert_called_once()
-        self.assertEqual(self.state.borrowed, [1])
-        self.assertEqual(self.state.fight.teams, [[2]])
-        self.assertFalse(self.state.fight.reserve)
-
     def test_route_queues_work_before_the_next_mark_and_reuses_its_job(self):
         self.state.route = Route([(1, 0), (2, 0), (3, 0)], kinds=["normal", "mark", "extreme"])
         team.pre_route(self.ctx)
