@@ -29,6 +29,7 @@ Team = tuple[int, ...]
 # 一批最多估计算 PIECE_SECONDS 秒；有时限的，这一批估计算完不能超过剩下时间的 DEADLINE_MARGIN 成，连 MIN_PIECE 场都装不下就不发了。
 PIECE_SECONDS = 1.0
 DEADLINE_MARGIN = 0.85
+PIECE_SHARE = 0.30                 # 一批最多用掉剩余预算的三成：留出重试、换候选、回包的余地（低性能档尤其重要）
 MIN_PIECE = 4
 FIRST_PIECE = 24                   # 还不知道这台电脑多快时，第一批先发这么多
 RATE_ALPHA = 0.3
@@ -42,10 +43,14 @@ def piece_size(chunk: int, boss: bool, deadline: float | None, now: float | None
         return min(chunk, FIRST_PIECE)
     size = min(chunk, max(MIN_PIECE, int(rate * PIECE_SECONDS)))
     if deadline is not None:
-        fit = int((deadline - (time.time() if now is None else now)) * rate * DEADLINE_MARGIN)
+        left = deadline - (time.time() if now is None else now)
+        if left <= 0:
+            return 0
+        fit = int(left * rate * DEADLINE_MARGIN)
         if fit < MIN_PIECE:
             return 0
-        size = min(size, fit)
+        share = int(left * rate * PIECE_SHARE)       # 一批不超过剩余预算的三成
+        size = min(size, max(MIN_PIECE, min(fit, share)))
     return size
 
 

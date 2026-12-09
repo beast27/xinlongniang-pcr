@@ -22,6 +22,14 @@ RELIC_SWAP = 6                     # 选遗物（完整方法）：候选不超�
 QUICK_UNITS = 8                    # 选人（快速判断）：只留先验差前 8 名
 SWAP_TEAMS = 8                     # 选遗物（快速判断）：每关准备至多 8 支「换过的队」
 TIE = 0.01                         # 两项差不到这么多算一样
+
+
+def _decisive(values: Sequence[float], factor: float = 2.0) -> bool:
+    """分数已经分得开：第一名领先第二名超过 factor × TIE，不用再花预算细算。"""
+    if len(values) < 2:
+        return True
+    top = sorted(values, reverse=True)
+    return top[0] - top[1] > factor * TIE
 MARK_ORDER = "base"                # 调参用：印记池里先模拟谁按 base 基准队的先验（默认）/ order 选人的先验
 UNIT_TWO_STAGE = False             # 调参用（已否决）：选人先把候选都插进主首领基准队最弱的位置打 1 场，按多打的排出前 4 个再细评
 RELIC_CLIMB = False                # 调参用（已否决）：选遗物每件各自带着爬山（单人替换），而不是大家打同一批队
@@ -173,6 +181,17 @@ def relic_values(ctx: Ctx, relics: Sequence[int], quick: Budget | None, table: d
         measure(r, [(t, t.team) for t in ctx.targets if t.team])
         if quick is not None:
             quick.charge(len(ctx.targets), time.time() - t0)
+
+    def collect() -> list[float]:
+        vals = [round(combine(ctx, {t.quest: best.get((r, t.quest), t.base) - t.base for t in ctx.targets if t.team}), 5)
+                for r in relics]
+        if table:                                          # 并列时按单件价值表排（不加进综合分）
+            vals = [v + 1e-6 * table.get(r, 0.0) for v, r in zip(vals, relics)]
+        return vals
+
+    early = collect()
+    if quick is not None and _decisive(early, 3.0):        # 第一轮就拉开了：后面的爬山/换队轮省了
+        return early
     if quick is not None and RELIC_CLIMB:                  # 每件各自带着爬山
         for r in relics:
             sit = ctx.sit.plus_relic(r)
@@ -214,12 +233,9 @@ def relic_values(ctx: Ctx, relics: Sequence[int], quick: Budget | None, table: d
             for r in relics:
                 measure(r, plan_t)
             quick.charge(len(plan_t) * len(relics), time.time() - t0)
-    out = []
-    for r in relics:
-        out.append(round(combine(ctx, {t.quest: best.get((r, t.quest), t.base) - t.base for t in ctx.targets if t.team}), 5))
-    if table:                                              # 并列时按单件价值表排（不加进综合分）
-        out = [v + 1e-6 * table.get(r, 0.0) for v, r in zip(out, relics)]
-    return out
+            if _decisive(collect(), 2.0):                  # 这一轮以后已经分得开：不再做换队轮
+                break
+    return collect()
 
 
 # ---------------------------------------------------------------- 选人 / 印记：池里每个人值多少
