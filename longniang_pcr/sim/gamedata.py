@@ -155,6 +155,9 @@ class GameData:
     lazy: dict[int, tuple[tuple[int, int], ...]] = field(default_factory=dict)
     enemy_lazy: dict[int, tuple[tuple[int, int, int], ...]] = field(default_factory=dict)
     skill_relics: tuple[int, ...] = ()
+    relic_scaling: dict[int, tuple[tuple[int, int, int], ...]] | None = None
+    unit_roles: dict[int, int] = field(default_factory=dict)
+    unit_talents: dict[int, tuple[int, ...]] = field(default_factory=dict)
 
     def fes_units(self) -> frozenset[int]:
         """公主庆典（fes）角色。有游戏自己的表就照表；旧快照没有时，用 4 个手写的限定角色 + 18 开头的（公主版、双人三人）+ 按扭蛋说明推的。"""
@@ -232,6 +235,7 @@ class GameData:
              "ex_slots": {str(k): list(v) for k, v in self.ex_slots.items()}, "ex_format": self.ex_format,
              "training_limits": self.training_limits,
              "lazy": self.lazy, "enemy_lazy": self.enemy_lazy, "skill_relics": self.skill_relics,
+             "relic_scaling": self.relic_scaling, "unit_roles": self.unit_roles, "unit_talents": self.unit_talents,
              "unit_training": {str(k): [v.rank, list(v.gear)] for k, v in self.unit_training.items()},
              "mastery_limits": {str(k): list(v) for k, v in self.mastery_limits.items()}}
         return json.dumps(d, ensure_ascii=False, separators=(",", ":"))
@@ -271,6 +275,10 @@ class GameData:
                    lazy={int(k): tuple(tuple(x) for x in v) for k, v in d.get("lazy", {}).items()},
                    enemy_lazy={int(k): tuple(tuple(x) for x in v) for k, v in d.get("enemy_lazy", {}).items()},
                    skill_relics=tuple(d.get("skill_relics", ())),
+                   relic_scaling=None if d.get("relic_scaling") is None else {
+                       int(k): tuple(tuple(effect) for effect in effects) for k, effects in d["relic_scaling"].items()},
+                   unit_roles={int(k): v for k, v in d.get("unit_roles", {}).items()},
+                   unit_talents={int(k): tuple(v) for k, v in d.get("unit_talents", {}).items()},
                    unit_training={int(k): UnitTrainingLimit(v[0], tuple(v[1])) for k, v in d.get("unit_training", {}).items()},
                    mastery_limits={int(k): tuple(v) for k, v in d.get("mastery_limits", {}).items()})
 
@@ -306,6 +314,9 @@ def read_db(db: Path, version: str) -> GameData:
         training, unit_training = _training_limits(c, units)
         mastery_limits = {r[0]: (r[1], r[2]) for r in _rows(c, "select mastery_id,max(slot_level),max(enhance_level) "
                                                           "from unit_role_mastery_level group by mastery_id")}
+        talents: dict[int, list[int]] = {}
+        for unit, talent in _rows(c, "select unit_id, talent_id from unit_talent"):
+            talents.setdefault(unit, []).append(talent)
         return GameData(version=str(version), quests=quests, relics=_relics(c), marks=_marks(c),
                         mark_thresholds=_mark_thresholds(c),
                         guilds=_guilds(c), units=units, enhance_nodes=_nodes(c), npc=_npc(c), story_links=_story_links(c),
@@ -313,7 +324,9 @@ def read_db(db: Path, version: str) -> GameData:
                         talent_bonus=_talent_bonus(c), master_bonus=_master_bonus(c), ex_items=_ex_items(c), ex_slots=_ex_slots(c),
                         ex_format=EX_FORMAT, festival=_festival(c, units), fes=_fes(c), training_limits=training,
                         unit_training=unit_training, mastery_limits=mastery_limits,
-                        lazy=lazy, enemy_lazy=enemy_lazy, skill_relics=_skill_relics(c))
+                        lazy=lazy, enemy_lazy=enemy_lazy, skill_relics=_skill_relics(c), relic_scaling=_relic_scaling(c),
+                        unit_roles=dict(_rows(c, "select unit_id, unit_role_id from unit_role_data")),
+                        unit_talents={u: tuple(ids) for u, ids in talents.items()})
     finally:
         c.close()
 
@@ -358,6 +371,17 @@ def _relics(c: sqlite3.Connection) -> dict[int, Relic]:
     return {r["relic_id"]: Relic(r["relic_id"], r["name"], r["rarity"], r["relic_mark_id"], r["relic_mark_count"],
                                  r["price"], _text(r["effect_description"]))
             for r in _rows(c, "select * from labyrinth_relic")}
+
+
+def _relic_scaling(c: sqlite3.Connection) -> dict[int, tuple[tuple[int, int, int], ...]] | None:
+    effects = {r[0]: (r[1], r[2], r[3]) for r in _rows(c, "select effect_id,effect_value_2,effect_value_3,effect_value_4 "
+               "from labyrinth_relic_effect where effect_type=14 and effect_value_2<>0 and effect_value_3<>0")}
+    groups = {r[0]: tuple(effects[i] for i in tuple(r)[1:] if i in effects) for r in
+              _rows(c, "select effect_group_id,effect_id_1,effect_id_2,effect_id_3,effect_id_4,effect_id_5 "
+                       "from labyrinth_relic_effect_group")}
+    if not groups:
+        return None
+    return {r[0]: groups[r[1]] for r in _rows(c, "select relic_id,effect_group_id from labyrinth_relic") if r[1] in groups}
 
 
 def _marks(c: sqlite3.Connection) -> dict[int, str]:

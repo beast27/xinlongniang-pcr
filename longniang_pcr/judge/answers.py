@@ -21,6 +21,7 @@ class TeamAnswer:
     spare: int = 0                               # teams 里最后这么多队是保险队（方案本身没用到，真打没打死时接着上）
     method: str = "快速判断"                      # 快速判断 / 正常判断（战斗时在后台算完的）/ 正常判断（还没算完，目前最好的）
     defer_third: bool = False                    # 五个种子都支持两队内击杀，第三队可留到重打
+    reserve: list[list[int]] = field(default_factory=list)  # 最终首领重打的候选，须按当时局面复核
 
 
 @dataclass

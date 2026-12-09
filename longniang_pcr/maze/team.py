@@ -11,6 +11,7 @@ import time
 from dataclasses import dataclass, field
 
 from longniang_pcr import paths
+from longniang_pcr.judge import NormalTeamTimeout
 from longniang_pcr.ops.layout import BOX, IME_OK, LIST_DRAG, LIST_STEP, LIST_TOP, ROW_STEP
 from longniang_pcr.ops.runner import Halt, Seen
 from longniang_pcr.ops.stop import Stopped
@@ -54,6 +55,7 @@ class Edit:
     queue: list[tuple[str, int]] = field(default_factory=list)   # 还要点的：("add" / "drop", cid)
     pending: tuple[str, int] | None = None       # 刚点了一下，等对勾变
     pending_members: int = 0
+    pending_source: str = "list"
     retapped: bool = False
     tries: int = 0
     tab_taps: int = 0
@@ -72,8 +74,14 @@ class Edit:
     keep_looks: int = 0
     targets: dict[str, set[int]] | None = None   # 已有名单时，只找计划上阵和当前在场的角色
     borrow_known: set[int] = field(default_factory=set)
+    own_confirmed: set[int] = field(default_factory=set)
     rescan: bool = False                         # 定向找人没认全，在当前编队页重新核对名单
     views_key: tuple[int, bool] | None = None      # 人工操作次数、当前排序状态
+    identity_wait: tuple | None = None
+    identity_reads: int = 0
+    target_rechecks: set[str] = field(default_factory=set)
+    roster_review: list[str] | None = None
+    roster_reviewed: bool = False
 
 
 def _edit(ctx: Ctx, boss_tab: int) -> tuple[Edit, bool]:
@@ -106,6 +114,7 @@ def reset(ctx: Ctx, *, preserve_reopens: bool = False) -> None:
     ctx.services.pop("boss_roster", None)
     ctx.services.pop("team_reopen", None)
     ctx.services.pop("team_advance", None)
+    ctx.services.pop("final_clear", None)
     if not preserve_reopens:
         ctx.services.pop("team_reopens", None)
 
@@ -134,10 +143,15 @@ def on_team(ctx: Ctx, seen: Seen) -> None:
     if "team_reopen" in ctx.services:
         return _reopen(ctx, seen, ts)
     try:
+        final = s.area == 5 and s.fight.kind == "boss"
+        if final and not _clear_final_back_teams(ctx, seen, ts):
+            return None
         advancing = ctx.services.get("team_advance")
         if advancing is not None:
             tab, at, _tries = advancing
             if ts.boss_tab != tab:
+                if final and ts.boss_tab != tab + 1:
+                    raise EditStuck("最终首领编组未切换到预期队伍")
                 ctx.services.pop("team_advance", None)
             elif time.monotonic() - at < TAB_SETTLE:
                 ctx.r.pause(0.35)
@@ -156,11 +170,13 @@ def on_team(ctx: Ctx, seen: Seen) -> None:
         ed.views_key = views_key
         if not ed.keep_checked and not _check_keep(ctx, ts, ed):
             return None
-        if (ctx.opts.experimental_speed and ed.phase == "scan" and ed.tabs is None
+        if ((ctx.opts.experimental_speed or final) and ed.phase == "scan" and ed.tabs is None
                 and not ed.keep_scan and not ed.rescan and not ctx.services.get("team_reopens")):
             _target_scan(ctx, ts, ed)
         n_teams = _teams_wanted(ctx)
         fill = ts.boss_tab == 0 or n_teams is None or ts.boss_tab <= n_teams
+        if final and not fill:
+            return _finish(ctx, seen, ts, ed, False)
         if ed.phase == "clear" and not _clear_members(ctx, seen, ts, ed, fill):
             return None
         if ed.phase == "scan" and not _scan(ctx, seen, ts, ed):
@@ -170,10 +186,12 @@ def on_team(ctx: Ctx, seen: Seen) -> None:
         if ed.phase == "apply" and not _apply(ctx, seen, ts, ed):
             return None
         _finish(ctx, seen, ts, ed, fill)
+    except NormalTeamTimeout as error:
+        halt(ctx, seen, "team_sim_timeout", str(error))
     except EditStuck as error:
         s.roster_hands = -1
         edit = ctx.services.get("edit")
-        if edit is not None and edit.targets is not None and not s.fight.attempt:
+        if not final and edit is not None and edit.targets is not None and not s.fight.attempt:
             s.fight.teams, s.fight.reserve = [], []
         if ctx.services.get("team_reopens", 0) >= MAX_REOPENS:
             halt(ctx, seen, "team_retry_exhausted", f"重新进入编组后仍未恢复：{error}。保留当前局")
@@ -238,6 +256,77 @@ def on_sort(ctx: Ctx, seen: Seen) -> None:
 
 
 # ---------------------------------------------------------------- 清空成员栏、看名单
+@dataclass
+class _FinalClear:
+    hands: int
+    current: int = 1
+    dest: int | None = None
+    back: bool = False
+    done: bool = False
+    waits: int = 0
+    last_view: tuple | None = None
+    empty: set[int] = field(default_factory=set)
+    verified: set[int] = field(default_factory=set)
+    verify_view: tuple | None = None
+    verify_waits: int = 0
+    clears: dict[int, int] = field(default_factory=dict)
+    pending: tuple | None = None
+
+
+def _clear_final_back_teams(ctx: Ctx, seen: Seen, ts: TeamScreen) -> bool:
+    """在读名单以前，按 1→2→3→2→1 核对并清空后两队。"""
+    flow = ctx.services.get("final_clear")
+    if flow is None:
+        flow = ctx.services["final_clear"] = _FinalClear(_hands(ctx))
+    if flow.hands != _hands(ctx):
+        raise EditStuck("手动操作改变了最终首领编组，重新核对")
+    if flow.done:
+        return True
+    snapshot = (ts.boss_tab, tuple(ts.members), tuple(ts.member_units))
+    expected = flow.dest if flow.dest is not None else flow.current
+    if (ts.boss_tab != expected or len(ts.members) != 5 or ts.tab is None
+            or flow.last_view != snapshot or snapshot == flow.pending):
+        flow.last_view = snapshot
+        flow.waits += 1
+        if flow.waits > WIPE_WAITS:
+            raise EditStuck("最终首领队伍页签或成员栏未稳定")
+        ctx.r.pause(0.45)
+        return False
+    flow.current, flow.dest, flow.waits, flow.pending = ts.boss_tab, None, 0, None
+    flow.last_view = None
+    tab = flow.current
+    if tab > 1:
+        there = [i for i, box in enumerate(ts.members) if box is not None]
+        if there:
+            if flow.back:
+                raise EditStuck(f"队伍 {tab} 清空后又出现成员")
+            slot = there[-1]
+            flow.clears[tab] = flow.clears.get(tab, 0) + 1
+            if flow.clears[tab] > MAX_CLEARS:
+                raise EditStuck(f"队伍 {tab} 无法清空")
+            if ctx.r.tap(seen, ts.members[slot], f"最终首领：清空队伍 {tab} 的成员槽 {slot + 1}", card=True) != "changed":
+                flow.pending = snapshot
+            ctx.r.pause(BEAT)
+            return False
+        flow.empty.add(tab)
+    if flow.back and tab == 1:
+        if flow.empty != {2, 3}:
+            raise EditStuck("最终首领后两队未经清空核对")
+        flow.done = True
+        ctx.services.pop("edit", None)
+        ctx.services.pop("boss_roster", None)
+        ctx.services["wiped"] = True
+        ctx.log.event("final_team_clear", cleared=flow.clears, empty=sorted(flow.empty))
+        return True    # _edit 会重置视觉卡片编号并重读当前帧。
+    flow.back = flow.back or tab == 3
+    dest = tab - 1 if flow.back else tab + 1
+    button = BOX["team.cancel" if flow.back else "team.start"]
+    if ctx.r.tap(seen, button, f"队伍{dest}（最终首领：核对后两队）") != "changed":
+        flow.dest = dest
+    ctx.r.pause(BEAT + 0.3)
+    return False
+
+
 def _wipe(ctx: Ctx, seen: Seen, ts: TeamScreen, w: dict) -> None:
     """首领战：把 origin 后面的队伍一队一队清空（往后翻用右下角的「队伍 N」，清完用它左边那个「队伍 N-1」翻回来），
     回到 origin 那一队以后从头编。只在队伍页签 2、3 上点左边那个按钮——队伍 1 上同一个位置是「取消」。"""
@@ -330,7 +419,9 @@ def _target_scan(ctx: Ctx, ts: TeamScreen, ed: Edit) -> None:
     talents = {u: getattr(units.get(u), "talent", 0) for u in s.roster}
     if any(not 1 <= talent <= len(ATTR_TABS) for talent in talents.values()):
         return
-    if not f.teams and not decide(ctx):
+    if not f.teams and not decide(ctx, screen=ts):
+        if f.kind == "boss" and s.area == 5:
+            raise Halt(f.reason or "最终首领队数未经复核，保留当前局")
         return
     wanted = {u for lineup in f.teams for u in lineup}
     if not wanted <= talents.keys():
@@ -363,32 +454,24 @@ def _scan(ctx: Ctx, seen: Seen, ts: TeamScreen, ed: Edit) -> bool:
             _tap_tab(ctx, seen, ed, "all")
             return False
         ed.tabs = ["all"] if ts.one_screen and not ed.rescan else list(ATTR_TABS)
-    if ed.ti >= len(ed.tabs):
+    scan_tabs = ed.roster_review if ed.roster_review is not None else ed.tabs
+    if ed.ti >= len(scan_tabs):
         ed.phase = "plan"
         return True
-    want = ed.tabs[ed.ti]
+    want = scan_tabs[ed.ti]
     if ts.tab != want:
         _tap_tab(ctx, seen, ed, want)
         return False
     known = {cid for tab, _k, cid, _u in ed.pool if tab == want}
-    ed.lent |= {c.cid for c in ts.cards if c.borrowed}
-    if ed.targets is not None or ed.rescan:
-        # 名单上的对勾会盖住借用标记。用同名且唯一的上阵成员核对这张已选卡。
-        member_lent = {u: lent for u, lent in zip(ts.member_units, ts.member_lent)
-                       if u is not None and lent is not None and ts.member_units.count(u) == 1}
-        for card in ts.cards:
-            lent = card.borrowed
-            if lent is None and card.selected and not card.busy:
-                lent = member_lent.get(card.unit)
-            if lent is not None:
-                ed.borrow_known.add(card.cid)
-                if lent:
-                    ed.lent.add(card.cid)
+    if not _observe_lending(ctx, seen, ts, ed, ts.cards):
+        return False
+    ed.identity_wait, ed.identity_reads = None, 0
     fresh = [c for c in ts.cards if c.cid not in known]
+    observed = {c.cid: c.unit for c in ts.cards if c.unit is not None}
+    ed.pool = [(tab, k, cid, observed.get(cid) if u is None else u) for tab, k, cid, u in ed.pool]
     for j, c in enumerate(fresh):
         ed.pool.append((want, len(known) + j, c.cid, c.unit))
-    ed.selected.update(c.cid for c in ts.cards if c.selected)
-    ed.busy.update(c.cid for c in ts.cards if c.busy)
+    _observe_selection(ed, ts.cards)
     # 一个页签里的人要全部看到：看得见的最下面一行是满的，后面就可能还有，往下翻；翻了以后一张新面孔都没有才算到底
     missing = set()
     if ed.targets is not None:
@@ -402,6 +485,12 @@ def _scan(ctx: Ctx, seen: Seen, ts: TeamScreen, ed: Edit) -> bool:
             return False
         ed.full_tabs.add(want)
     if missing:
+        if _final_first_page(ctx, ed) and want not in ed.target_rechecks:
+            ed.target_rechecks.add(want)
+            _forget_tab(ed, want)
+            ctx.log.event("team_roster_rescan", tab=want, missing=sorted(missing), in_place=True, targeted=True)
+            _tap_tab(ctx, seen, ed, "all" if want != "all" else ATTR_TABS[0])
+            return False
         ctx.log.event("team_roster_rescan", tab=want, missing=sorted(missing), in_place=True)
         ctx.log.say("      定向找人未认全，留在编队画面核对完整名单。")
         ctx.state.roster_hands = -1
@@ -409,10 +498,83 @@ def _scan(ctx: Ctx, seen: Seen, ts: TeamScreen, ed: Edit) -> bool:
         ctx.services["edit"] = Edit(ed.boss_tab, phase="scan", rescan=True, keep_checked=True)
         return False
     ed.ti += 1
-    if ed.ti < len(ed.tabs):
-        _tap_tab(ctx, seen, ed, ed.tabs[ed.ti])
+    if ed.ti < len(scan_tabs):
+        _tap_tab(ctx, seen, ed, scan_tabs[ed.ti])
         return False
     ed.phase = "plan"
+    return True
+
+
+def _forget_tab(ed: Edit, tab: str) -> None:
+    removed = {cid for where, _k, cid, _u in ed.pool if where == tab}
+    ed.pool = [row for row in ed.pool if row[0] != tab]
+    removed.difference_update(cid for _tab, _k, cid, _u in ed.pool)
+    ed.selected.difference_update(removed)
+    ed.busy.difference_update(removed)
+    ed.full_tabs.discard(tab)
+
+
+def _observe_selection(ed: Edit, cards: list[ListCard]) -> None:
+    visible = {c.cid for c in cards}
+    ed.selected.difference_update(visible)
+    ed.busy.difference_update(visible)
+    ed.selected.update(c.cid for c in cards if c.selected)
+    ed.busy.update(c.cid for c in cards if c.busy)
+
+
+def _final_first_page(ctx: Ctx, ed: Edit) -> bool:
+    return ed.boss_tab == 1 and ctx.state.area == 5 and ctx.state.fight.kind == "boss"
+
+
+def _review_final_roster(ctx: Ctx, seen: Seen, ts: TeamScreen, ed: Edit, units: dict[int, int],
+                         borrowed: list[int], unknown: int) -> bool:
+    """完整证据到手前，名单和当前战斗方案都留在原处。"""
+    s = ctx.state
+    if not _final_first_page(ctx, ed) or not (s.roster or s.fight.teams):
+        return False
+    confirmed = {(u, _known_lent(ed, cid)) for _tab, _k, cid, u in ed.pool
+                 if u is not None and _known_lent(ed, cid) is not None}
+    missing = set(s.roster) - units.keys()
+    incomplete = (bool(unknown or ed.full_tabs)
+                  or (s.hud.chars not in (len(units), len(confirmed)) if s.hud.chars is not None else bool(missing)))
+    seemingly_own = set(s.borrowed).intersection(units).difference(borrowed)
+    weak_own = {u for u in seemingly_own if units[u] not in ed.own_confirmed}
+    f = s.fight
+    if ed.roster_reviewed and not incomplete and weak_own and f.teams:
+        chosen = {u for lineup in f.teams for u in lineup}
+        if (not weak_own & chosen and not missing and len(s.roster) == len(units) and s.unknown_joins == unknown
+                and set(borrowed) | weak_own == set(s.borrowed)
+                and (f.plan_roster is None or set(f.plan_roster) == units.keys())
+                and (f.plan_borrowed is None or not ((set(f.plan_borrowed) ^ set(s.borrowed)) & chosen))):
+            borrowed[:] = sorted(set(borrowed) | weak_own)
+            ctx.log.event("team_roster_review", result="retained_borrowed", units=sorted(weak_own))
+            weak_own.clear()
+    if not incomplete and not weak_own:
+        if ed.roster_reviewed:
+            ctx.log.event("team_roster_review", result="confirmed", previous=len(s.roster), observed=len(units),
+                          added=sorted(units.keys() - set(s.roster)), missing=sorted(set(s.roster) - units.keys()),
+                          borrowed_changed=sorted(set(s.borrowed) ^ set(borrowed)))
+        return False
+
+    diff = missing | (units.keys() - set(s.roster)) | (set(s.borrowed) ^ set(borrowed))
+    gd_units = getattr(getattr(ctx.judge, "gd", None), "units", {})
+    tabs = set(ed.full_tabs)
+    for unit in diff:
+        talent = getattr(gd_units.get(unit), "talent", 0)
+        if 1 <= talent <= len(ATTR_TABS):
+            tabs.add(ATTR_TABS[talent - 1])
+    tabs.update(tab for tab, _k, cid, u in ed.pool if u is None or _known_lent(ed, cid) is None)
+    review = [tab for tab in ed.tabs if tab in tabs or tab == "all"]
+    ctx.log.event("team_roster_review", result="unresolved" if ed.roster_reviewed else "review",
+                  previous=len(s.roster), observed=len(units), unknown=unknown, missing=sorted(missing),
+                  lending_unconfirmed=sorted(weak_own), tabs=review)
+    if ed.roster_reviewed or not review:
+        halt(ctx, seen, "final_roster_unresolved", "最终首领名单仍有未核对项，保留本局名单和已验证方案")
+    for tab in review:
+        _forget_tab(ed, tab)
+    ed.roster_review, ed.roster_reviewed = review, True
+    ed.ti, ed.phase = 0, "scan"
+    _tap_tab(ctx, seen, ed, (ATTR_TABS[0] if ts.tab == "all" else "all") if ts.tab == review[0] else review[0])
     return True
 
 
@@ -462,22 +624,42 @@ def _keep_lineup(ctx: Ctx, ed: Edit, units: list[int], source: str) -> None:
 def _plan(ctx: Ctx, seen: Seen, ts: TeamScreen, ed: Edit) -> None:
     """名单看全了：记下这一局现在有哪些人，问判断模块派谁（一场战斗的一次尝试只问一次），排出要点哪些卡。"""
     s, f = ctx.state, ctx.state.fight
+    known = {cid: u for _tab, _k, cid, u in ed.pool}
+    visible = [c for c in ts.cards if c.cid in known and c.unit == known[c.cid]]
+    if not _observe_lending(ctx, seen, ts, ed, visible):
+        return
+    if ed.boss_tab:
+        _observe_selection(ed, visible)
     # 同一个角色一张自己的、一张借来的（头像一样）：用自己的那张（练度照账号），借来的那张不点
     lent = {u: cid for _tab, _k, cid, u in ed.pool if u is not None and cid in ed.lent}
-    own = {u: cid for _tab, _k, cid, u in ed.pool if u is not None and cid not in ed.lent}
+    own = {u: cid for _tab, _k, cid, u in ed.pool if u is not None and _known_lent(ed, cid) is False}
     units = {**lent, **own}
-    unknown = sum(1 for _tab, _k, _cid, u in ed.pool if u is None)
+    unknown = sum(1 for _tab, _k, cid, u in ed.pool if u is None or _known_lent(ed, cid) is None)
+    uncertain = next((u for u in ts.member_units if u is not None and u not in units), None)
+    if not ed.boss_tab and uncertain is not None:
+        card = next((card for card in ts.cards if card.unit == uncertain and card.selected), None)
+        _identity_issue(ctx, seen, ts, ed, "plan", card.cid if card else None, uncertain, card, "identity_unknown", "member")
+        return
     if ed.boss_tab == 1:
         ctx.services["boss_roster"] = ed
     if ed.boss_tab <= 1 and ed.targets is None:
         borrowed = sorted(set(lent) - set(own))
-        corrected = ed.rescan and (set(s.roster) != set(units) or set(s.borrowed) != set(borrowed)
-                                   or s.unknown_joins != unknown)
+        if _review_final_roster(ctx, seen, ts, ed, units, borrowed, unknown):
+            return
+        corrected = ((ed.rescan or s.roster_hands >= 0) and
+                     (set(s.borrowed) != set(borrowed) or ed.rescan and (set(s.roster) != set(units) or s.unknown_joins != unknown)))
+        if f.teams and f.plan_borrowed is not None:
+            changed = set(f.plan_borrowed) ^ set(borrowed)
+            corrected |= any(changed.intersection(t) for t in f.teams)
+        if f.teams and ed.boss_tab == 1 and s.area == 5 and f.plan_roster is not None:
+            corrected |= set(f.plan_roster) != units.keys()
         s.roster, s.unknown_joins = sorted(units), unknown
         s.borrowed = borrowed
         s.roster_hands = _hands(ctx) if not unknown and not ed.full_tabs else -1
         if corrected or any(u not in units for lineup in f.teams for u in lineup):
-            f.teams, f.reserve = [], []
+            f.teams = []
+            if not (f.kind == "boss" and s.area == 5 and f.attempt):
+                f.reserve = []
     if ed.keep_scan and not f.teams:
         ed.keep_scan = False
         by_card = {cid: uid for _tab, _k, cid, uid in ed.pool if uid is not None}
@@ -492,8 +674,9 @@ def _plan(ctx: Ctx, seen: Seen, ts: TeamScreen, ed: Edit) -> None:
     if not f.teams:
         if not s.roster:
             raise EditStuck("未能读出编组名单")
-        if not decide(ctx, ed.full_tabs):
-            halt(ctx, seen, "team_no_answer", "判断模块没有给出能上场的队，停下")
+        if not decide(ctx, ed.full_tabs, screen=ts):
+            reason = f.reason if f.kind == "boss" and s.area == 5 else ""
+            halt(ctx, seen, "team_no_answer", reason or "判断模块没有给出能上场的队，停下")
     if ed.boss_tab and ed.boss_tab > len(f.teams):
         ed.phase = "clear" if any(ts.members) else "done"
         return
@@ -504,12 +687,20 @@ def _plan(ctx: Ctx, seen: Seen, ts: TeamScreen, ed: Edit) -> None:
     want = {units[u] for u in team if u in units}
     lost = [u for u in team if u not in units]
     observed = set()
-    for uid, borrowed in zip(ts.member_units, ts.member_lent):
-        candidates = [cid for _tab, _k, cid, unit in ed.pool if unit is not None and unit == uid]
-        if len(candidates) > 1 and borrowed is not None:
-            candidates = [cid for cid in candidates if (cid in ed.lent) == borrowed]
+    unresolved = []
+    for box, uid, borrowed in zip(ts.members, ts.member_units, ts.member_lent):
+        if box is None:
+            continue
+        candidates = {cid for _tab, _k, cid, unit in ed.pool if uid is not None and unit == uid and cid not in ed.busy}
+        if borrowed is not None:
+            candidates = {cid for cid in candidates if _known_lent(ed, cid) == borrowed}
+        else:
+            candidates = {cid for cid in candidates if cid in ed.selected and _known_lent(ed, cid) is not None}
+        candidates = candidates & ed.selected or candidates
         if len(candidates) == 1:
-            observed.add(candidates[0])
+            observed.update(candidates)
+        else:
+            unresolved.append(uid)
     members = sum(m is not None for m in ts.members)
     if members == len(observed):
         ed.selected = observed
@@ -539,10 +730,16 @@ def _plan(ctx: Ctx, seen: Seen, ts: TeamScreen, ed: Edit) -> None:
             raise EditStuck(f"{who} 仍被其他队伍占用")
     if lost:
         raise EditStuck(f"名单中未确认 {names(ctx, lost)}")
-    if members != len(ed.selected):             # 成员栏读不全时，从空阵容开始
+    if members != len(ed.selected):
+        if _final_first_page(ctx, ed):
+            uid = next((u for u in unresolved if u is not None), None)
+            cid = next((cid for _t, _k, cid, u in ed.pool if uid is not None and u == uid and cid not in ed.busy), None)
+            _identity_issue(ctx, seen, ts, ed, "plan", cid, uid, _visible(ts, cid), "identity_unknown", "member")
+            return
         ed.phase = "clear"
         ed.selected.clear()
         return
+    ed.identity_wait, ed.identity_reads = None, 0
     order = {cid: (ed.tabs.index(tab), k) for tab, k, cid, _u in ed.pool}
     by_place = lambda cid: order[cid]            # noqa: E731  同一个页签、同一屏里的放一起点，少翻
     ed.queue = [("drop", c) for c in sorted(ed.selected - want, key=by_place)] + [("add", c) for c in sorted(want - ed.selected, key=by_place)]
@@ -610,7 +807,24 @@ def is_single(ctx: Ctx) -> bool:
     return f.kind == "boss" and s.area <= 3 and ctx.opts.boss3
 
 
-def decide(ctx: Ctx, full_tabs: set[str] | None = None) -> bool:
+def _current_team(s, screen: TeamScreen | None) -> tuple[int, ...] | None:
+    if screen is None or screen.boss_tab or sum(box is not None for box in screen.members) != 5:
+        return None
+    members = tuple(u for u in screen.member_units if u is not None)
+    if len(set(members)) != 5 or not set(members) <= set(s.roster) or len(screen.member_lent) != len(screen.member_units):
+        return None
+    for u, lent in zip(screen.member_units, screen.member_lent):
+        if u is None:
+            continue
+        if lent is None:
+            selected = [card for card in screen.cards if card.unit == u and card.selected and not card.busy]
+            lent = _card_lent(screen, selected[0]) if len(selected) == 1 else None
+        if lent is not (u in s.borrowed):
+            return None
+    return members
+
+
+def decide(ctx: Ctx, full_tabs: set[str] | None = None, *, screen: TeamScreen | None = None) -> bool:
     """问判断模块这一场（这一次打）派谁，记到这一场上。返回 False = 判断模块给不出队（输过的都排除以后凑不出别的了）。"""
     s, f = ctx.state, ctx.state.fight
     forced = _forced_teams(ctx)
@@ -621,15 +835,19 @@ def decide(ctx: Ctx, full_tabs: set[str] | None = None) -> bool:
                     + "；".join(f"第 {i + 1} 队 {names(ctx, t)}" for i, t in enumerate(forced)))
         ctx.log.event("team_plan", battle=f.kind, enemy=f.enemy, quest=f.quest, attempt=f.attempt, teams=f.teams, predicted={}, forced=True)
         return True
-    ans = ctx.judge.team(s, single=is_single(ctx))
+    current = _current_team(s, screen) if f.kind == "normal" else None
+    kwargs = {"current": current} if current else {}
+    ans = ctx.judge.team(s, single=is_single(ctx), **kwargs)
     if not ans.teams:
+        f.reason = ans.reason
         ctx.log.say(f"      判断模块给不出能上场的队：{ans.reason or '没有说理由'}")
         ctx.log.event("team_plan", battle=f.kind, enemy=f.enemy, quest=f.quest, attempt=f.attempt, teams=[], lost=f.lost, reason=ans.reason)
         return False
     f.teams, f.predicted, f.sims, f.reason = [list(t) for t in ans.teams], dict(ans.predicted), ans.sims, ans.reason
+    f.plan_roster, f.plan_borrowed = tuple(s.roster), tuple(s.borrowed)
     deferred = (ctx.opts.experimental_speed and f.kind == "boss" and f.attempt == 0 and not is_single(ctx)
                 and ans.defer_third and int(ctx.cfg.get("maze", {}).get("defeat_retries", 0)) > 0)
-    f.reserve = f.teams if deferred else []
+    f.reserve = [list(t) for t in ans.reserve] if s.area == 5 and f.kind == "boss" else f.teams if deferred else []
     if deferred:
         f.teams = f.teams[:2]
         f.reason += "；首战编两队，第三队留到重新挑战"
@@ -654,7 +872,7 @@ def decide(ctx: Ctx, full_tabs: set[str] | None = None) -> bool:
         ctx.log.say(f"      注意：「{'、'.join(TAB_CN[t] for t in sorted(full_tabs))}」页签翻了 {MAX_LIST_SCROLL} 屏还没到底，后面可能还有没看到的角色。")
     ctx.log.event("team_plan", battle=f.kind, enemy=f.enemy, quest=f.quest, attempt=f.attempt, teams=f.teams, predicted=f.predicted,
                   sims=ans.sims, generic=ans.generic, roster=len(s.roster), borrowed=lent, unknown=unknown, lost=f.lost, seconds=ans.seconds, spare=spare,
-                  method=ans.method, limit=limit, over=over, deferred_third=deferred)
+                  method=ans.method, limit=limit, over=over, deferred_third=deferred, reserve=f.reserve)
     return True
 
 
@@ -673,7 +891,7 @@ def _think_limit(ctx: Ctx, kind: str | None) -> float | None:
 
 
 # ---------------------------------------------------------------- 点卡
-def _visible(ts: TeamScreen, cid: int) -> ListCard | None:
+def _visible(ts: TeamScreen, cid: int | None) -> ListCard | None:
     return next((c for c in ts.cards if c.cid == cid), None)
 
 
@@ -713,6 +931,105 @@ def _member_box(ts: TeamScreen, unit: int | None):
     return ts.members[ts.member_units.index(unit)]
 
 
+def _known_lent(ed: Edit, cid: int) -> bool | None:
+    return True if cid in ed.lent else False if cid in ed.borrow_known else None
+
+
+def _selected_member_lent(ts: TeamScreen, card: ListCard) -> bool | None:
+    def selected(c: ListCard) -> bool:
+        return c.unit == card.unit and c.selected and not c.busy and not c.team_unresolved and not c.identity_ambiguous
+
+    if (card.unit is not None and selected(card) and ts.member_units.count(card.unit) == 1
+            and sum(selected(c) for c in ts.cards) == 1):
+        return ts.member_lent[ts.member_units.index(card.unit)]
+    return None
+
+
+def _card_lent(ts: TeamScreen, card: ListCard) -> bool | None:
+    if card.identity_ambiguous:
+        return None
+    return card.borrowed if card.borrowed is not None else _selected_member_lent(ts, card)
+
+
+def _observe_lending(ctx: Ctx, seen: Seen, ts: TeamScreen, ed: Edit, cards) -> bool:
+    for card in cards:
+        lent = _card_lent(ts, card)
+        previous = _known_lent(ed, card.cid)
+        if lent is None:
+            continue
+        if previous is not None and previous != lent:
+            _identity_issue(ctx, seen, ts, ed, ed.phase, card.cid, card.unit, card, "borrow_conflict", "list")
+            return False
+        ed.borrow_known.add(card.cid)
+        if lent:
+            ed.lent.add(card.cid)
+        elif card.unit is not None and _final_first_page(ctx, ed):
+            two_cards = any(c.unit == card.unit and c.cid != card.cid and c.borrowed is True for c in ts.cards)
+            if two_cards or _selected_member_lent(ts, card) is False:
+                ed.own_confirmed.add(card.cid)
+    return True
+
+
+def _identity_issue(ctx: Ctx, seen: Seen, ts: TeamScreen, ed: Edit, act: str, cid: int | None, unit: int | None,
+                    card: ListCard | None, reason: str, source: str) -> None:
+    key = act, cid
+    if key != ed.identity_wait:
+        ed.identity_wait, ed.identity_reads = key, 0
+    ed.identity_reads += 1
+    exhausted = ed.identity_reads > CHECK_WAITS
+    tab = next((tab for tab, _k, c, _u in ed.pool if c == cid), None)
+    seek_tab = (ed.boss_tab and ed.identity_reads == 1 and act in ("add", "drop", "plan")
+                and reason == "identity_unknown" and tab is not None and tab != ts.tab)
+    if ed.identity_reads == 1 or exhausted:
+        shot = ctx.log.shot(seen.img, "team_identity_conflict", png=True)
+        previous = getattr(ctx.r, "last_action_shot", None)
+        ctx.log.event(
+            "team_identity_conflict", failure=reason, area=ctx.state.area, col=ctx.state.col,
+            battle=getattr(ctx.state.fight, "kind", None),
+            team_tab=ts.boss_tab, attribute_tab=ts.tab,
+            scan="targeted" if ed.targets is not None else "rescan" if ed.rescan else "full",
+            retries=ctx.services.get("team_reopens", 0), reads=ed.identity_reads,
+            next_action=("halt" if ctx.services.get("team_reopens") else "reopen") if exhausted
+            else "verify_attribute_tab" if seek_tab else "wait_and_verify",
+            action=act, source=source, cid=cid, expected_unit=unit, expected_borrowed=_known_lent(ed, cid),
+            list_card=None if card is None else dict(unit=card.unit, borrowed=card.borrowed, box=card.tap_box,
+                                                     unit_read=card.unit_read, borrowed_read=card.borrowed_read,
+                                                     selected=card.selected, busy=card.busy, ambiguous=card.identity_ambiguous,
+                                                     team_number=card.team_number, team_unresolved=card.team_unresolved),
+            members=[dict(box=box, unit=u, borrowed=lent, badge_read=raw) for box, u, lent, raw in
+                     zip(ts.members, ts.member_units, ts.member_lent, ts.member_lent_read or ts.member_lent)],
+            shot=f"shots/{shot}", previous_action_shot=f"shots/{previous}" if isinstance(previous, str) else None)
+    if exhausted:
+        raise EditStuck("成员栏或名单的角色、自有或借用身份无法核对")
+    if seek_tab:
+        _tap_tab(ctx, seen, ed, tab)
+        return
+    ctx.r.pause(0.4)
+
+
+def _click_identity(ts: TeamScreen, ed: Edit, act: str, cid: int, unit: int, card: ListCard | None, box) -> str | None:
+    expected = _known_lent(ed, cid)
+    if card is not None and card.unit is not None and card.unit != unit:
+        return "unit_conflict"
+    if card is not None and (card.identity_ambiguous or card.team_unresolved):
+        return "identity_unknown"
+    if card is not None and card.busy:
+        return "selection_conflict"
+    if card is not None and card.borrowed is not None and expected is not None and card.borrowed != expected:
+        return "borrow_conflict"
+    if box is not None:
+        read = ts.member_lent[ts.member_units.index(unit)]
+        if read is None and card is not None and card.selected and not card.busy and card.unit == unit:
+            read = _card_lent(ts, card)
+    else:
+        read = _card_lent(ts, card) if card is not None and card.unit == unit else None
+        if card is not None and card.selected != (act == "drop"):
+            return "selection_conflict"
+    if read is None or expected is None:
+        return "identity_unknown"
+    return "borrow_conflict" if read != expected else None
+
+
 def _check_pending(ctx: Ctx, seen: Seen, ts: TeamScreen, ed: Edit) -> bool:
     """先核对成员栏。动作确实未生效时补点一次；队伍状态不明时重新进编组。"""
     act, cid = ed.pending
@@ -721,18 +1038,25 @@ def _check_pending(ctx: Ctx, seen: Seen, ts: TeamScreen, ed: Edit) -> bool:
     members = sum(m is not None for m in ts.members)
     member_box = _member_box(ts, unit)
     card = _visible(ts, cid)
+    conflicting_card = card is not None and (
+        card.busy or card.team_unresolved or card.identity_ambiguous or card.unit not in (None, unit)
+        or card.team_number == ts.boss_tab and not adding and card.selected
+    )
     count_changed = members == ed.pending_members + (1 if adding else -1)
     if adding:
         member_confirmed = member_box is not None
         if member_confirmed:
             borrowed = ts.member_lent[ts.member_units.index(unit)]
-            unique_card = sum(u == unit for _, _, _, u in ed.pool) == 1
-            member_confirmed = unique_card if borrowed is None else borrowed == (cid in ed.lent)
+            if borrowed is None and card is not None and card.selected and not card.busy and card.unit == unit:
+                borrowed = _card_lent(ts, card)
+            member_confirmed = borrowed is not None and borrowed == _known_lent(ed, cid)
     else:
         member_confirmed = sum(u is not None for u in ts.member_units) == members and member_box is None
-    card_confirmed = card is not None and card.selected == adding
+    lent = _card_lent(ts, card) if card is not None and not conflicting_card else None
+    card_confirmed = (card is not None and card.unit == unit and card.selected == adding
+                      and lent is not None and lent == _known_lent(ed, cid))
     members_known = sum(u is not None for u in ts.member_units) == members
-    if count_changed and (member_confirmed or card_confirmed and not members_known):
+    if count_changed and not conflicting_card and (member_confirmed or card_confirmed and not members_known):
         ed.pending, ed.tries, ed.changed = None, 0, True
         (ed.selected.add if adding else ed.selected.discard)(cid)
         return True
@@ -745,6 +1069,11 @@ def _check_pending(ctx: Ctx, seen: Seen, ts: TeamScreen, ed: Edit) -> bool:
         if box is None and card is not None and card.selected != adding and not card.busy:
             box = card.tap_box
         if box is not None:
+            member_target = not adding and box == member_box
+            error = _click_identity(ts, ed, act, cid, unit, card, member_box if member_target else None)
+            if error:
+                _identity_issue(ctx, seen, ts, ed, act, cid, unit, card, error, "member" if member_target else "list")
+                return False
             if ctx.r.tap(seen, box, f"重试{'上场' if adding else '下场'}：{ctx.eyes.names.name(unit)}", card=True) != "changed":
                 ed.retapped, ed.tries = True, 0
                 ctx.log.event("team_retap", act=act, unit=unit)
@@ -756,7 +1085,9 @@ def _check_pending(ctx: Ctx, seen: Seen, ts: TeamScreen, ed: Edit) -> bool:
             return False
         if card is None and _seek(ctx, seen, ts, ed, cid):
             return False
-    raise EditStuck(f"{ctx.eyes.names.name(unit)}{'上场' if adding else '下场'}后无法确认阵容")
+    reason = "identity_unknown" if card is not None and (card.team_unresolved or card.identity_ambiguous) else "post_click_unconfirmed"
+    _identity_issue(ctx, seen, ts, ed, act, cid, unit, card, reason, ed.pending_source)
+    return False
 
 
 def _apply(ctx: Ctx, seen: Seen, ts: TeamScreen, ed: Edit) -> bool:
@@ -783,28 +1114,33 @@ def _apply(ctx: Ctx, seen: Seen, ts: TeamScreen, ed: Edit) -> bool:
     tab, _k = _place(ed, cid)
     unit = next(u for _t, _k2, c, u in ed.pool if c == cid)
     box = _member_box(ts, unit) if act == "drop" else None
-    if box is not None:
-        borrowed = ts.member_lent[ts.member_units.index(unit)]
-        if borrowed is not None and borrowed != (cid in ed.lent):
-            raise EditStuck("成员栏中的自有或借用标记和上次核对不一致")
     if box is None and ts.tab != tab:
         _tap_tab(ctx, seen, ed, tab)
         return False
     card = _visible(ts, cid)
+    unclear = next((c for c in ts.cards if c.unit == unit and (c.identity_ambiguous or c.team_unresolved)),
+                   None) if card is None else None
+    if unclear is not None:
+        _identity_issue(ctx, seen, ts, ed, act, cid, unit, unclear, "identity_unknown", "member" if box else "list")
+        return False
     if box is None and card is None:
         if not _seek(ctx, seen, ts, ed, cid):
             raise EditStuck(f"翻找后仍未看到 {ctx.eyes.names.name(unit)}")
         return False
-    if act == "add" and (card.busy or card.selected):
-        raise EditStuck(f"{ctx.eyes.names.name(unit)} 的名单标记和目标阵容不一致")
-    if card is not None and (card.unit is not None and card.unit != unit
-                             or card.borrowed is not None and card.borrowed != (cid in ed.lent)):
-        raise EditStuck("可见卡片的自有、借用或角色身份发生变化")
+    if act == "drop" and _known_lent(ed, cid) is None and card is not None and card.unit == unit and card.selected:
+        if not _observe_lending(ctx, seen, ts, ed, [card]):
+            return False
+    error = _click_identity(ts, ed, act, cid, unit, card, box)
+    if error:
+        _identity_issue(ctx, seen, ts, ed, act, cid, unit, card, error, "member" if box else "list")
+        return False
+    ed.identity_wait, ed.identity_reads = None, 0
     ed.seek, ed.seek_at = 0, None
     first = act == "add" and ed.added == 0       # 上场要「想一想」的只有这一队的第一个人，后面几个是接着点
     if ctx.r.tap(seen, box or card.tap_box, f"{'上场' if act == 'add' else '下场'}：{ctx.eyes.names.name(unit)}", think=first, card=True) != "changed":
         ed.queue.remove((act, cid))
         ed.pending, ed.tries = (act, cid), 0
+        ed.pending_source = "member" if box is not None else "list"
         ed.pending_members, ed.retapped = sum(m is not None for m in ts.members), False
         ed.added += act == "add"
     ctx.r.pause(BEAT)
@@ -816,13 +1152,16 @@ def _finish(ctx: Ctx, seen: Seen, ts: TeamScreen, ed: Edit, fill: bool) -> None:
     """这一队定了：换过人就自动装备一次（勾了的话），然后翻到下一队，或者开打。"""
     f = ctx.state.fight
     members = sum(1 for m in ts.members if m is not None)
-    if fill and members == 0:
+    final = ctx.state.area == 5 and f.kind == "boss"
+    if final and not _final_lineup_ready(ctx, ts):
+        return
+    if not final and fill and members == 0:
         ed.empty_waits += 1
         if ed.empty_waits <= EMPTY_WAITS:
             ctx.r.pause(0.5)
             return
         raise EditStuck("队伍编组里的成员栏为空")
-    if fill:
+    if not final and fill:
         expected = set(f.teams[max(ed.boss_tab, 1) - 1])
         verified = {u for u in ts.member_units if u is not None}
         if members != len(expected) or not verified.issubset(expected):
@@ -860,6 +1199,8 @@ def _finish(ctx: Ctx, seen: Seen, ts: TeamScreen, ed: Edit, fill: bool) -> None:
 def _start_battle(ctx: Ctx, seen: Seen, boss_tab: int, members: int) -> None:
     """点「战斗开始」（首领战在队伍 3 上点）。"""
     f = ctx.state.fight
+    if boss_tab and ctx.state.area == 5 and f.kind == "boss" and ctx.services["final_clear"].verified != {1, 2, 3}:
+        raise EditStuck("最终首领开打前还未核对全部队伍")
     if _hold_before_start(ctx, seen):
         return
     label = f"战斗开始（首领战，队伍 3：{members} 人）" if boss_tab else f"战斗开始（{members} 人）"
@@ -877,6 +1218,48 @@ EQUIP_BACK_TAPS = 24          # 倒着装 EX 这一段最多点这么多下（�
 TAB_SETTLE = 2.0              # 点了翻页以后这么久之内画面上还是原来那一队：当成还没翻过去，等一等，不再点
 
 
+def _check_final_lineup(ctx: Ctx, ts: TeamScreen) -> None:
+    tab = ts.boss_tab
+    teams = ctx.state.fight.teams
+    if len(ts.members) != 5 or not 1 <= tab <= 3:
+        raise EditStuck("最终首领队伍页未确认")
+    if tab > len(teams):
+        if any(ts.members):
+            raise EditStuck("最终首领的闲置队有成员")
+        return
+    expected = set(teams[tab - 1])
+    if (sum(box is not None for box in ts.members) != len(expected) or set(ts.member_units) - {None} != expected
+            or len(ts.member_units) != len(ts.member_lent)):
+        raise EditStuck("最终首领成员栏与已复核的队伍不一致")
+    for unit, lent in zip(ts.member_units, ts.member_lent):
+        if unit is None:
+            continue
+        if lent is None:
+            selected = [c for c in ts.cards if c.unit == unit and c.selected and not c.busy]
+            lent = _card_lent(ts, selected[0]) if len(selected) == 1 else None
+        if lent is None or lent != (unit in ctx.state.borrowed):
+            raise EditStuck("最终首领成员栏的自有或借用身份未经确认")
+
+
+def _final_lineup_ready(ctx: Ctx, ts: TeamScreen) -> bool:
+    flow = ctx.services["final_clear"]
+    view = (ts.boss_tab, tuple(ts.members), tuple(ts.member_units), tuple(ts.member_lent))
+    try:
+        _check_final_lineup(ctx, ts)
+        if view != flow.verify_view:
+            raise EditStuck("等待最终首领队伍页稳定")
+    except EditStuck:
+        flow.verify_view = view
+        flow.verify_waits += 1
+        if flow.verify_waits > CHECK_WAITS:
+            raise
+        ctx.r.pause(0.4)
+        return False
+    flow.verify_waits = 0
+    flow.verified.add(ts.boss_tab)
+    return True
+
+
 def _equip_back(ctx: Ctx, seen: Seen, ts: TeamScreen, eb: dict) -> None:
     """几队接力、人都编好以后：从队伍 3 往回逐队自动装备 EX（2026-12-04 你定的：编队按 1 2 3，装备按 3 2 1，保证 1 队装备最好），
     装完翻回队伍 3 点「战斗开始」。只在队伍 2、3 上点左边那个按钮（队伍 1 上那个位置是「取消」）。"""
@@ -885,6 +1268,11 @@ def _equip_back(ctx: Ctx, seen: Seen, ts: TeamScreen, eb: dict) -> None:
     if eb.get("expect") is not None and tab != eb["expect"] and time.time() - eb.get("at", 0.0) < TAB_SETTLE:
         ctx.r.pause(0.3)                         # 刚点了翻页，画面还没翻过去
         return
+    if ctx.state.area == 5:
+        if eb.get("expect") is not None and tab != eb["expect"]:
+            raise EditStuck("最终首领 EX 装备后未切换到预期队伍")
+        if not _final_lineup_ready(ctx, ts):
+            return
     eb["expect"] = None
     ed = ctx.services.get("edit")
     if eb.get("pending") == tab and ed is not None and ed.boss_tab == tab and ed.equipped:

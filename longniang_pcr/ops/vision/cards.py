@@ -52,6 +52,12 @@ WEAK_ROI = (790, 372, 80, 44)            # 「战斗准备」里“弱点”后�
 # 队伍编组上面那排页签（全部 / 火 / 水 / 风 / 光 / 暗 / 有效效果）的中心横坐标；普通战斗 y=119，首领战多一排队伍页签，y=209
 TAB_X = {"all": 99, "fire": 197, "water": 293, "wind": 390, "light": 487, "dark": 585, "effect": 680}
 TAB_Y = {False: 119, True: 209}
+# 「队伍」模板只包含两个汉字。数字单独比对，弱匹配保留为未知队号。
+TEAM_DIGITS = tuple(np.unpackbits(np.frombuffer(bytes.fromhex(mask), dtype=np.uint8)).reshape(14, 16) for mask in (
+    "08001800780018001800180018001800180018001800180018000800",
+    "3f8030c060e06060406000e000c0038007000c003800300070007f80",
+    "398060c060c040c000c001800780078000c000604060606060c03980",
+))
 
 
 @dataclass
@@ -61,12 +67,13 @@ class Card:
     role: str | None = None
     attr: str | None = None
     selected: bool = False               # 名单里：已经在当前队伍里（盖着对勾）
-    busy: bool = False                   # 首领战：已经编进别的队伍（标着“队伍N”），不能再点
+    busy: bool = False                   # 名单卡检测到「队伍N」字样，归属由上层结合当前页判定
     index: int = 0
     role_s: float = 0.0
     attr_s: float = 0.0
     fp: np.ndarray | None = field(default=None, repr=False, compare=False)     # 头像指纹（见 fingerprint）
     borrowed: bool | None = False        # 名单里：公会借来的角色（右上角蓝色小人 + 转圈箭头）；None = 被对勾盖着看不清
+    team_number: int | None = None
 
     @property
     def tap_box(self) -> tuple[float, float, float, float]:
@@ -213,15 +220,18 @@ def list_cards(book: PageBook, img: np.ndarray, boss: bool | None = None) -> lis
     if boss is None:
         boss = boss_tab(img) > 0
     checks = [(x, y) for _, (x, y, _, _) in book.find_all(img, "team_check", max_n=24)]
-    tags = [(x, y) for _, (x, y, _, _) in book.find_all(img, "team_tag", max_n=24)] if "team_tag" in book.marks else []
+    tags = []
+    if boss and "team_tag" in book.marks:
+        tags = [(x, y, _team_number(norm, x, y)) for _, (x, y, _, _) in book.find_all(img, "team_tag", max_n=24)]
     gray = cv2.cvtColor(norm, cv2.COLOR_BGR2GRAY)
 
-    def make(cx: int, cy: int) -> Card:
+    def make(cx: int, cy: int, level: bool = False) -> Card:
         sel = any(abs(x - (cx + 20)) <= 30 and abs(y - (cy - 48)) <= 30 for x, y in checks)
-        busy = any(abs(x - (cx - 23)) <= 30 and abs(y - (cy + 41)) <= 30 for x, y in tags)
+        tag = next((tag for tag in tags if abs(tag[0] - (cx - 23)) <= 30 and abs(tag[1] - (cy + 41)) <= 30), None)
         bs = borrow_score(book, norm, cx, cy)
-        lent = None if bs is None else True if bs >= BORROW_THR else (None if sel else False)   # 选中的卡对勾盖着右上角：看不清不算「不是」
-        return _card(book, norm, cx, cy, selected=sel, busy=busy, borrowed=lent)
+        lent = True if bs is not None and bs >= BORROW_THR else (False if level and not sel and bs is not None else None)
+        return _card(book, norm, cx, cy, selected=sel, busy=tag is not None, borrowed=lent,
+                     team_number=tag[2] if tag else None)
 
     found: list[Card] = []
     for lx, ly in card_labels(book, img, min_gap=30, max_n=40):
@@ -231,7 +241,7 @@ def list_cards(book: PageBook, img: np.ndarray, boss: bool | None = None) -> lis
             continue
         if cy + 62 > LIST_BOTTOM + 4 or cy - 50 < 0:           # 下半截被成员栏挡住：图标看不见，也点不准
             continue
-        found.append(make(cx, cy))
+        found.append(make(cx, cy, level=True))
     # “等级”两个字偶尔会漏认一张（压在很亮的头像上时），借来的角色干脆没有：有卡的每一行（按“等级”找到的那几行，
     # 加上按属性图标找到的那几行），其他列上如果确实有一张读得出图标的卡，补上
     rows = sorted({c.cy for c in found})
@@ -251,6 +261,16 @@ def list_cards(book: PageBook, img: np.ndarray, boss: bool | None = None) -> lis
     for i, c in enumerate(found):
         c.index = i
     return found
+
+
+def _team_number(norm: np.ndarray, x: int, y: int) -> int | None:
+    roi = norm[y + 2:y + 20, x + 38:x + 58]
+    if roi.shape[:2] != (18, 20):
+        return None
+    white = (roi.min(axis=2) > 180).astype(np.uint8)
+    scores = sorted(((float(cv2.matchTemplate(white, digit, cv2.TM_CCOEFF_NORMED).max()), i)
+                     for i, digit in enumerate(TEAM_DIGITS, 1)), reverse=True)
+    return scores[0][1] if scores[0][0] >= 0.78 and scores[0][0] - scores[1][0] >= 0.14 else None
 
 
 DEFEAT_HP = (305, 117, 95, 264, 269)     # 首领战失败页面“第 N 战 失败”那一栏：第一个人血条的左边、每个人的间隔、血条宽、血条的上下沿

@@ -14,7 +14,7 @@ from typing import Any
 
 from longniang_pcr.ui import console
 from longniang_pcr.maze import guilds as GD
-from longniang_pcr.maze import checkpoint, opening, openingmap
+from longniang_pcr.maze import checkpoint, opening, openingmap, team
 from longniang_pcr.maze.options import RunOptions
 from longniang_pcr.ops.runner import Halt, Runner
 from longniang_pcr.maze.score import shortfall
@@ -111,6 +111,8 @@ class Session:
         if snapshot:
             snapshot["game_id"] = state.game_id
             ctx.services["opening_map"] = snapshot
+            ctx.services["opening_boss_handoff"] = (self.opening_account_revision, time.monotonic())
+            ctx.services["opening_boss_hands"] = team._hands(ctx)
         self.log.event("opening_map_handoff", game_id=state.game_id, available=bool(snapshot),
                        nodes=len(snapshot.get("blocks", ())), snapshot=snapshot or None,
                        quest_coverage=openingmap.quest_coverage(snapshot) if snapshot else {})

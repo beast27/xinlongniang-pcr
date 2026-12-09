@@ -181,7 +181,7 @@ class Evaluator:
                         out.append(k)
         return out
 
-    def run(self, jobs: list[tuple[Team, int, int]], deadline: float | None) -> int:
+    def run(self, jobs: list[tuple[Team, int, int]], deadline: float | None, *, reply_grace: float = 0.0) -> int:
         """算这些（队, 关卡, 种子）。按关卡是不是首领战分开发（首领战要每一下命中的记录）。时间到了就不发新的一批。返回算了几场。"""
         done = 0
         timed = hasattr(self.sim, "sent_last")         # 真的模拟程序记着每次真算了几场：按它量这台电脑多快（测试用的假货照原来一批 chunk 场）
@@ -193,13 +193,16 @@ class Evaluator:
                     return done
                 if self.halt is not None and self.halt():
                     return done
-                size = piece_size(self.chunk, boss, deadline) if timed else self.chunk
+                # 普通战首验只含一支队。即使测速偏低，也要把这支队的代表关卡放在同一批。
+                size = len(part) if reply_grace else piece_size(self.chunk, boss, deadline) if timed else self.chunk
                 if size <= 0:
                     return done
                 piece = part[i:i + size]
                 i += len(piece)
                 t0 = time.perf_counter()
                 options = {"interrupt": self.halt} if self.halt is not None and hasattr(self.sim, "begin_decision") else {}
+                if reply_grace and callable(getattr(self.sim, "decision_trace", None)):
+                    options["reply_grace"] = reply_grace
                 got = self.sim.run([self.sit.battle(q, t, s, self.owned_for(t) if self.owned_for else None) for t, q, s in piece],
                                    self.account, deadline=deadline, boss_hp=boss, **options)
                 if timed:

@@ -375,7 +375,8 @@ def main(argv: list[str] | None = None, soak: int = 0) -> int:
                     f"头像库认识 {len(faces.known())} 个角色；读字的组件：{'可用' if ocr.available() else '没装好（名字读不了，只靠头像认）'}。")
             units = judge.units
             pages = table.build(*FLOWS)
-        eyes = Eyes(book, faces, NameBook(units), enemies, load_buttons(paths.PROJECT_ROOT / "assets"))
+        eyes = Eyes(book, faces, NameBook(units), enemies, load_buttons(paths.PROJECT_ROOT / "assets"),
+                    account_units=account.units)
         if judge is not None:
             eyes.relic_table = judge.relics
         profile = profiles.current()

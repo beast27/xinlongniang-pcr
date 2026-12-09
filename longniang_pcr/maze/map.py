@@ -35,6 +35,7 @@ EXTREMES_WANTED = 2         # 「第四层没有双极难就重开」：要踩�
 BATTLE_KINDS = ("normal", "extreme", "boss")
 MOVE_NAMES = {"normal": "战斗格子（普通）", "extreme": "战斗格子（极难）", "mark": "连结印记格子", "relic": "迷宫遗物格子",
               "event": "事件格子", "shop": "商店格子", "boss": "首领格子"}
+OPENING_BOSS_MAX_ENTRY_AGE = 600.0
 
 
 # ---------------------------------------------------------------- 地图
@@ -85,6 +86,8 @@ def on_map(ctx: Ctx, seen: Seen) -> LapResult | None:
         if not s.retreat and status.needed(ctx):  # 遗物清单拿不准（接手的一局 / 和地图上的数对不上）：先照「现在的状况」重读
             status.open_from_map(ctx, seen)
             return None
+    if rc and not s.retreat:
+        _opening_bosses(ctx, view)
     if rc and t.scout_step < 2 and not s.retreat and _wants_scout(ctx) and _scout(ctx, seen):
         return None
     if rc and not s.retreat:                     # 区域 3、区域 5：趁道中空闲提前算这一层的首领（局面变了换新局面接着算）
@@ -282,11 +285,16 @@ def _wants_scout(ctx: Ctx) -> bool:
     """要不要点进度条上的首领图标看首领：新开的一局在区域 1 第一步之前看；接手的一局没看过，在哪个区域接手都补看
     （2026-12-02 真机：接手的一局走到首领跟前，页面上认不出是谁、开局又没看过，只能停下）。"""
     s, t = ctx.state, ctx.state.tmp
-    if not s.took_over:
-        return s.area == 1 and not s.moves
-    if t.scout_step == 0 and s.area > 3:         # 区域 3 的首领已经过去了，只看最终首领
-        t.scout_step = 1
-    return not s.bosses[t.scout_step]
+    fallback = s.took_over or ctx.services.get("scout_after_rejoin")
+    if not fallback and not (s.area == 1 and not s.moves):
+        return False
+    while t.scout_step < 2:
+        area = (3, 5)[t.scout_step]
+        if not t.scout_wait and (area in s.opening_bosses or (fallback and (s.area > area or s.bosses[t.scout_step]))):
+            t.scout_step += 1
+            continue
+        return True
+    return False
 
 
 def _scout(ctx: Ctx, seen: Seen) -> bool:
@@ -297,10 +305,11 @@ def _scout(ctx: Ctx, seen: Seen) -> bool:
         t.scout_miss += 1
         t.scout_wait = False
     if not ctx.eyes.boss_icon(seen.img, t.scout_step) or t.scout_miss >= 2:
-        ctx.log.say(f"      进度条上没找到{which}的图标（或者点了两次都没打开）：这一局不看首领了，照常走。")
+        ctx.log.say(f"      进度条上没找到{which}的图标（或者点了两次都没打开）。")
         ctx.log.event("scout_skip", step=t.scout_step, miss=t.scout_miss)
-        t.scout_step = 2
-        return False
+        t.scout_step += 1
+        t.scout_miss = 0
+        return _wants_scout(ctx) and _scout(ctx, seen)
     t.scout_wait = True
     tap_key(ctx, seen, f"map.boss{t.scout_step + 1}", f"进度条上的首领图标（看这一局的{which}是谁）", timeout=4.0)
     ctx.keep_going()
@@ -432,6 +441,42 @@ def _snapshot_reason(ctx: Ctx, snapshot: dict | None) -> str:
             or not snapshot.get("enter_id") or s.took_over or s.rejoin):
         return "快照无法确认属于当前局"
     return ""
+
+
+def _opening_bosses(ctx: Ctx, view) -> None:
+    """在首层起点用现有屏幕核对确认交接，无需拖图。"""
+    handoff = ctx.services.get("opening_boss_handoff")
+    if handoff is None or ctx.services.get("opening_boss_checked") or not view.area:
+        return
+    ctx.services["opening_boss_checked"] = True
+    s = ctx.state
+    snapshot = ctx.services.get("opening_map")
+    revision, received = handoff
+    gd = getattr(ctx.judge, "gd", None)
+    why = _snapshot_reason(ctx, snapshot)
+    if not why and (s.area != 1 or s.col or s.moves or s.mid_area or time.monotonic() - received > OPENING_BOSS_MAX_ENTRY_AGE):
+        why = "交接已过期或未在本局起点"
+    if not why and "opening_boss_hands" in ctx.services and ctx.services["opening_boss_hands"] != team._hands(ctx):
+        why = "进入时有人工操作，无法确认仍是刷到的一局"
+    if not why and not openingmap.current_account(revision):
+        why = "刷开局账号已更换或无法核对"
+    if not why and gd is None:
+        why = "游戏资料不可用"
+    if not why:
+        try:
+            projected, _, _ = openingmap.project(snapshot, 1)
+            _, why = _server_view(s, projected, view)
+            if not why and RT.match_view(projected, TL.columns(view.tiles), view.reachable[0].x, 1, snap=ROW_SNAP)[1]:
+                why = "首层起点可见格子与快照冲突"
+        except (KeyError, TypeError, ValueError) as error:
+            why = str(error)
+    for area in (3, 5):
+        boss = None if why else openingmap.boss_for(snapshot, gd, area, ctx.judge.difficulty)
+        if boss:
+            s.opening_bosses[area] = boss
+            ctx.log.say(f"      本局刷开局快照确认区域 {area} 首领：{boss[1]}。")
+        ctx.log.event("opening_boss", area=area, source="snapshot" if boss else "visual",
+                      quest=boss[0] if boss else None, why=why or ("" if boss else "首领关卡未唯一映射"))
 
 
 def _server_view(s: RunState, m: AreaMap, view) -> tuple[dict, str]:

@@ -20,7 +20,7 @@ from longniang_pcr.ops.layout import BOX
 from longniang_pcr.ops.runner import Halt, Seen
 from longniang_pcr.maze.state import INSIDE, Fight
 from longniang_pcr.ops.vision.battle import LIMIT
-from longniang_pcr.maze import team
+from longniang_pcr.maze import openingmap, team
 from longniang_pcr.maze.common import halt, names, tap_key, tap_wait
 from longniang_pcr.maze.loop import Ctx, Page
 
@@ -133,13 +133,33 @@ def _read_enemy(ctx: Ctx, seen: Seen, f: Fight) -> bool:
     if f.kind == "normal":                       # 普通战斗的小怪在很多关里都出现，靠名字对不上关卡：问这一层的通用队
         ctx.log.event("enemy", battle=f.kind, name=name, quest=None)
         return True
-    if not name and f.kind == "boss":            # 首领战的页面上没认出来：开局点进度条看过这一局的首领是谁，用那个
+    snapshot = s.opening_bosses.get(s.area) if f.kind == "boss" else None
+    visual = ctx.judge.quest_of(f.kind, s.area, name) if name else None
+    if snapshot:
+        revision, _ = ctx.services.get("opening_boss_handoff", (None, None))
+        account_ok = openingmap.current_account(revision)
+        conflict = name and name != snapshot[1] and visual != snapshot[0]
+        if not account_ok or conflict:
+            ctx.log.event("opening_boss_invalidated", area=s.area, snapshot_name=snapshot[1], snapshot_quest=snapshot[0],
+                          visual_name=name, visual_quest=visual, why="战前视觉冲突" if conflict else "账号归属无法核对")
+            areas = [s.area] if account_ok else list(s.opening_bosses)
+            for area in areas:
+                quest, _ = s.opening_bosses.pop(area)
+                ctx.judge.invalidate_boss(s.game_id, quest)
+            f.teams, f.reserve = [], []
+            if name:
+                s.bosses[0 if s.area == 3 else 1] = name
+            snapshot = None
+        else:
+            name, visual = snapshot[1], snapshot[0]
+    if not name and f.kind == "boss":            # 战前没认出，回退到本局进度条看到的首领
         name = s.bosses[0 if s.area <= 3 else 1]
         if name:
             ctx.log.say(f"      首领战的页面上认不出是谁，开局看过这一局的{'区域 3 首领' if s.area <= 3 else '最终首领'}是 {name}，按它来。")
             ctx.log.shot(seen.img, "enemy_lineup")
+            visual = ctx.judge.quest_of(f.kind, s.area, name)
     f.enemy = name
-    f.quest = ctx.judge.quest_of(f.kind, s.area, name)
+    f.quest = visual
     if name and f.quest:
         ctx.log.say(f"      敌人：{name}（{BATTLE_CN[f.kind]}）。")
     elif name:
@@ -148,7 +168,8 @@ def _read_enemy(ctx: Ctx, seen: Seen, f: Fight) -> bool:
         ctx.log.shot(seen.img, "enemy_unknown", png=True)
         read = f"读到的字是「{got['text']}」" if got.get("text") else "名字没读出来"
         ctx.log.say(f"      这一场（{BATTLE_CN[f.kind]}）认不出是哪个敌人（{read}）：问这一层的通用队。画面已存下来。")
-    ctx.log.event("enemy", battle=f.kind, name=name, quest=f.quest, how=got.get("how"), text=got.get("text"), bar=got.get("bar"))
+    ctx.log.event("enemy", battle=f.kind, name=name, quest=f.quest, how=got.get("how"), text=got.get("text"), bar=got.get("bar"),
+                  source="snapshot" if snapshot else "visual")
     return True
 
 
@@ -390,7 +411,9 @@ def _record(ctx: Ctx, f: Fight, won: bool, real: float | None, game: int | None)
     s = ctx.state
     rec = events.battle(时间=time.strftime("%Y-%m-%d %H:%M:%S"), 局=s.lap, 公会=s.guild, 层=s.area, 种类=BATTLE_CN.get(f.kind, ""),
                         敌人=f.enemy, 关卡=f.quest, 第几次=f.attempt + 1, 名单=list(s.roster), 认不出的人数=s.unknown_joins,
-                        遗物=list(s.relics), 金币=s.hud.coins, 加入人数=s.joined_count(), 首领=[b for b in s.bosses if b],
+                        遗物=list(s.relics), 金币=s.hud.coins, 加入人数=s.joined_count(),
+                        首领=[name for i, area in enumerate((3, 5))
+                            if (name := s.opening_bosses.get(area, (None, s.bosses[i]))[1])],
                         队伍=[list(t) for t in f.teams], 输过的队=[list(t) for t in f.lost], 预计=dict(f.predicted), 模拟=f.sims,
                         理由=f.reason, 结果=won, 游戏秒=game, 现实秒=None if real is None else round(real, 1),
                         敌人剩余=None if won else f.hp, 敌人总血量=f.hp_top)
@@ -450,7 +473,7 @@ def on_defeat(ctx: Ctx, seen: Seen) -> None:
         f.said_defeat = True
         ctx.log.shot(seen.img, "defeat", png=True)
     no_team = False
-    if left > 0 and not f.teams and f.reserve:
+    if s.area != 5 and left > 0 and not f.teams and f.reserve:
         if all(u in s.roster for lineup in f.reserve for u in lineup):
             f.teams = f.reserve
             f.reason = "两队首战败北，启用第三队重新挑战"

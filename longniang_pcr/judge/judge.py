@@ -18,12 +18,15 @@
 from __future__ import annotations
 
 import dataclasses
+from copy import deepcopy
+from hashlib import sha256
 import difflib
 import random
 import re
 import threading
 import time
 import zlib
+from itertools import combinations
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -37,6 +40,7 @@ from longniang_pcr.judge.onet import Budget, Shooter as _Shooter, full_one, quic
 from longniang_pcr.judge.prior import CHOICE_BASE_W, UNIT_ORDER_W, Priors
 from longniang_pcr.judge.search import SEEDS, Evaluator, QuestInfo, Situation, Team, norm
 from longniang_pcr.sim.simulator import DECISION_TIMEOUT, SimDown, SimNet
+from longniang_pcr.sim import request as R
 
 # 画面上的敌人名 → 数据库里的名字（黎明界的「装置」在数据库里叫「·遗物」）。都是游戏里的名字对照，实机核对时再看。
 ENEMY_ALIASES = {"炸弹装置": "爆炸·遗物", "破防装置": "破坏·遗物", "护盾装置": "护盾·遗物", "回复装置": "治愈·遗物",
@@ -46,11 +50,13 @@ DEFAULT_SECONDS = {"开局": 5, "普通战斗": 5, "极难战斗": 5, "首领战
 TIME_SAFETY = 0.9               # 按时限的九成收手（文档：5 秒的题用 4.5 秒）
 SCREEN_QUESTS = 6               # 通用队：先在最难的这么多关上找
 BOSS_VERIFY_SECONDS = 2.0       # 首战定案前留给缺失种子的一小段时间
+NORMAL_REPLY_GRACE = 3.0        # 普通战无已复核队伍时，只给首验留一次独立的收包时段
 BASE_SHARE = {"选遗物": 0.7, "选人": 0.6, "印记": 0.6, "事件": 0.6}   # 选择题：找基准队用多少时间
 BACKGROUND_STEP = 0.6           # 后台一小步算多久
 FULL_MAX_SECONDS = 900.0        # 战斗时在后台跑的正常判断：一道题最多算这么久（不算让开的时间），到了就按目前最好的收尾
-PRE_KINDS = ("pre_one", "pre_boss", "pre_extreme")
+PRE_KINDS = ("pre_one", "pre_boss", "pre_extreme", "pre_final")
 PRE_SLICE = 12.0                # 提前算首领一次连着算多久，到了就排到后台别的题后面（普通战、极难的提前算也轮得到）
+FINAL_TARGET = 60.0
 WAIT_SLICE = 2.0                # 实验模式：败北预案和道中题轮流使用模拟程序
 PRE_CARRY = 8                   # 局面变了（来了人、拿了遗物、金币变了）换新局面接着算：上一个局面最好的几队带过去当起点
 PRE_TRUST = 8.0                 # 打首领时提前算的局面就是现在这个、在这个局面上至少算了这么久：几队接力直接用它的方案，不再快速判断
@@ -73,6 +79,10 @@ class JudgeDown(Exception):
 
 class _JudgeQueueTimeout(JudgeDown):
     """现场判断在时限内没等到工作锁。"""
+
+
+class NormalTeamTimeout(JudgeDown):
+    """普通战的首验和补验结束后仍未取得有效队伍。"""
 
 
 class Judge:
@@ -102,6 +112,7 @@ class Judge:
         self._queue_lock = threading.Lock()
         self._closed = threading.Event()
         self._full: dict[tuple, _Full] = {}            # 战斗时在后台跑的正常判断（见 prepare_retry）；进入区域 3 / 5 以后提前算的首领（见 pre_boss）
+        self._final_lock: _FinalTeam | None = None
         self._pre_said: set[Any] = set()               # 这一局里已经说过的（「开始提前算」「首领是谁没看到，不提前算」）
         self._marks: dict[tuple, _MarkPre] = {}        # 道中提前算的连结印记（见 pre_marks；只留最新的一个局面）
         self._nudge = threading.Event()                # 排进了提前算印记：正在算的首领一段先停下让它（它要赶在走到印记格之前算完）
@@ -196,6 +207,9 @@ class Judge:
     def _boss_target(self, s: Any) -> list[int]:
         """接下来要打的首领：区域 1～3 是区域 3 首领，之后是最终首领。开局看过是谁就只算它，没看过就算这一层会出现的全部 5 个。"""
         area = 3 if s.area <= 3 else 5
+        confirmed = getattr(s, "opening_bosses", {}).get(area)
+        if confirmed:
+            return [confirmed[0]]
         name = (s.bosses or [None, None])[0 if area == 3 else 1]
         q = self.quest_of("boss", area, name) if name else None
         return [q] if q else [x.id for x in self.gd.quests_for("boss", area, self.difficulty)]
@@ -302,7 +316,7 @@ class Judge:
         allq = [q.id for q in self.gd.quests_for(kind, s.area, self.difficulty)]
         return allq, True
 
-    def team(self, s: Any, single: bool = False) -> TeamAnswer:
+    def team(self, s: Any, single: bool = False, current: Team | None = None) -> TeamAnswer:
         """这一仗派谁。f.quest 是 None（普通战斗、认不出是哪一关）时给这一层的通用队。首领战可以派几队接力（single = 只许一队）。"""
         self._ready()
         t0 = time.time()
@@ -318,6 +332,12 @@ class Judge:
             return TeamAnswer([], reason=f"第 {s.area} 层、难度 {self.difficulty} 的{what}在游戏资料里一关都没有", seconds=0.0)
         lost = [norm(t) for t in (f.lost or []) if t]
         sit = self.situation(s)
+        if kind == "boss" and s.area == 5:
+            if generic:
+                return TeamAnswer([], reason="最终首领的关卡尚未确认，保留当前局", generic=True)
+            budget = self._budget(what, t0)
+            with self._live(budget, what):
+                return self._final_team(s, sit, quests[0], lost, budget, t0)
         boss = kind == "boss" and not generic and not single and self.boss_teams > 1
         if lost:                                 # 打输了重打：用战斗时在后台跑的正常判断（算完了用结果，没算完用目前最好的）
             ans = self._retry_answer(sit, quests, generic, lost, boss, t0)
@@ -347,7 +367,68 @@ class Judge:
                 extra = self._pre_best(extreme if extreme.ev is not None else extreme.prev)
             if boss:
                 return self._boss(sit, quests[0], lost, budget, t0, extra=extra, lead=lead)
+            if kind == "normal":
+                return self._normal_team(sit, quests, generic, lost, budget, t0, current)
             return self._one(sit, quests, generic, lost, budget, t0, extra=extra, lead=lead)
+
+    def _normal_team(self, sit: Situation, allq: list[int], generic: bool, lost: list[Team], budget: Budget,
+                     t0: float, current: Team | None) -> TeamAnswer:
+        quests = self._hardest(allq, SCREEN_QUESTS) if generic and len(allq) > SCREEN_QUESTS else list(allq)
+        ev = self._ev(sit, quests)
+        size, roster, bad = min(5, len(sit.roster)), set(sit.roster), set(lost)
+        prior = self._prior(quests)
+        shooter = _Shooter(ev, quests, budget)
+
+        def usable():
+            return [t for t, _ in shooter.ranked() if len(t) == size and t not in bad and set(t) <= roster]
+
+        first_valid = None
+        candidate_source = "reused"
+        jobs = []
+        try:
+            ranked = usable()
+            if not ranked:
+                lineup = norm(current) if current else ()
+                if len(lineup) == size and len(set(lineup)) == size and set(lineup) <= roster and lineup not in bad:
+                    candidate_source = "screen"
+                else:
+                    order = sorted(roster, key=lambda u: (-prior.get(u, -1.0), u))
+                    lineup = next((norm(t) for t in combinations(order, size) if norm(t) not in bad), ())
+                    candidate_source = "prior"
+                if lineup:
+                    # 只补这支队未成功返回的关卡，再按同一套代表关卡判是否完整。
+                    jobs = [(lineup, q, SEEDS[0]) for q in quests
+                            if not ((o := ev.memo.get((lineup, q, SEEDS[0]))) and o.ok)]
+                    ev.run(jobs, budget.deadline, reply_grace=NORMAL_REPLY_GRACE)
+                    ranked = usable()
+            if not ranked:
+                _, recovery, _ = getattr(self.sim, "decision_trace", lambda: (0, "", 0.0))()
+                issue = self._budget_issue(budget)
+                if recovery in ("expired", "received"):
+                    raise NormalTeamTimeout("普通战首批和补验均未返回有效队伍，已保留当前编队现场")
+                if issue:
+                    raise JudgeDown(issue)
+                return TeamAnswer([], reason="没有完成验证的普通战候选队伍", sims=ev.sims,
+                                  seconds=round(time.time() - t0, 2), generic=generic)
+            first_valid = time.time() - t0
+            best = ev.score(ranked[0], quests, SEEDS[:1])
+            if not budget.done():
+                _, fin = quick_one(ev, quests, sit.roster, size, budget, prior, openings=self._openings(sit, quests, size),
+                                   rng_seed=_stable(tuple(quests), sit.roster, sit.relics), exclude=lost)
+                best = next((sc for sc in fin if sc.seeds >= 1), best)
+            _, recovery, _ = getattr(self.sim, "decision_trace", lambda: (0, "", 0.0))()
+            return self._one_answer(sit, allq, quests, generic, best, ev, budget.deadline or 0.0, t0,
+                                    method="普通战首队补验" if recovery == "received" else "快速判断")
+        finally:
+            if self.log is not None:
+                batch, recovery, recovery_seconds = getattr(self.sim, "decision_trace", lambda: (0, "", 0.0))()
+                count = len(usable())
+                self.log.event("normal_team_decision", first_batch=batch, first_probe_jobs=len(jobs), candidate_source=candidate_source,
+                               first_valid_seconds=None if first_valid is None else round(first_valid, 3),
+                               valid_at_deadline=0 if recovery else count, valid_candidates=count,
+                               deadline_hit=bool(recovery or budget.deadline is not None and time.time() >= budget.deadline),
+                               recovery=("verified" if count else "no_candidate") if recovery == "received" else recovery or "none",
+                               recovery_seconds=round(recovery_seconds, 3))
 
     def _one(self, sit: Situation, allq: list[int], generic: bool, lost: list[Team], budget: Budget, t0: float,
              extra: list[Team] | None = None, lead: str = "") -> TeamAnswer:
@@ -397,6 +478,113 @@ class Judge:
         if (plan is None or not plan.teams) and (issue := self._budget_issue(budget)):
             raise JudgeDown(issue)
         return self._boss_answer(ev, quest, plan, lost, t0, lead=lead, verify=not lost)
+
+    def _build_stamp(self) -> tuple:
+        version = getattr(self.sim, "data_key", None)
+        return (getattr(getattr(self.sim, "status", None), "program", ""),
+                version() if callable(version) else self.gd.version)
+
+    def _final_ev(self, sit: Situation, quest: int, game_id: str) -> Evaluator:
+        stamp = self._final_stamp()
+        key = sit, (quest,), (game_id, stamp)
+        if key not in self.evs:
+            if len(self.evs) > 40:
+                self.evs.clear()
+            self.evs[key] = Evaluator(self.sim, deepcopy(self.account), sit, self._quest_info([quest]), chunk=96)
+        return self.evs[key]
+
+    def _final_stamp(self) -> tuple:
+        return self._build_stamp(), sha256(self.account.to_json().encode("utf-8")).digest()
+
+    def _final_inputs(self, sit: Situation, quest: int, team: Team) -> tuple:
+        return (self._build_stamp(), tuple(u for u in team if u in sit.borrowed),
+                R.boss_inputs(sit.battle(quest, team, SEEDS[0]), self.account, self.gd))
+
+    def _final_candidate(self, game_id: str, quest: int, sit: Situation) -> _FinalTeam | None:
+        locked = self._final_lock
+        if locked and (locked.game_id, locked.quest) == (game_id, quest) and set(locked.team) <= set(sit.roster):
+            return locked
+        return None
+
+    def _final_event(self, action: str, quest: int, t0: float, **data: Any) -> None:
+        if self.log is not None:
+            self.log.event("final_boss_plan", action=action, quest=quest, seconds=round(time.time() - t0, 3), **data)
+
+    def _final_team(self, s: Any, sit: Situation, quest: int, lost: list[Team], budget: Budget, t0: float) -> TeamAnswer:
+        pre = self._pre_take(quest)
+        f = s.fight
+        locked = self._final_candidate(s.game_id, quest, sit) if not f.attempt and not lost else None
+        if locked and locked.inputs == self._final_inputs(sit, quest, locked.team):
+            self._final_event("reuse", quest, t0, team=locked.order, seeds=len(locked.results), reason="inputs_match")
+            return self._confirmed_final([locked.order], [], t0, 0, locked.results, "沿用第五层预计算")
+        ev = self._final_ev(sit, quest, s.game_id)
+        book = B.BossBook(ev, quest)
+        if locked:
+            start = time.time()
+            B.verify(book, [locked.team], budget.part(0.35))
+            results = _wins(book, locked.team)
+            self._final_event("recheck", quest, start, team=locked.team, confirmed=bool(results), reason="inputs_changed")
+            if results:
+                order = tuple(results[0].players) or locked.order
+                return self._confirmed_final([order], [], t0, ev.sims, results, "复验第五层预计算")
+        self._final_event("search", quest, t0, reason="recheck_failed" if locked else "retry" if f.attempt else "no_valid_lock")
+        extra = [tuple(t) for t in f.reserve]
+        if pre and pre.game_id == s.game_id:
+            extra.extend(pre.starts)
+        if locked:
+            extra.insert(0, locked.team)
+        extra = list(dict.fromkeys(norm(t) for t in extra if set(t) <= set(sit.roster) and norm(t) not in lost))
+        search = time.time()
+        seeds_needed = [t for t in book.teams() if t not in lost and book.seconds(t) is not None]
+        if seeds_needed:
+            B.verify(book, [min(seeds_needed, key=lambda t: (book.seconds(t), t))], budget.part(0.25))
+        plan = B.verified_plan(book, None, sit.roster, self.boss_teams, lost)
+        if plan is None:
+            plan = B.quick_boss(ev, quest, sit.roster, budget.part(0.8), self._prior([quest]), k=self.boss_teams,
+                                openings=extra + self._openings(sit, [quest], 5), exclude=lost, final_boss=True,
+                                rng_seed=_stable(quest, sit.roster, sit.relics))
+        available = [t for t in book.teams() if t not in lost and set(t) <= set(sit.roster)]
+        if plan is not None:
+            B.verify(book, plan.teams, budget)
+        plan = B.verified_plan(book, plan, sit.roster, self.boss_teams, lost)
+        # 保留验证接力的机会，即使最好的单队只在首种子击杀。
+        if (plan is None or len(plan.teams) > 1) and not budget.done():
+            for n in range(2, min(self.boss_teams, 3) + 1):
+                for group, damage in B.best_plans(book, available, n, 3):
+                    if len(group) == n and damage >= B.need_hp(book.hp(), n):
+                        B.verify(book, group, budget)
+                    if budget.done():
+                        break
+                checked = B.verified_plan(book, plan, sit.roster, n, lost)
+                if checked:
+                    plan = checked
+                    break
+        self._final_event("search_done", quest, search, teams=plan.teams if plan else [])
+        if plan is None:
+            first = max((sum(bool((o := book.outcome(t, seed)) and o.ok) for seed in SEEDS) for t in available), default=0)
+            reason = f"最终首领队数置信不足（单队最多复核 {first}/{len(SEEDS)} 个种子），保留当前局"
+            self._final_event("insufficient", quest, t0, max_seeds=first, required=len(SEEDS))
+            return TeamAnswer([], reason=reason, sims=ev.sims, seconds=round(time.time() - t0, 2))
+        used = {u for t in plan.teams for u in t}
+        reserve = []
+        for _ in range(self.boss_teams - len(plan.teams)):
+            other = max((t for t in available if not used.intersection(t) and book.damage(t) > 0),
+                        key=lambda t: (book.damage(t), t), default=None)
+            if other is None:
+                break
+            reserve.append(other)
+            used.update(other)
+        results = _wins(book, plan.teams[0]) if plan.one_kill else ()
+        return self._confirmed_final(plan.teams, reserve, t0, ev.sims, results, "最终首领快速判断", plan.total_seconds)
+
+    def _confirmed_final(self, teams, reserve, t0, sims, results, method, seconds=None) -> TeamAnswer:
+        if results:
+            seconds = max(result.seconds for result in results)
+        return TeamAnswer([list(t) for t in teams], names=[[self.units.get(u, str(u)) for u in t] for t in teams],
+                          predicted={"赢": True, "复核种子": len(SEEDS), "用时秒": round(seconds, 2) if seconds is not None else "？",
+                                     "接力": len(teams) > 1},
+                          reason=f"{len(SEEDS)}/{len(SEEDS)} 个种子支持 {'一队击杀' if results else f'{len(teams)} 队接力及伤害余量'}",
+                          seconds=round(time.time() - t0, 2), sims=sims, method=method, reserve=[list(t) for t in reserve])
 
     def _boss_answer(self, ev: Evaluator, quest: int, plan: Any, lost: list[Team], t0: float, lead: str = "",
                      method: str = "快速判断", verify: bool = False) -> TeamAnswer:
@@ -465,7 +653,8 @@ class Judge:
         if any(not isinstance(r, int) for r in s.relics):
             return False
         f = s.fight
-        if f.reserve:                              # 首战留有已经评估过的三队重打方案
+        final = f.kind == "boss" and s.area == 5
+        if f.reserve and not final:                # 第三层旧流程的重打预案
             return False
         kind = f.kind or "normal"
         if kind == "boss" and not f.quest:
@@ -473,7 +662,7 @@ class Judge:
         quests, generic = self._fight_quests(s)
         lost = tuple(sorted({norm(t) for t in list(f.lost or []) + list(f.teams or []) if t}))
         boss = kind == "boss" and not generic and not single and self.boss_teams > 1
-        spec = ("full_boss" if boss else "full_one", self.situation(s), tuple(quests), generic, lost)
+        spec = ("full_final" if final else "full_boss" if boss else "full_one", self.situation(s), tuple(quests), generic, lost)
         with self._queue_lock:                   # 同一场又打了一次（输过的队多了一支）：上一次的那道作废，算过的都在记账里，接着用
             for old in [j for j in self._queue if j[0].startswith("full") and j[1:4] == spec[1:4] and j != spec]:
                 self._queue.remove(old)
@@ -481,7 +670,7 @@ class Judge:
                     self._full[old].cancel = True
         if len(self._full) > 60:
             self._full = {k: v for k, v in self._full.items() if not v.cancel}
-        self._full.setdefault(spec, _Full(spec))
+        self._full.setdefault(spec, _Full(spec, game_id=s.game_id if final else ""))
         self._submit([spec], front=True)
         if self.log is not None:
             self.log.event("full_start", what=spec[0], quests=list(quests), lost=len(lost), roster=len(spec[1].roster))
@@ -871,7 +1060,7 @@ class Judge:
         if normal:
             jobs.append(("one", sit, tuple(normal), True, ()))
         bq = self._boss_target(s)
-        if bq and not (len(bq) == 1 and self._pre_live(int(bq[0]))):     # 这只首领正在提前算（完整方法）：不再另排快速的
+        if bq and area < 5 and not (len(bq) == 1 and self._pre_live(int(bq[0]))):
             jobs.append(("boss" if len(bq) == 1 and not single and self.boss_teams > 1 else "one", sit, tuple(bq), len(bq) > 1, ()))
         extreme = [q.id for q in self.gd.quests_for("extreme", area, self.difficulty)]
         if extreme:
@@ -899,20 +1088,27 @@ class Judge:
         quest = int(bq[0])
         sit = self.situation(s)
         relay = not single and self.boss_teams > 1
-        spec = ("pre_boss" if relay else "pre_one", sit, (quest,), False, ())
+        final = s.area == 5
+        spec = ("pre_final" if final else "pre_boss" if relay else "pre_one", sit, (quest,), False, ())
+        game_id = s.game_id if final else ""
+        stamp = self._final_stamp() if final else ()
         with self._queue_lock:
+            locked = self._final_candidate(game_id, quest, sit) if final else None
+            if locked and max(o.seconds for o in locked.results) <= FINAL_TARGET:
+                if locked.inputs == self._final_inputs(sit, quest, locked.team):
+                    return ""
             st = self._full.get(spec)
-            if st is not None and not st.cancel:
+            if st is not None and not st.cancel and st.game_id == game_id and st.stamp == stamp:
                 return ""                                     # 这个局面已经在算 / 算完了
             olds = [(k, v) for k, v in self._full.items() if k[0] in PRE_KINDS and k[2] == (quest,) and not v.cancel]
-            prev = max((v for _k, v in olds), key=lambda v: v.started, default=None)
+            prev = max((v for _k, v in olds if v.game_id == game_id), key=lambda v: v.started, default=None)
             for k, v in olds:
                 v.cancel = True                               # 上一个局面的停下（记账留在它身上：带好队过来用）
                 if k in self._queue:
                     self._queue.remove(k)
                 self._full.pop(k, None)
             new = _Full(spec, which=which, first=prev.first if prev is not None else time.time(),
-                        changes=prev.changes + 1 if prev is not None else 0, prev=prev)
+                        changes=prev.changes + 1 if prev is not None else 0, prev=prev, game_id=game_id, stamp=stamp)
             self._full[spec] = new
             self._queue.insert(0, spec)
         if self.log is not None:
@@ -922,7 +1118,20 @@ class Judge:
             return ""
         self._pre_said.add(("start", which))
         return (f"进入这一层了：趁道中空闲，后台开始用现在手上的 {len(sit.roster)} 个角色提前算{which}"
-                f"（{'几队接力' if relay else '只许一队'}，完整方法）；来了人、拿了遗物就换成新的局面接着算，打它的时候直接用算好的。")
+                + ("（优先找能稳定击杀的单队）。" if final else
+                   f"（{'几队接力' if relay else '只许一队'}，完整方法）；来了人、拿了遗物就换成新的局面接着算，打它的时候直接用算好的。"))
+
+    def invalidate_boss(self, game_id: str, quest: int | None = None) -> None:
+        with self._queue_lock:
+            if (self._final_lock and self._final_lock.game_id == game_id
+                    and quest in (None, self._final_lock.quest)):
+                self._final_lock = None
+            keys = {k for k in self._full if k[0] in ("pre_final", "pre_boss", "pre_one")
+                    and (quest is None or k[2] == (quest,))}
+            for key in keys:
+                self._full.pop(key).cancel = True
+            self._queue = [job for job in self._queue if job not in keys
+                           and not (job[0] == "boss" and (quest is None or job[2] == (quest,)))]
 
     def _pre_live(self, quest: int) -> bool:
         with self._queue_lock:
@@ -1007,6 +1216,7 @@ class Judge:
         for mk in list(self._marks.values()):
             mk.cancel = True
         with self._work:
+            self._final_lock = None
             self.evs.clear()
             self._full.clear()
             self._marks.clear()
@@ -1064,6 +1274,8 @@ class Judge:
             st = self._full[spec] = _Full(spec)
         if st.done or st.cancel:
             return True
+        if spec[0] == "pre_final":
+            return self._pre_final_step(st)
         what, sit, quests, generic, lost = spec
         halted = threading.Event()
         pre = what in PRE_KINDS
@@ -1084,9 +1296,9 @@ class Judge:
         end = t0 + min(slice_seconds, max(0.0, FULL_MAX_SECONDS - st.seconds))
         budget = Budget(deadline=end, stop=preempt)
         st.rounds += 1
-        if what in ("full_boss", "pre_boss"):
+        if what in ("full_boss", "full_final", "pre_boss"):
             quest = int(quests[0])
-            ev = st.ev = self._ev(sit, [quest])
+            ev = st.ev = self._final_ev(sit, quest, st.game_id) if what == "full_final" else self._ev(sit, [quest])
             before = ev.sims
             ev.halt = preempt
             try:
@@ -1126,6 +1338,85 @@ class Judge:
         st.done, st.result = True, result
         self._full_event(st, "timeout" if over else "done")
         return True
+
+    def _pre_final_step(self, st: _Full) -> bool:
+        _, sit, (quest,), _, _ = st.spec
+        t0 = time.time()
+        end = t0 + min(WAIT_SLICE if self.experimental_speed else PRE_SLICE, FULL_MAX_SECONDS - st.seconds)
+        ev = st.ev = self._final_ev(sit, quest, st.game_id)
+        before = ev.sims
+        book = B.BossBook(ev, quest)
+        if st.prev is not None:
+            st.starts, st.prev = tuple(self._pre_best(st.prev)), None
+        ev.halt = lambda: self._urgent.is_set() or st.cancel or self._closed.is_set() or self._nudge.is_set()
+        budget = Budget(deadline=end, stop=ev.halt)
+        locked = self._final_candidate(st.game_id, quest, sit)
+        candidates = []
+        try:
+            if locked and locked.inputs != self._final_inputs(sit, quest, locked.team):
+                B.verify(book, [locked.team], budget)
+                results = _wins(book, locked.team)
+                self._final_event("background_recheck", quest, t0, team=locked.team, confirmed=bool(results))
+                if results:
+                    return self._save_final(st, locked.team, results, t0)
+                if not all((o := book.outcome(locked.team, seed)) and o.ok for seed in SEEDS):
+                    st.seconds += time.time() - t0
+                    return st.seconds >= FULL_MAX_SECONDS
+                with self._queue_lock:
+                    if self._final_lock is locked and not st.cancel:
+                        self._final_lock = None
+                st.starts = (locked.team,)
+                return False
+            if locked and max(o.seconds for o in locked.results) <= FINAL_TARGET:
+                return True
+
+            candidates = sorted((team for team in book.teams() if len(team) == 5 and book.seconds(team) is not None),
+                                key=lambda team: (book.seconds(team), team))[:8]
+            for team in candidates:
+                B.verify(book, [team], budget.part(0.4))
+                if results := _wins(book, team):
+                    if max(o.seconds for o in results) <= FINAL_TARGET:
+                        return self._save_final(st, team, results, t0)
+                    if locked is None:
+                        self._save_final(st, team, results, t0)
+                        locked = self._final_lock
+            if len(sit.roster) >= 5 and not budget.done():
+                full_one(ev, [quest], sit.roster, 5, budget=budget.part(0.75), prior=self._prior([quest]),
+                         rng_seed=_stable(quest, sit.roster, st.rounds), starts=list(st.starts) + self._openings(sit, [quest], 5),
+                         **FULL_ONE)
+                candidates = sorted((team for team in book.teams() if len(team) == 5 and book.seconds(team) is not None),
+                                    key=lambda team: (book.seconds(team), team))[:8]
+                for team in candidates:
+                    B.verify(book, [team], budget)
+                    if results := _wins(book, team):
+                        if locked is None or max(o.seconds for o in results) <= FINAL_TARGET:
+                            if self._save_final(st, team, results, t0):
+                                return True
+                            locked = self._final_lock
+        finally:
+            ev.halt = None
+        st.starts = tuple(candidates) or st.starts
+        st.rounds += 1
+        st.seconds += time.time() - t0
+        st.sims += ev.sims - before
+        st.done = st.seconds >= FULL_MAX_SECONDS or (ev.sims == before and not budget.stop() and time.time() < end)
+        return st.done
+
+    def _save_final(self, st: _Full, team: Team, results: tuple, t0: float) -> bool:
+        if st.stamp != self._final_stamp():
+            return True
+        quest = st.spec[2][0]
+        done = max(o.seconds for o in results) <= FINAL_TARGET
+        order = tuple(results[0].players) or tuple(sorted(team, key=lambda u: (self.gd.units[u].search_area_width, u)))
+        candidate = _FinalTeam(st.game_id, quest, team, order, self._final_inputs(st.spec[1], quest, team), results)
+        with self._queue_lock:
+            if st.cancel:
+                return True
+            self._final_lock = candidate
+        st.done = done
+        self._final_event("locked", quest, t0, team=team, order=order, seeds=len(results), target_met=done,
+                          game_seconds=[o.seconds for o in results])
+        return done
 
     def _full_event(self, st: _Full, how: str) -> None:
         if self.log is None:
@@ -1168,7 +1459,7 @@ class Judge:
                         self.log.event("judge_background_error", error=f"{type(e).__name__}: {e}")
                     finished = True
                 finally:
-                    cls = ("retry" if spec[0].startswith("full") else "boss" if spec[0] == "pre_boss"
+                    cls = ("retry" if spec[0].startswith("full") else "boss" if spec[0] in ("pre_boss", "pre_final")
                            else "marks" if spec[0] == "pre_mark" else "quests")
                     self.background_cpu += time.thread_time() - cpu_start
                     self.background_steps[cls] = self.background_steps.get(cls, 0) + 1
@@ -1202,6 +1493,27 @@ class _Full:
     prev: Any = None                             # 提前算首领：上一个局面的那道（后台第一步从它那里拿好队当起点，拿完就放掉）
     starts: tuple = ()                           # 提前算首领：带过来的起点队
     ev: Any = None                               # 这道题用的记账（后台算的时候记下；局面多了记账表清掉时也还拿得到）
+    game_id: str = ""
+    stamp: tuple = ()
+
+
+@dataclasses.dataclass(frozen=True)
+class _FinalTeam:
+    game_id: str
+    quest: int
+    team: Team
+    order: Team
+    inputs: tuple
+    results: tuple
+
+
+def _wins(book: B.BossBook, team: Team) -> tuple:
+    results = tuple(book.outcome(team, seed) for seed in SEEDS)
+    orders = {tuple(o.players) for o in results if o and o.players}
+    if all(o and o.won and o.seconds > 0 for o in results) and (
+            not orders or len(orders) == 1 and set(next(iter(orders))) == set(team)):
+        return results
+    return ()
 
 
 @dataclasses.dataclass

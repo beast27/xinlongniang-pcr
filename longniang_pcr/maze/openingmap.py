@@ -121,3 +121,27 @@ def quest_for(gd, quest: int, kind: str, area: int, difficulty: int) -> int | No
         if len(matches) == 1:
             return matches[0]
     return None
+
+
+def boss_for(snapshot: dict, gd, area: int, difficulty: int) -> tuple[int, str] | None:
+    """只接受本层可达、无变格且唯一的末列首领。"""
+    try:
+        projected, quests, changes = project(snapshot, area)
+        bosses = [(col, row) for col, rows in projected.rows.items() for row, kind in rows.items() if kind == "boss"]
+        if len(bosses) != 1 or bosses[0][0] != projected.last or any(change[:2] == list(bosses[0]) for change in changes):
+            return None
+        if not any(path[-1] == bosses[0] for path in all_paths(projected, 0, list(projected.rows[0]), 1.0)):
+            return None
+        quest = quest_for(gd, quests.get(bosses[0]), "boss", area, difficulty)
+    except (KeyError, TypeError, ValueError):
+        return None
+    if quest:
+        return quest, gd.quests[quest].main.name
+
+
+def current_account(revision: str | None) -> bool:
+    from longniang_pcr.maze import opening_account
+    try:
+        return bool(revision and opening_account.load().revision == revision)
+    except (OSError, ValueError):
+        return False

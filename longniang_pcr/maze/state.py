@@ -49,6 +49,8 @@ class Fight:
     hp_top: int | None = None                    # 敌人的总血量（读到过一次就记着，后面的读数拿它核对）
     kept: bool = False                          # 普通战斗沿用了队伍编组中的五人
     score_tile: bool = False                     # 普通/极难战斗格，活动中的战斗不计入结算分
+    plan_roster: tuple[int, ...] | None = None
+    plan_borrowed: tuple[int, ...] | None = None
 
 
 @dataclass
@@ -99,6 +101,7 @@ class RunState:
     area_moves: list[str] = field(default_factory=list)        # 这个区域里走过的格子种类
     tmp: Scratch = field(default_factory=Scratch)
     bosses: list[str | None] = field(default_factory=lambda: [None, None])   # 开局读到的区域 3 首领、最终首领
+    opening_bosses: dict[int, tuple[int, str]] = field(default_factory=dict)
     # ---- 两张清单 ----
     roster: list[int] = field(default_factory=list)            # 已加入的角色编号
     unknown_joins: int = 0                       # 加入了但没认出来的角色有几个
@@ -146,14 +149,20 @@ class RunState:
     actual_score: int | None = None              # 结算页读到的实得分
 
     # ---- 名单和遗物 ----
-    def join(self, unit: int | None) -> None:
-        """有角色加入。认不出来的（None）只记数，不进名单。"""
+    def join(self, unit: int | None, *, borrowed: bool = False) -> None:
+        """记已加入的角色和已确定的借用身份。认不出来的只记数。"""
         if unit is None:
             self.unknown_joins += 1
             self.roster_hands = -1
+            return
+        if borrowed:
+            if unit not in self.borrowed:
+                self.borrowed.append(unit)
+                if unit in self.roster:
+                    self.roster_hands = -1
         elif unit in self.borrowed:
             self.roster_hands = -1                            # 新加入的同名角色可能是自有版本
-        elif unit not in self.roster:
+        if unit not in self.roster:
             self.roster.append(unit)
 
     def gain_relic(self, relic: Any) -> None:

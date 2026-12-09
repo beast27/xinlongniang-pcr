@@ -168,6 +168,35 @@ def build(battle: Battle, account: Account, gd: GameData, hits: bool = False, sk
     return req
 
 
+def boss_inputs(battle: Battle, account: Account, gd: GameData) -> dict[str, Any]:
+    """同一队的有效输入。完整名单和金币只通过遗物的被动加成影响战斗。"""
+    req = build(battle, account, gd, hits=True)
+    scaling = gd.relic_scaling
+    if battle.relics and (scaling is None or any(r not in scaling for r in battle.relics)):
+        return req
+    owned = req["LabyrinthOwnedUnitIds"]
+    values = []
+    for relic in battle.relics:
+        for base, kind, cap in scaling[relic]:
+            if kind == 1:
+                n = len(owned)
+            elif 10 <= kind <= 19 and all(u in gd.unit_roles for u in owned):
+                n = sum(gd.unit_roles[u] == kind - 10 for u in owned)
+            elif 20 <= kind <= 29 and all(u in gd.unit_talents for u in owned):
+                n = sum(kind % 10 in gd.unit_talents[u] for u in owned)
+            elif kind == 30:
+                n = battle.coins
+            elif kind > 99:
+                continue  # 标记数量只由已经保留在请求中的遗物清单决定。
+            else:
+                return req   # 旧资料缺少职能或属性时保留完整输入。
+            values.append(base * min(n, cap))
+    req.pop("LabyrinthOwnedUnitIds")
+    req.pop("LabyrinthAlphaRupee")
+    req["relic_scaling_values"] = tuple(values)
+    return req
+
+
 def read(response: dict[str, Any], boss_ids: tuple[int, ...] = (), skills: bool = False) -> Outcome:
     """模拟程序的一项回答 → Outcome。boss_ids：首领战主敌人的编号（敌人编号和模型编号都给，命中记录里用哪一种都认）。
     skills：请求里要了技能记录，把它读进 Outcome.skills（模拟程序没给这一项时是 None：分得清「没放」和「不知道」）。"""

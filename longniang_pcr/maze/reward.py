@@ -73,7 +73,8 @@ def on_recruit(ctx: Ctx, seen: Seen) -> None:
     if tap_wait(ctx, seen, btns[pick], f"选择第 {pick + 1} 个（{who}）", think=True) != "changed":
         t.choice_tries = 0
         if pick < len(cands) and cands[pick] is not None:
-            s.join(cands[pick])                  # 认得出来的当场记进名单；认不出来的等「角色加入」对话框再认一次
+            unit = cands[pick]                 # 认不出来的等「角色加入」对话框再认一次
+            s.join(unit, borrowed=ctx.eyes.unowned(unit))
 
 
 def on_item(ctx: Ctx, seen: Seen) -> None:

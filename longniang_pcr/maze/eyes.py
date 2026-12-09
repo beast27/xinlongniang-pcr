@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import difflib
 import re
+from collections.abc import Container
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -103,6 +104,11 @@ class ListCard:
     tap_box: NBox
     cy: int
     borrowed: bool | None = False            # 公会借来的角色（右上角蓝色小人 + 转圈箭头）；None = 还没看清过
+    unit_read: int | None = None
+    borrowed_read: bool | None = None
+    identity_ambiguous: bool = False
+    team_number: int | None = None
+    team_unresolved: bool = False
 
 
 @dataclass
@@ -118,7 +124,18 @@ class TeamScreen:
     cards: list[ListCard] = field(default_factory=list)
     row_full: bool = False                   # 看得见的最下面一行是满的（后面可能还有）
     one_screen: bool = False                 # 「全部」页签一屏就放得下
+    member_lent_read: list[bool | None] = field(default_factory=list)
 
+
+def _selected_cards(cards: list[CD.Card], units: list[int | None], screen: TeamScreen) -> list[bool]:
+    claims = [c.team_number == screen.boss_tab if c.team_number is not None else c.selected for c in cards]
+    selected = []
+    for unit, card, claim in zip(units, cards, claims):
+        # 有队标但看不清数字时，须同时找到唯一的在场成员和唯一的已选卡。
+        agrees = (unit is not None and screen.member_units.count(unit) == 1
+                  and sum(uid == unit and marked for uid, marked in zip(units, claims)) == 1)
+        selected.append(claim and (not card.busy or card.team_number is not None or agrees))
+    return selected
 
 
 def parse_hp(text: str, top: int | None = None) -> tuple[int, int] | None:
@@ -142,11 +159,16 @@ def parse_hp(text: str, top: int | None = None) -> tuple[int, int] | None:
 
 class Eyes:
     def __init__(self, book: PageBook, faces: FaceBook, names: NameBook, enemies: dict[str, Any],
-                 buttons: dict[str, np.ndarray] | None = None):
+                 buttons: dict[str, np.ndarray] | None = None, *, account_units: Container[int] | None = None):
         self.book, self.faces, self.names, self.enemies = book, faces, names, enemies
         self.buttons = buttons or {}                 # 战斗按钮「开着」的样子（assets/pages/battle_buttons.npz）
         self.relic_table: dict[int, dict[str, Any]] = {}     # 遗物编号 → {名字, 系列, 标记}（判断模块的名单；判断模块连上以后填）
+        self.account_units = account_units
         self.team_reset()
+
+    def unowned(self, unit: int | None) -> bool:
+        """角色编号已确认、账号角色库已载入，且库中没有该角色。"""
+        return unit is not None and self.account_units is not None and unit not in self.account_units
 
     def can_read(self) -> bool:
         """读字的组件能不能用。不能用时凡是要读字的都返回「没读出来」。"""
@@ -268,26 +290,34 @@ class Eyes:
         """开始一次新的编队：名单上的卡重新编号。"""
         self._seen_cards, self._seen_lent, self._seen_units = [], [], []
 
-    def _cid(self, fp: np.ndarray | None, lent: bool | None, unit: int | None, used: set[int]) -> int:
+    def _cid(self, fp: np.ndarray | None, lent: bool | None, unit: int | None, used: set[int], *,
+             dual: bool = False, ambiguous: bool = False) -> tuple[int, bool]:
         """借用徽标一时读不到时沿用卡片身份；同屏两张卡分别编号。"""
         candidates = []
         for i, known in enumerate(self._seen_cards):
             if i in used or (unit is not None and self._seen_units[i] not in (None, unit)):
                 continue
+            if dual and lent is not None and self._seen_lent[i] not in (None, lent):
+                continue
             score = CD.same_card(fp, known)
             if score >= CD.FP_SAME:
                 candidates.append((lent is not None and lent == self._seen_lent[i], score, i))
+        # 等级出现在借用卡上只是外观变化。同一角色的两种卡都能匹配时，等级本身不足以定身份。
+        ambiguous |= lent is not True and len({self._seen_lent[i] for _, _, i in candidates} - {None}) > 1
+        if ambiguous:
+            candidates = [row for row in candidates if self._seen_lent[row[2]] is None]
+            lent = None
         if candidates:
             _, _, i = max(candidates)
             if lent is True or self._seen_lent[i] is None:
                 self._seen_lent[i] = lent
             if unit is not None:
                 self._seen_units[i] = unit
-            return i
+            return i, ambiguous
         self._seen_cards.append(fp)
         self._seen_lent.append(lent)
         self._seen_units.append(unit)
-        return len(self._seen_cards) - 1
+        return len(self._seen_cards) - 1, ambiguous
 
     def team(self, img: np.ndarray) -> TeamScreen:
         """「队伍编组」现在的样子。"""
@@ -305,18 +335,43 @@ class Eyes:
         out.members = [m.tap_box if m is not None else None for m in members]
         out.member_units = [self.faces.identify(m.fp, m.role, m.attr)[0] if m else None for m in members]
         norm = to_norm(img)
-        for m in members:
+        for m, unit in zip(members, out.member_units):
             score = CD.borrow_score(self.book, norm, m.cx, m.cy) if m else None
-            out.member_lent.append(None if score is None else score >= CD.BORROW_THR)
+            raw = None if score is None else score >= CD.BORROW_THR
+            out.member_lent_read.append(raw)
+            out.member_lent.append(True if self.unowned(unit) else raw)
         cards = CD.list_cards(self.book, img, boss)
         used = set()
         indexed = []
-        for idx, c in sorted(enumerate(cards), key=lambda row: row[1].borrowed is not True):
-            unit, _s = self.faces.identify(c.fp, c.role, c.attr)
-            cid = self._cid(c.fp, c.borrowed, unit, used)
+        units = [self.faces.identify(c.fp, c.role, c.attr)[0] for c in cards]
+        selected = _selected_cards(cards, units, out)
+        evidence = []
+        for unit, c, in_team in zip(units, cards, selected):
+            lent = True if self.unowned(unit) else c.borrowed
+            if unit is not None and in_team and lent is not True and out.member_units.count(unit) == 1:
+                slot = out.member_units.index(unit)
+                if out.member_lent[slot] is True and sum(uid == unit and sel for uid, sel in zip(units, selected)) == 1:
+                    lent = True
+            evidence.append(lent)
+        for idx in sorted(range(len(cards)), key=lambda i: (evidence[i] is None, evidence[i] is False)):
+            c, unit, lent = cards[idx], units[idx], evidence[idx]
+            in_team = selected[idx]
+            other_team = c.team_number is not None and c.team_number != out.boss_tab
+            unknown_team = c.busy and not in_team and not other_team
+            dual = unit is not None and units.count(unit) > 1
+            paired = dual and sum(u == unit and e is True for u, e in zip(units, evidence)) == 1
+            ambiguous = dual and lent is not True and (not paired or lent is None)
+            cid, ambiguous = self._cid(c.fp, lent, unit, used, dual=dual, ambiguous=ambiguous)
             used.add(cid)
+            # 名单短暂遮住借用徽标时，可用同一张已选卡的已读徽标核对成员栏。
+            if (unit is not None and in_team and out.member_units.count(unit) == 1
+                    and (ambiguous or self._seen_lent[cid] is True)):
+                slot = out.member_units.index(unit)
+                if out.member_lent[slot] is False:
+                    out.member_lent[slot] = None
             indexed.append((idx, ListCard(cid, unit if unit is not None else self._seen_units[cid],
-                                          c.selected, c.busy, c.tap_box, c.cy, self._seen_lent[cid])))
+                                          in_team, other_team, c.tap_box, c.cy,
+                                          self._seen_lent[cid], unit, c.borrowed, ambiguous, c.team_number, unknown_team)))
         out.cards = [card for _, card in sorted(indexed)]
         last_y = max((c.cy for c in cards), default=0)
         out.row_full = sum(1 for c in cards if abs(c.cy - last_y) <= 6) >= CD.COLS

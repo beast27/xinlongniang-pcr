@@ -437,7 +437,8 @@ class Simulator:
         """优先读模拟程序这次用的国服数据库，读完存一份快照；读不到就用最新的快照。"""
         got = self._snapshot(cn)
         db = Path(persistent) / f"prod{cn}.db"
-        if got is not None and ((got.ex_complete() and got.training_limits) or not (cn and db.is_file())):
+        if got is not None and ((got.ex_complete() and got.training_limits and got.relic_scaling is not None)
+                                or not (cn and db.is_file())):
             return got                                  # 旧快照里特别装备没有主属性和词条：数据库在就重读一遍
         if cn and db.is_file():
             gd = read_db(db, cn)
@@ -480,17 +481,20 @@ class Simulator:
     def run(self, battles: list[R.Battle], account: Account, deadline: float | None = None, chunk: int = 96,
             boss_hp: bool = False, use_cache: bool = True, store: bool = True,
             watch: Callable[[float], None] | None = None, skills: bool = False,
-            interrupt: Callable[[], bool] | None = None) -> list[R.Outcome | None]:
+            interrupt: Callable[[], bool] | None = None, reply_grace: float = 0.0) -> list[R.Outcome | None]:
         """按顺序模拟一组战斗，返回同样顺序的结果。缓存里有的不算第二遍（use_cache=False 时都重算，体检用）。
         store=False：算出来的不写进缓存（训练用：几百万场，存了也用不上，只会把缓存文件撑大）。
         deadline（time.time() 的值）：到点就不再发新的一批，没算到的位置是 None。
         boss_hp：首领战要算主敌人剩多少血（请求里多要每一下命中的记录）。
         watch：热身用。给了就不按固定时限等回答，而是每秒调用一次 watch(这一批已经等了几秒)，由它决定要不要放弃（抛异常）。
-        skills：热身用。请求里多要每次放技能的记录（Outcome.skills），看召唤、变身放没放出来。"""
+        skills：热身用。请求里多要每次放技能的记录（Outcome.skills），看召唤、变身放没放出来。
+        reply_grace：普通战首队还没有有效结果时，限一次继续等当前 HTTP 回复或等前一个请求释放发送槽。"""
         batch_started = time.perf_counter()
         live_deadline = getattr(self._tl, "decision_deadline", None)
         deadline = min(v for v in (deadline, live_deadline, float("inf")) if v is not None)
         background = interrupt is not None and live_deadline is None
+        if live_deadline is None or getattr(self._tl, "recovery", ""):
+            reply_grace = 0.0
         if not self.ready:
             raise SimDown(self.status.reason or "模拟程序没在运行")
         if watch is None:
@@ -537,19 +541,42 @@ class Simulator:
             net = NetWatch(self.server_log(), clock=time.monotonic) if watch is None else None
             mine = self._slow_watch(limit, len(part), net) if net is not None else watch
             timed = deadline != float("inf") or interrupt is not None
+            recovery_end = deadline + reply_grace
+            if live_deadline is not None and self._tl.first_batch == 0:
+                self._tl.first_batch = len(part)
 
             def bounded(waited: float) -> None:
+                nonlocal deadline
                 self.check_live()
                 if self.status.owner and self.server is not None and not self.server.alive():
                     raise SimDown("模拟程序中途退出了")
                 if interrupt is not None and interrupt():
                     raise _BatchAbandoned("abandoned")
-                if not background and time.time() >= deadline:
+                recovering = bool(reply_grace and self._tl.recovery == "waiting")
+                if recovering and net is not None:
+                    net.poll()
+                    if net.last_download is not None or net.fail_at is not None:
+                        self._tl.decision_issue = RESOURCE_WAIT
+                        raise _BatchAbandoned("foreground_expired")
+                if not background and (time.time() >= deadline or
+                                       recovering and time.monotonic() - self._tl.recovery_at >= reply_grace):
                     if net is not None:
                         net.poll()
                     self._tl.decision_issue = (RESOURCE_WAIT if net is not None and
                                                (net.last_download is not None or net.fail_at is not None)
                                                else DECISION_TIMEOUT)
+                    if reply_grace and self._tl.decision_issue == DECISION_TIMEOUT:
+                        if not self.status.owner and not port_in_use("127.0.0.1", self.status.port):
+                            raise SimDown("模拟程序中途退出了")
+                        if not recovering:
+                            self._tl.recovery = "waiting"
+                            self._tl.recovery_at = time.monotonic()
+                            deadline = recovery_end
+                            if self.log is not None:
+                                self.log.event("sim_team_recovery", phase="start", battles=len(part),
+                                               waiting="reply" if waited else "slot_or_send", limit=reply_grace)
+                            if time.time() < deadline:
+                                return
                     raise _BatchAbandoned("foreground_expired")
 
             post_started = time.perf_counter()
@@ -557,7 +584,7 @@ class Simulator:
             try:
                 if timed:
                     answers = self._post(reqs, timeout=limit, watch=mine, net=net, budget_watch=bounded,
-                                         background=background, deadline=None if background else deadline)
+                                         background=background, deadline=None if background else recovery_end)
                 else:
                     answers = self._post(reqs, timeout=limit, watch=mine, net=net)
             except _BatchAbandoned as exc:
@@ -570,6 +597,12 @@ class Simulator:
                 result = "abandoned"
                 raise
             finally:
+                if reply_grace and self._tl.recovery == "waiting":
+                    self._tl.recovery = ("received" if result == "completed" else "resource" if self.decision_issue() == RESOURCE_WAIT
+                                         else "expired" if result == "foreground_expired" else result)
+                    self._tl.recovery_seconds = time.monotonic() - self._tl.recovery_at
+                    if result == "completed":
+                        self._tl.decision_issue = ""
                 if self.log is not None and timed:
                     self.log.event("sim_batch", background=background, outcome=result, battles=len(part),
                                    seconds=round(time.perf_counter() - post_started, 3),
@@ -606,6 +639,9 @@ class Simulator:
     def begin_decision(self, deadline: float | None) -> None:
         self._tl.decision_deadline = deadline
         self._tl.decision_issue = ""
+        self._tl.first_batch = 0
+        self._tl.recovery = ""
+        self._tl.recovery_seconds = 0.0
         self._tl.decision_metrics = {"cache_s": 0.0, "cache_hits": 0, "reply_s": 0.0, "reply_queue_s": 0.0,
                                      "resource_download_s": 0.0, "resource_download_files": 0}
 
@@ -615,6 +651,10 @@ class Simulator:
 
     def decision_issue(self) -> str:
         return getattr(self._tl, "decision_issue", "")
+
+    def decision_trace(self) -> tuple[int, str, float]:
+        return (getattr(self._tl, "first_batch", 0), getattr(self._tl, "recovery", ""),
+                getattr(self._tl, "recovery_seconds", 0.0))
 
     def _timing(self, key: str, seconds: float, **counts: int) -> None:
         if getattr(self._tl, "decision_deadline", None) is None:

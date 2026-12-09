@@ -269,7 +269,7 @@ def on_join(ctx: Ctx, seen: Seen) -> None:
             ctx.keep_going()
             return
         for row in rows:
-            s.join(row.unit)
+            s.join(row.unit, borrowed=ctx.eyes.unowned(row.unit))
         t.join_done = True
         got = [row.unit for row in rows if row.unit is not None]
         if got:
@@ -278,7 +278,8 @@ def on_join(ctx: Ctx, seen: Seen) -> None:
             guess = [row.guess for row in rows if row.unit is None and row.guess]
             ctx.log.shot(seen.img, "join_unknown", png=True)
             ctx.log.say(f"      「角色加入」里有 {len(rows) - len(got)} 行没认出来" + (f"（读到的是 {'、'.join(guess)}）" if guess else "") + "，这几个人不会上场。")
-        ctx.log.event("joined", units=[row.unit for row in rows], guesses=[row.guess for row in rows])
+        ctx.log.event("joined", units=[row.unit for row in rows], guesses=[row.guess for row in rows],
+                      borrowed=[u for u in got if u in s.borrowed])
         if ctx.judge is not None:
             ctx.judge.precompute(s, single=ctx.opts.boss3)
     if tap_key(ctx, seen, "dialog.outside", f"点对话框外面关掉「{seen.res.name}」") != "changed":

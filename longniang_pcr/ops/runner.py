@@ -287,6 +287,7 @@ class Runner:
                 self.log.event("auto_on", step=self.step_no)
                 self.log.say("      好，后面不再逐步问了。想停随时按停止键。")
             if ans == "m":
+                self.last_action_shot = shot
                 self.log.event("manual", page=seen.page, label=label, shot=shot)
                 return "manual"
         else:
@@ -307,6 +308,7 @@ class Runner:
         finally:
             self._own_touch(False)
         self.taps += 1
+        self.last_action_shot = shot
         if not self.step_mode:
             self.log.did(f"  {seen.res.name}：{label}")
         self.log.event("swipe", page=seen.page, label=label, start=[round(v) for v in d0], end=[round(v) for v in d1],
@@ -341,6 +343,7 @@ class Runner:
                 self.log.event("auto_on", step=self.step_no)
                 self.log.say("      好，后面不再逐步问了。想停随时按停止键。")
             if ans == "m":
+                self.last_action_shot = shot
                 self.log.event("manual", page=seen.page, label=label, shot=shot)
                 self.log.say("      好，你来点，我看着。")
                 return "manual"
@@ -361,6 +364,7 @@ class Runner:
         finally:
             self._own_touch(False)
         self.taps += 1
+        self.last_action_shot = shot
         self.press_held.append(round(rec.held_ms, 1))
         pinned = bool(getattr(rec, "pinned", False))
         self.press_pinned += pinned

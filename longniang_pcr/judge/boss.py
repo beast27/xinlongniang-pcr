@@ -483,9 +483,46 @@ def _final(book: BossBook, plan: Plan | None, budget: Budget, k: int = 3, bad: s
     return plan
 
 
+def verify(book: BossBook, teams: Iterable[tuple], budget: Budget) -> None:
+    """把当前决策预算优先用在决定队数的种子上。"""
+    pending = [(t, book.quest, seed) for t in dict.fromkeys(teams) for seed in SEEDS
+               if not (o := book.outcome(t, seed)) or not o.ok]
+    if pending and not budget.done():
+        book.ev.run(pending, budget.deadline)
+
+
+def verified_plan(book: BossBook, plan: Plan | None, roster: Sequence[int], k: int, exclude: Iterable[tuple]) -> Plan | None:
+    """挑每个种子都有证据的最少队数。接力沿用满血独立伤害和安全余量。"""
+    available, bad = set(roster), set(exclude)
+    teams = [t for t in book.teams() if t not in bad and set(t) <= available and all(
+        (o := book.outcome(t, seed)) is not None and o.ok for seed in SEEDS)]
+    one = [t for t in teams if all((book.seconds(t, seed) or 0.0) > 0.0 for seed in SEEDS)]
+    if one:
+        return book.plan([min(one, key=lambda t: (max(book.seconds(t, seed) for seed in SEEDS), t))])
+    if k < 2 or not teams:
+        return None
+    damages = {t: tuple(book.damage(t, seed) for seed in SEEDS) for t in teams}
+    hp = book.hp()
+    if not hp:
+        return None
+    # 先看原搜索选出的队，再枚举已复核的强队，保留跨种子互补的组合。
+    head = tuple(t for t in (plan.teams if plan else ()) if t in damages)
+    ranked = sorted(teams, key=lambda t: (-min(damages[t]), -sum(damages[t]), t))[:24]
+    sizes = [(t, set(t)) for t in dict.fromkeys((*head, *ranked))]
+    for n in range(2, min(3, k) + 1):
+        need = need_hp(hp, n)
+        for group in itertools.combinations(sizes, n):
+            if len(set().union(*(units for _, units in group))) != sum(len(units) for _, units in group):
+                continue
+            lineups = [t for t, _ in group]
+            if all(sum(d) >= need for d in zip(*(damages[t] for t in lineups))):
+                return book.plan(lineups)
+    return None
+
+
 # ---------------------------------------------------------------- 快速判断
 def quick_boss(ev: Evaluator, quest: int, roster: Sequence[int], budget: Budget, prior: dict[int, float], *, k: int = 3,
-               openings: Iterable[tuple] = (), rng_seed: int = 0, exclude: Iterable[tuple] = ()) -> Plan | None:
+               openings: Iterable[tuple] = (), rng_seed: int = 0, exclude: Iterable[tuple] = (), final_boss: bool = False) -> Plan | None:
     """时间按 50% / 25% / 12% 分给第一、二、三队，剩下的做修补（两队打死、跨队换人）；一队能打死就不再组别的队。"""
     roster = sorted(set(int(u) for u in roster))
     bad = {norm(t) for t in exclude}
@@ -496,7 +533,12 @@ def quick_boss(ev: Evaluator, quest: int, roster: Sequence[int], budget: Budget,
     first_share = (SHARES_BIG if len(roster) >= BIG_ROSTER else SHARES)[0]
     quick_one(ev, [quest], roster, 5, budget.part(first_share), prior, openings=openings, rng_seed=rng_seed, exclude=bad, finals=0, settle=False)
     kills = [t for t in book.teams() if book.seconds(t) is not None and t not in bad]
-    if kills:                                              # 一队打得死：不给第二、三队留时间，剩下的全用来找更快的
+    if kills and final_boss:
+        for team in sorted(kills, key=lambda t: (book.seconds(t), t))[:3]:
+            verify(book, [team], budget.part(0.35))
+            if all(book.seconds(team, seed) is not None for seed in SEEDS):
+                return book.plan([team])
+    elif kills:                                            # 一队打得死：不给第二、三队留时间，剩下的全用来找更快的
         if not budget.done():
             quick_one(ev, [quest], roster, 5, budget, prior, openings=openings, rng_seed=rng_seed + 7, exclude=bad, finals=0, settle=False)
             kills = [t for t in book.teams() if book.seconds(t) is not None and t not in bad]
@@ -525,7 +567,7 @@ def quick_boss(ev: Evaluator, quest: int, roster: Sequence[int], budget: Budget,
     plan = _patch(book, roster, plan, sh, budget, prior, bad)
     if LEFTOVER:
         plan = _leftover(ev, quest, book, roster, plan, sh, budget, prior, bad, k, rng_seed)
-    return _final(book, plan, budget, k, bad)
+    return plan if final_boss else _final(book, plan, budget, k, bad)
 
 
 def _split_quick(book: BossBook, roster: Sequence[int], prior: dict[int, float]) -> list[tuple]:

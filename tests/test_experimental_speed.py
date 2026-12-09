@@ -83,6 +83,7 @@ class ExperimentalSpeedTest(unittest.TestCase):
         edit = self.ctx.services["edit"]
         self.assertTrue(edit.rescan)
         edit.tabs, edit.pool = ["fire"], [("fire", i, i, i) for i in self.state.roster]
+        edit.borrow_known = set(self.state.roster)
         with patch.object(team, "decide") as decide:
             team._plan(self.ctx, SimpleNamespace(img=object()), TeamScreen(), edit)
         decide.assert_not_called()
@@ -90,7 +91,7 @@ class ExperimentalSpeedTest(unittest.TestCase):
     def test_corrected_borrow_status_forces_the_preview_to_be_recomputed(self):
         self.state.fight.teams, self.state.fight.reserve = [[1]], [[1], [2], [3]]
         edit = team.Edit(0, phase="plan", tabs=["fire"], rescan=True,
-                         pool=[("fire", i, i, i) for i in self.state.roster], lent={1})
+                         pool=[("fire", i, i, i) for i in self.state.roster], lent={1}, borrow_known=set(self.state.roster))
         with patch.object(self.judge, "team", return_value=TeamAnswer([[2]])) as choose:
             team._plan(self.ctx, SimpleNamespace(img=object()), TeamScreen(), edit)
         choose.assert_called_once()

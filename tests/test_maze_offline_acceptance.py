@@ -292,7 +292,8 @@ class TeamOperations(unittest.TestCase):
                 ctx = Ctx(r, RunState(), RunOptions(), {}, eyes=Mock())
                 ctx.eyes.names.name.side_effect = str
                 ed = team.Edit(boss_tab, phase="apply", tabs=["fire", "water"], queue=list(old_order),
-                               selected=set(initial), pool=[(where, i, cid, cid) for i, (cid, where) in enumerate(tags.items())])
+                               selected=set(initial), borrow_known=set(tags),
+                               pool=[(where, i, cid, cid) for i, (cid, where) in enumerate(tags.items())])
 
                 def change_tab(_ctx, _seen, _ed, name):
                     nonlocal tab

@@ -70,6 +70,17 @@ def mark_rejoin(ctx: Ctx) -> None:
     s.rejoin, s.pass_unsure = True, True
     for key in ("opening_map", "opening_map_shadow", "opening_quest_shadow"):
         ctx.services.pop(key, None)
+    if ctx.judge is not None and hasattr(ctx.judge, "invalidate_boss"):
+        ctx.judge.invalidate_boss(s.game_id)
+    if s.fight is not None and s.fight.kind == "boss" and not s.fight.started and (
+            s.area == 5 or s.area in s.opening_bosses):
+        s.fight.quest, s.fight.enemy, s.fight.enemy_read = None, None, False
+        s.fight.teams, s.fight.reserve = [], []
+    if s.opening_bosses:
+        s.tmp.scout_step = 1 if s.area > 3 else 0
+        s.tmp.scout_wait, s.tmp.scout_miss = False, 0
+        ctx.services["scout_after_rejoin"] = True
+        s.opening_bosses.clear()
     if s.map_source == "server":
         s.area_map, s.route, s.mid_area, s.map_source = None, None, True, ""
     if "shop" in ctx.services:
