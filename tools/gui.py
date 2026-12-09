@@ -432,15 +432,27 @@ class Launcher:
         except (OSError, ValueError, TypeError, KeyError) as e:
             return {"ok": False, "msg": f"读取账号强化失败：{e}"}
 
+    def save_profile(self, body: dict) -> tuple[profiles.Profile | None, str]:
+        """保存账号数据用的档案：用请求里带的那一个，但它必须还是当前账号。
+        防止「在 A 打开编辑器 → 切到 B → 保存」把 A 的数据写进 B。"""
+        cur = self.profile()
+        key = body.get("profile")
+        if key is not None and key != cur.key:
+            return None, "账号已切换，请重新打开「角色与练度」后再保存。"
+        return cur, ""
+
     def save_account(self, body: dict) -> tuple[bool, str]:
         with self.action_lock:
             if self.running():
                 return False, "请等正在运行的功能结束，再保存练度。"
+            profile, why = self.save_profile(body)
+            if profile is None:
+                return False, why
             gd = self.account_catalog()
             if body.get("version") is not None and body["version"] != (gd.version if gd else ""):
                 return False, "国服数据版本已切换，请重新打开角色与练度。"
             try:
-                count = manual.update_from_editor(self.profile().account, gd,
+                count = manual.update_from_editor(profile.account, gd,
                                                   body.get("revision"), body.get("changes"))
             except (OSError, ValueError, TypeError, KeyError) as e:
                 return False, f"保存账号数据失败：{e}"
@@ -451,11 +463,14 @@ class Launcher:
         with self.action_lock:
             if self.running():
                 return False, "请等正在运行的功能结束，再保存账号强化。"
+            profile, why = self.save_profile(body)
+            if profile is None:
+                return False, why
             gd = self.account_catalog()
             if body.get("version") is not None and body["version"] != (gd.version if gd else ""):
                 return False, "国服数据版本已切换，请重新打开账号强化。"
             try:
-                manual.update_enhancements(self.profile().account, gd,
+                manual.update_enhancements(profile.account, gd,
                                            body.get("revision"), body.get("changes"))
             except (OSError, ValueError, TypeError, KeyError) as e:
                 return False, f"保存账号强化失败：{e}"

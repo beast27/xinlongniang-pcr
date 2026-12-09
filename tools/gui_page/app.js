@@ -867,7 +867,7 @@ async function saveAccount(){
   $('account-save').disabled = true;
   try {
     const {revision, version, changed} = accountEditor;
-    const r = await api('/api/account', {revision, version, changes: Object.fromEntries(changed)});
+    const r = await api('/api/account', {revision, version, changes: Object.fromEntries(changed), profile: menu?.profile});
     if (!r.ok){ $('account-message').textContent = r.msg; return; }
     $('account-editor').close();
     await tellBox(r.msg);
@@ -992,7 +992,7 @@ async function saveEnhancements(event){
   if (!Object.keys(d.edits).length){ $('enhancement-editor').close(); return; }
   d.busy = $('enhancement-save').disabled = true;
   try {
-    const r = await api('/api/enhancements', {revision: d.revision, version: d.version, changes: d.edits});
+    const r = await api('/api/enhancements', {revision: d.revision, version: d.version, changes: d.edits, profile: menu?.profile});
     if (!r.ok){ $('enhancement-message').textContent = r.msg; return; }
     $('enhancement-editor').close();
     await tellBox(r.msg);
