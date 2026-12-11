@@ -32,6 +32,31 @@ def ask(prompt: str, default: str = "") -> str:
     return s or default
 
 
+def ask_stoppable(prompt: str, stop) -> str:
+    """安全默认：EOF/回车不授权；等待 GUI/控制台输入时仍响应停止键。"""
+    from queue import Empty, Queue
+    from threading import Thread
+
+    result: Queue[str] = Queue(maxsize=1)
+
+    def read() -> None:
+        try:
+            result.put(ask(prompt))
+        except (OSError, RuntimeError):
+            result.put("")
+
+    stop.check()
+    Thread(target=read, name="final-ticket-input", daemon=True).start()
+    while True:
+        stop.check()
+        try:
+            value = result.get(timeout=.10)
+        except Empty:
+            continue
+        stop.check()
+        return value
+
+
 def yes(prompt: str, default: bool = False) -> bool:
     s = ask(prompt + (" [Y/n] " if default else " [y/N] ")).lower()
     if not s:

@@ -170,15 +170,18 @@ def relic_values(ctx: Ctx, relics: Sequence[int], quick: Budget | None, table: d
     seeds = ctx.seeds if quick is None else S0
     best: dict[tuple[int, int], float] = {}
 
-    def measure(r: int, plan: list[tuple[Target, tuple]]) -> None:
+    def measure(r: int, plan: list[tuple[Target, tuple]]) -> bool:
         sit = ctx.sit.plus_relic(r)
-        got = ctx.run(sit, plan, seeds)
+        got = ctx.run(sit, plan, seeds, stop=quick.stop, deadline=quick.deadline) if quick is not None else ctx.run(sit, plan, seeds)
         for (q, _tm), v in got.items():
             best[(r, q)] = max(best.get((r, q), -9.0), v)
+        # 空批/部分回包不能作为「遥遥领先」的依据。
+        return bool(plan) and all((t.quest, tm) in got for t, tm in plan)
 
+    complete = True
     for r in relics:                                       # 第一轮：每件都带上基准队打一遍（快速判断也一定做完）
         t0 = time.time()
-        measure(r, [(t, t.team) for t in ctx.targets if t.team])
+        complete = measure(r, [(t, t.team) for t in ctx.targets if t.team]) and complete
         if quick is not None:
             quick.charge(len(ctx.targets), time.time() - t0)
 
@@ -190,7 +193,7 @@ def relic_values(ctx: Ctx, relics: Sequence[int], quick: Budget | None, table: d
         return vals
 
     early = collect()
-    if quick is not None and _decisive(early, 3.0):        # 第一轮就拉开了：后面的爬山/换队轮省了
+    if quick is not None and complete and _decisive(early, 3.0):        # 第一轮就拉开了：后面的爬山/换队轮省了
         return early
     if quick is not None and RELIC_CLIMB:                  # 每件各自带着爬山
         for r in relics:
@@ -231,9 +234,9 @@ def relic_values(ctx: Ctx, relics: Sequence[int], quick: Budget | None, table: d
                 break
             t0 = time.time()
             for r in relics:
-                measure(r, plan_t)
+                complete = measure(r, plan_t) and complete
             quick.charge(len(plan_t) * len(relics), time.time() - t0)
-            if _decisive(collect(), 2.0):                  # 这一轮以后已经分得开：不再做换队轮
+            if complete and _decisive(collect(), 2.0):                  # 这一轮以后已经分得开：不再做换队轮
                 break
     return collect()
 

@@ -145,7 +145,7 @@ class Hands:
         text = f"{p.get('exe') or ''} {p.get('title') or ''}".lower()
         return any(w in text for w in self.match)
 
-    def sample(self) -> bool:
+    def sample(self, *, between_touches: bool = False) -> bool:
         """问一次。这一下算不算“你在操作模拟器”。"""
         try:
             p = self.probe()
@@ -156,7 +156,7 @@ class Hands:
         self.seen_emulator = True
         if not (p.get("inside") and p.get("down")):
             return False
-        if self._own or self.clock() < self._own_until:
+        if self._own or (not between_touches and self.clock() < self._own_until):
             self.own_seen += 1
             return False
         self.last = self.clock()

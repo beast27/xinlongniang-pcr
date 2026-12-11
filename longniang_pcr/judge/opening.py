@@ -119,7 +119,7 @@ class Bench:
 
     def seconds(self, trio: tuple, q: int) -> float | None:
         o = self.ev.memo.get((self.team(trio), q, S0[0]))
-        return None if o is None else open_seconds(o, self.infos[q], self.ev.top.get(q, 0.0))
+        return None if o is None or not o.ok else open_seconds(o, self.infos[q], self.ev.top.get(q, 0.0))
 
     def avg(self, trio: tuple, quests: Sequence[int]) -> float | None:
         vals = [self.seconds(trio, q) for q in quests]
@@ -134,6 +134,15 @@ class Bench:
         wins = sum(1 for q in qs if (o := self.ev.memo.get((self.team(trio), q, S0[0]))) is not None and o.ok and o.result == R.RESULT_WIN)
         return {"team": list(trio), "with": list(self.extra), "avg": round(sum(got) / len(got), 3) if got else None,
                 "slowest": max(got) if got else None, "wins": wins, "battles": len(got)}
+
+
+    def probe(self, trio: tuple, quests: Sequence[int], deadline: float) -> dict[str, Any]:
+        """零结果后只补验这一支三人队，不重跑整个粗筛，也不把错误回包算成败局。"""
+        team = self.team(trio)
+        jobs = [(team, q, S0[0]) for q in quests
+                if not ((out := self.ev.memo.get((team, q, S0[0]))) and out.ok)]
+        self.ev.run(jobs, deadline)
+        return self.row(trio, quests)
 
 
 # ---------------------------------------------------------------- 完整方法

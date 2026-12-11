@@ -80,7 +80,7 @@ class OpeningHandoffTest(unittest.TestCase):
                                            ("lab_home", "lab_home", "adventure", "lab_home", "dlg_pick3", "map")]
         waits = {"n": 0}
 
-        def wait_leave(_page, _timeout=8.0):
+        def wait_leave(_page, _timeout=8.0, **_opts):
             waits["n"] += 1
             return waits["n"] > 1                    # 第一次导航超时；补发抬手以后当页面走了
         self.runner.wait_leave.side_effect = wait_leave
@@ -113,6 +113,58 @@ class OpeningHandoffTest(unittest.TestCase):
         self.assertTrue(self.ctx.services["refresh_opening"])
         self.assertTrue(active.recovering)
         self.assertEqual(self.runner.tap.call_args.args[2], "冒险（重新打开黎明界刷新开局）")
+
+    def test_navigation_wait_handles_6002_before_timeout_without_release(self):
+        nav, clock = self.navigation_replay()
+        with (patch.object(afk, "read_screen", return_value=self.disconnect_ocr("6002")),
+              patch.object(afk, "_dialog_body", return_value=(350, 200, 930, 530)),
+              patch.object(afk, "_dialog_buttons", return_value=[(550, 470, 180, 55)]),
+              patch.object(runner.time, "monotonic", side_effect=lambda: clock.now),
+              patch.object(runner.time, "time", side_effect=lambda: clock.now)):
+            depart.on_adventure(self.ctx, frame("adventure"))
+        labels = [call.args[2] for call in nav.tap.call_args_list]
+        self.assertEqual(labels, ["黎明界迷宫", "返回标题（连接中断 6002）"])
+        self.assertLess(clock.now - 100, 6)
+        self.assertTrue(nav.recovery.recovering)
+        nav.release.assert_not_called()
+        self.assertEqual(nav.recovery.episodes, 1)
+        self.assertEqual(self.recovery.episodes, 0)
+        self.assertIn("opening_nav_recover", [e.args[0] for e in nav.log.event.call_args_list])
+
+    def test_unrelated_popup_is_not_clicked_and_slow_transition_still_works(self):
+        nav, clock = self.navigation_replay()
+        nav.look = lambda: self.unknown_dialog() if clock.now < 117 else frame("lab_home")
+        with (patch.object(afk, "read_screen", return_value=self.disconnect_ocr("ordinary")),
+              patch.object(runner.time, "monotonic", side_effect=lambda: clock.now),
+              patch.object(runner.time, "time", side_effect=lambda: clock.now)):
+            depart.on_adventure(self.ctx, frame("adventure"))
+        self.assertEqual([call.args[2] for call in nav.tap.call_args_list], ["黎明界迷宫"])
+        self.assertGreaterEqual(clock.now - 100, 17)
+        self.assertFalse(nav.recovery.recovering)
+        nav.release.assert_not_called()
+
+    @staticmethod
+    def disconnect_ocr(code):
+        return [("连接中断 " + code, (515, 280, 240, 26), 0.9), ("返回标题", (577, 483, 94, 26), 0.9)]
+
+    @staticmethod
+    def unknown_dialog():
+        from numpy import zeros
+        return runner.Seen(zeros((720, 1280, 3), dtype="uint8"),
+                           PageResult("unknown", "不认识的对话框", "unknown", bar_y=200))
+
+    def navigation_replay(self):
+        clock = SimpleNamespace(now=100.0)
+        def sleep(seconds):
+            clock.now += seconds
+        nav = runner.Runner(None, None, None, Mock(), Mock(sleep=Mock(side_effect=sleep)),
+                            limits=runner.Limits(poll=0.25))
+        nav.t0 = clock.now
+        nav.look = lambda: frame("adventure") if clock.now < 101 else self.unknown_dialog()
+        nav.tap, nav.release = Mock(return_value="tapped"), Mock()
+        nav.recovery = afk.Recovery(nav, opening=True)
+        self.ctx.r, self.ctx.recovery, self.ctx.entering_opening = nav, nav.recovery, True
+        return nav, clock
 
     def test_opening_waits_through_slow_animation_and_temporary_ocr_errors(self):
         clock = SimpleNamespace(now=100.0)

@@ -1,0 +1,16 @@
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const vm = require('node:vm');
+const path = require('node:path');
+const app = fs.readFileSync(path.join(__dirname, '../tools/gui_page/app.js'), 'utf8');
+const start = app.indexOf('function goldChestLabel(');
+const end = app.indexOf('function drawStats(', start);
+assert.ok(start >= 0 && end > start);
+const box = vm.createContext({});
+vm.runInContext(app.slice(start, end), box);
+assert.equal(box.goldChestLabel({}), '未记录');
+assert.equal(box.goldChestLabel({initial_gold_chests: null}), '未确认');
+assert.equal(box.goldChestLabel({initial_gold_chests: 2}), '2 个');
+assert.equal(box.goldChestLabel({initial_gold_chests: 0}), '0 个');
+assert.ok(app.includes("['初始金箱', goldChestLabel(game)]"));
+console.log('settlement stats labels OK');

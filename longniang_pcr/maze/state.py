@@ -51,6 +51,7 @@ class Fight:
     score_tile: bool = False                     # 普通/极难战斗格，活动中的战斗不计入结算分
     plan_roster: tuple[int, ...] | None = None
     plan_borrowed: tuple[int, ...] | None = None
+    verified_hint_key: tuple[int, int, tuple[int, ...]] | None = None  # 关卡 / 尝试序号 / 单队，避免拿旧模拟提醒
 
 
 @dataclass
@@ -103,6 +104,7 @@ class RunState:
     tmp: Scratch = field(default_factory=Scratch)
     bosses: list[str | None] = field(default_factory=lambda: [None, None])   # 开局读到的区域 3 首领、最终首领
     opening_bosses: dict[int, tuple[int, str]] = field(default_factory=dict)
+    opening_formation_sort: str | None = None                   # opening screen only; verify again on battle entry
     # ---- 两张清单 ----
     roster: list[int] = field(default_factory=list)            # 已加入的角色编号
     unknown_joins: int = 0                       # 加入了但没认出来的角色有几个
@@ -149,6 +151,7 @@ class RunState:
     rejoin_taps: int = 0
     final_score: int | None = None               # 走到最终首领跟前时算的「打掉它能得多少分」
     actual_score: int | None = None              # 结算页读到的实得分
+    initial_gold_chests: int | None = None    # 只记进入宝箱页时完整闭合的格；None 表示未确认
 
     # ---- 名单和遗物 ----
     def join(self, unit: int | None, *, borrowed: bool = False) -> None:

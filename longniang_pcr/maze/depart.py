@@ -43,7 +43,8 @@ def on_lab_home(ctx: Ctx, seen: Seen) -> LapResult | None:
         if not ctx.services.get("refresh_opening"):
             ctx.recovery.done(seen.res.name)
     if ctx.services.get("refresh_opening"):
-        tap_key(ctx, seen, "home.adventure", "冒险（重新打开黎明界刷新开局）", timeout=OPENING_NAV_TIMEOUT)
+        tap_key(ctx, seen, "home.adventure", "冒险（重新打开黎明界刷新开局）", timeout=OPENING_NAV_TIMEOUT,
+                opening_navigation=ctx.entering_opening)
         return None
     if not ctx.services.get("prepared_opening"):
         s.passes_before = ctx.eyes.passes(seen.img)
@@ -64,7 +65,7 @@ def on_lab_home(ctx: Ctx, seen: Seen) -> LapResult | None:
     if r.tap(seen, BOX["lab_home.go"], "出发") != "changed":
         s.stage = max(s.stage, DEPARTED)
         if ctx.entering_opening:
-            r.wait_leave(seen.page, OPENING_NAV_TIMEOUT)
+            r.wait_leave(seen.page, OPENING_NAV_TIMEOUT, opening_navigation=True)
         else:
             r.wait_leave(seen.page)
     return None
@@ -115,13 +116,15 @@ def _pass_check(ctx: Ctx, seen: Seen) -> tuple[bool, str]:
 def on_home(ctx: Ctx, seen: Seen) -> None:
     _outside_only(ctx, seen)
     ctx.services.pop("refresh_opening", None)
-    tap_key(ctx, seen, "home.adventure", "冒险", timeout=OPENING_NAV_TIMEOUT if ctx.entering_opening else 6.0)
+    tap_key(ctx, seen, "home.adventure", "冒险", timeout=OPENING_NAV_TIMEOUT if ctx.entering_opening else 6.0,
+            opening_navigation=ctx.entering_opening)
 
 
 def on_adventure(ctx: Ctx, seen: Seen) -> None:
     _outside_only(ctx, seen)
     ctx.services.pop("refresh_opening", None)
-    tap_key(ctx, seen, "adventure.lab", "黎明界迷宫", timeout=OPENING_NAV_TIMEOUT if ctx.entering_opening else 6.0)
+    tap_key(ctx, seen, "adventure.lab", "黎明界迷宫", timeout=OPENING_NAV_TIMEOUT if ctx.entering_opening else 6.0,
+            opening_navigation=ctx.entering_opening)
 
 
 def _outside_only(ctx: Ctx, seen: Seen) -> None:
@@ -227,6 +230,12 @@ def on_pick3(ctx: Ctx, seen: Seen) -> None:
             r.wait_leave(seen.page)
         return
     seats = ctx.eyes.pick3_seats(seen.img)
+    read_sort = getattr(type(ctx.eyes), "formation_sort", None)
+    if callable(read_sort) and getattr(s, "opening_formation_sort", None) is None:
+        observed_sort = read_sort(ctx.eyes, seen.img, "opening")
+        if observed_sort is not None:
+            s.opening_formation_sort = observed_sort
+            ctx.log.event("team_formation_sort", view="opening", order=observed_sort)
     if t.opening is None:
         t.opening = _ask_opening(ctx, seen, seats)
     by_unit = {seat.unit: seat for seat in seats if seat.unit is not None}

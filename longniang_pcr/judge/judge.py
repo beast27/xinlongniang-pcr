@@ -50,6 +50,7 @@ DEFAULT_SECONDS = {"开局": 5, "普通战斗": 5, "极难战斗": 5, "首领战
 TIME_SAFETY = 0.9               # 按时限的九成收手（文档：5 秒的题用 4.5 秒）
 SCREEN_QUESTS = 6               # 通用队：先在最难的这么多关上找
 BOSS_VERIFY_SECONDS = 2.0       # 首战定案前留给缺失种子的一小段时间
+OPENING_ZERO_RETRY = 4.0       # 仅开局完全没有有效结果时，另给一支队一次短补验
 NORMAL_REPLY_GRACE = 3.0        # 普通战无已复核队伍时，只给首验留一次独立的收包时段
 BASE_SHARE = {"选遗物": 0.7, "选人": 0.6, "印记": 0.6, "事件": 0.6}   # 选择题：找基准队用多少时间
 BACKGROUND_STEP = 0.6           # 后台一小步算多久
@@ -136,9 +137,10 @@ class Judge:
 
     def close(self) -> None:
         self._closed.set()
+        end = time.monotonic() + 5.0
         self.stop_precompute()
         if self._thread is not None:
-            self._thread.join(timeout=15)
+            self._thread.join(timeout=max(0.0, end - time.monotonic()))
 
     # ---------------------------------------------------------------- 查表
     def quest_of(self, kind: str, area: int, enemy: str | None) -> int | None:
@@ -235,10 +237,21 @@ class Judge:
             return issue
         return "判断预算已用完，当前局面没有验证完成的候选" if budget.done() else ""
 
-    def _check_choice_budget(self, evaluated: int) -> None:
+    def _choice_miss(self, evaluated: int) -> str:
+        """纯超时或没有完成比较可以用保底；资源/网络/进程故障照常报出。"""
+        if evaluated:
+            return ""
         issue = getattr(self.sim, "decision_issue", lambda: "")()
-        if not evaluated and issue:
+        if issue and issue != DECISION_TIMEOUT:
             raise JudgeDown(issue)
+        return issue or "未返回可用于比较的模拟结果"
+
+    def _first_choice_fallback(self, index: int, what: str, why: str, t0: float) -> Choice:
+        if self.log is not None:
+            self.log.event("choice_no_result", choice=what, index=index, why=why)
+        return Choice(index, by="默认", sims=0,
+                      reason=f"模拟无结果备用：{why}；{what}选第一个已识别的候选，继续本局",
+                      seconds=round(time.time() - t0, 2))
 
     def _ev(self, sit: Situation, quests: Iterable[int]) -> Evaluator:
         """同一局此刻的状态、同一组关卡共用一份记账（后台提前算的、上一次问的都在里面，不重算）。"""
@@ -283,26 +296,62 @@ class Judge:
         fes = O.fes_of(self.gd)
         cands = sorted({int(u) for u in (only or []) if int(u) in self.units and int(u) not in fes})
         if len(cands) < 3:
-            return TeamAnswer([], reason=f"名单上认得出来、能开局的只有 {len(cands)} 个人", seconds=0.0)
+            raise JudgeDown(f"名单上认得出来、能开局的只有 {len(cands)} 个人，保留选人现场")
         g = self.guild(guild) or _NoGuild()
         quests = O.normals_of(self.gd, self.difficulty)
+        if not quests:
+            raise JudgeDown("开局模拟缺少第一层普通战关卡资料，保留选人现场")
         add = None if extra is None else bool(extra)
         prior = self._prior([quests[i] for i in range(0, len(quests), 3)])
         order = (self.priors.extra.get("quick_order") if self.priors is not None else None) or None
         budget = self._budget("开局", t0)
-        with self._live(budget, "开局"):
-            bench = O.Bench(self.sim, self.account, self.gd, g, self.difficulty, quests, budget, add=add, members=cands, coins=coins)
-            res = O.quick_guild(bench, budget, prior, order, _stable("opening", guild, tuple(cands)))
-        if not res.rows or not res.rows[0].get("battles"):
-            if issue := self._budget_issue(budget):
-                raise JudgeDown(issue)
-            return TeamAnswer([], reason="一组都没算出来", sims=res.battles, seconds=round(time.time() - t0, 2))
-        r = res.rows[0]
-        n = r["compared_on"] if "compared_on" in r else r["battles"]
+        bench = O.Bench(self.sim, self.account, self.gd, g, self.difficulty, quests, budget, add=add, members=cands, coins=coins)
+        miss = ""
+        notes: list[str] = []
+        r = None
+        try:
+            with self._live(budget, "开局"):
+                res = O.quick_guild(bench, budget, prior, order, _stable("opening", guild, tuple(cands)))
+                r = next((row for row in res.rows if row.get("battles")), None)
+                notes = list(res.notes)
+                if r is None:
+                    issue = getattr(self.sim, "decision_issue", lambda: "")()
+                    if issue and issue != DECISION_TIMEOUT:
+                        raise JudgeDown(issue)
+                    if bench.ev.sims:
+                        # 粗筛有真实回包却不在决赛三组里：不能把可用的成绩误报成零结果。
+                        rows = [bench.row(t) for t in bench.trios()]
+                        r = max((row for row in rows if row["battles"]),
+                                key=lambda row: (row["wins"] / row["battles"], row["battles"], -row["avg"]), default=None)
+                        if r is not None:
+                            notes.append("决赛没有回包，沿用有实际模拟结果的粗筛候选")
+                    miss = issue or "正常开局判断未返回有效战斗结果"
+        except _JudgeQueueTimeout as exc:
+            miss = str(exc)
+        if r is None:
+            retry = Budget(deadline=time.time() + OPENING_ZERO_RETRY)
+            trio = tuple(sorted(sorted(cands, key=lambda u: (-prior.get(u, -1.0), u))[:3]))
+            probe_quests = list(dict.fromkeys([q for q in (order or ()) if q in quests] + quests))[:2]
+            if self.log is not None:
+                self.log.event("opening_zero_retry", phase="start", why=miss, team=trio,
+                               quests=probe_quests, budget_s=OPENING_ZERO_RETRY)
+                self.log.say(f"      开局模拟暂时没有有效结果，只补验一组已识别的开局三人（最多 {OPENING_ZERO_RETRY:g} 秒）。")
+            try:
+                with self._live(retry, "开局补验"):
+                    r = bench.probe(trio, probe_quests, retry.deadline)
+                    miss = self._choice_miss(r["battles"])
+            except _JudgeQueueTimeout as exc:
+                miss = str(exc)
+            if self.log is not None:
+                self.log.event("opening_zero_retry", phase="done", valid=r["battles"] if r else 0, why=miss)
+            if not r or not r["battles"]:
+                raise JudgeDown(f"开局正常判断和一次限时补验均未返回有效结果（{miss}），保留选人现场")
+            notes = ["常规判断零结果后仅补验了这一组，未与其它队伍比较"]
+        n = r.get("compared_on") or r["battles"]
         pred = {"赢": r["wins"] >= r["battles"] > 0, "用时秒": r["avg"], "最慢一场": r["slowest"], "赢几场": f"{r['wins']}/{r['battles']}"}
         with_ = f"（加上开局就加入的{self.units.get(bench.extra[0], bench.extra[0])}）" if bench.extra else ""
-        reason = (f"三个人{with_}打第一层普通战斗：平均 {r['avg']} 秒（输了的场按 90 秒 + 剩下的血算），比了 {n} 场；" + "；".join(res.notes))
-        return TeamAnswer([list(r["team"])], names=[[self.units.get(u, str(u)) for u in r["team"]]], predicted=pred, sims=res.battles,
+        reason = (f"三个人{with_}打第一层普通战斗：平均 {r['avg']} 秒（输了的场按 90 秒 + 剩下的血算），比了 {n} 场；" + "；".join(notes))
+        return TeamAnswer([list(r["team"])], names=[[self.units.get(u, str(u)) for u in r["team"]]], predicted=pred, sims=bench.ev.sims,
                           reason=reason, seconds=round(time.time() - t0, 2))
 
     # ---------------------------------------------------------------- 这一仗派谁
@@ -453,7 +502,7 @@ class Judge:
         if generic and len(allq) > len(quests) and time.time() < deadline:     # 时间够：拿这一层全部关卡验一遍（第一个种子）
             wide = self._ev(sit, allq)
             wide.run(wide.need([best.team], allq, SEEDS[:1]), deadline)
-            if all((best.team, q, SEEDS[0]) in wide.memo for q in allq):
+            if all((o := wide.memo.get((best.team, q, SEEDS[0]))) is not None and o.ok for q in allq):
                 checked = True
                 sc = wide.score(best.team, allq, SEEDS[:1])
                 best = _replace_win(best, min(best.win, sc.win))
@@ -797,16 +846,14 @@ class Judge:
                 prepared = ctx.sims
                 vals = C.relic_values(ctx, [r for _i, r in valid], budget, prior)
                 evaluated = ctx.sims - prepared
-                issue = getattr(self.sim, "decision_issue", lambda: "")()
-                if not evaluated and (issue == DECISION_TIMEOUT or (not issue and budget.done())):
-                    fallback = issue or "遗物比较预算已用完"
-                else:
-                    self._check_choice_budget(evaluated)
+                fallback = self._choice_miss(evaluated)
         except _JudgeQueueTimeout as exc:
             fallback = str(exc)
         if fallback:
             pick, _ = max(valid, key=lambda item: (prior.get(item[1], 0.0), -item[0]))
             basis = "按遗物先验排序" if any(r in prior for _i, r in valid) else "选第一件已识别的候选"
+            if self.log is not None:
+                self.log.event("choice_no_result", choice="遗物", index=pick, why=fallback)
             return Choice(pick, by="默认", sims=0, reason=f"{lead}超时备用：{fallback}；没有完成遗物比较，{basis}，继续本局",
                           seconds=round(time.time() - t0, 2))
         ch = self._decide(vals, [i for i, _r in valid], labels, "遗物", ctx.sims, t0)
@@ -854,11 +901,11 @@ class Judge:
                 C.find_bases(ctx, budget.part(BASE_SHARE["选人"]), _stable("base", tuple(s.roster)))
                 prepared = ctx.sims
                 vals = C.unit_values(ctx, [u for _i, u in valid], budget)
-                self._check_choice_budget(ctx.sims - prepared)
-        except _JudgeQueueTimeout as exc:      # 后台占着工作锁：按先验挑一个继续，别把整局停掉
-            return Choice(valid[0][0], by="默认", sims=0,
-                          reason=f"超时备用：{exc}；没有完成选人比较，选第一个认出来的，继续本局",
-                          seconds=round(time.time() - t0, 2))
+                fallback = self._choice_miss(ctx.sims - prepared)
+        except _JudgeQueueTimeout as exc:
+            fallback = str(exc)
+        if fallback:
+            return self._first_choice_fallback(valid[0][0], "选人", fallback, t0)
         return self._decide(vals, [i for i, _u in valid], labels, "招人", ctx.sims, t0)
 
     def _mark_like(self, s: Any, opts: list[P.MarkOption | None], labels: list[str], what: str, limit: str) -> Choice:
@@ -877,11 +924,11 @@ class Judge:
                 C.find_bases(ctx, budget.part(BASE_SHARE.get(limit, 0.6)), _stable("base", tuple(s.roster)))
                 prepared = ctx.sims
                 vals = C.mark_values(ctx, specs, budget)
-                self._check_choice_budget(ctx.sims - prepared)
-        except _JudgeQueueTimeout as exc:      # 后台占着工作锁：按先验挑一个继续，别把整局停掉
-            return Choice(valid[0][0], by="默认", sims=0,
-                          reason=f"超时备用：{exc}；没有完成{what}比较，选第一个认出来的，继续本局",
-                          seconds=round(time.time() - t0, 2))
+                fallback = self._choice_miss(ctx.sims - prepared)
+        except _JudgeQueueTimeout as exc:
+            fallback = str(exc)
+        if fallback:
+            return self._first_choice_fallback(valid[0][0], what, fallback, t0)
         ch = self._decide(vals, [i for i, _o in valid], labels, what, ctx.sims, t0)
         approx = sorted({o.approx for _i, o in valid if o.approx})
         if approx:
@@ -998,17 +1045,37 @@ class Judge:
         t0 = time.time()
         offered = [st.run.specs[MARK_TILE.index(o)] for _i, o in valid]
         how = "后台已经算完了"
+        people = {u for item in offered for u in item.pool}
+        def measured() -> bool:
+            return any(st.run.gains.get(u) for u in people)
+        fallback = ""
         if not st.done:
             if not st.run.bases_done:
                 return None
             budget = self._budget("印记", t0)
-            with self._live(budget, "印记"):
-                before = st.run.seconds
-                st.run.focus(offered)
-                st.run.step(lambda: False, PRE_MARK_BASE, PRE_MARK_SECONDS + self._limit("印记"),
-                            deadline=t0 + self._limit("印记") * TIME_SAFETY)
-            st.done = True
-            how = f"后台算了 {before:.1f} 秒，到了这里又只量给的这几个、接着算了 {st.run.seconds - before:.1f} 秒"
+            try:
+                with self._live(budget, "印记"):
+                    before = st.run.seconds
+                    st.run.focus(offered)
+                    st.run.step(lambda: False, PRE_MARK_BASE, PRE_MARK_SECONDS + self._limit("印记"),
+                                deadline=budget.deadline)
+                    fallback = self._choice_miss(int(measured()))
+                st.done = True
+                how = f"后台算了 {before:.1f} 秒，到了这里又只量给的这几个、接着算了 {st.run.seconds - before:.1f} 秒"
+            except _JudgeQueueTimeout as exc:
+                if not measured():
+                    fallback = str(exc)
+                else:
+                    how = "等锁超时，沿用已经量到的候选"
+        elif not measured():
+            return None  # 后台只有基准或先验，没有实际量过当前给出的池：交给现场判断
+        if fallback:
+            with self._queue_lock:
+                st.cancel = True
+                if spec in self._queue:
+                    self._queue.remove(spec)
+                self._marks.pop(spec, None)
+            return self._first_choice_fallback(valid[0][0], "印记", fallback, t0)
         vals = st.run.values(offered)
         ch = self._decide(vals, [i for i, _o in valid], labels, "印记", st.run.ctx.sims, t0)
         ch.reason = (f"道中提前算好的（五个属性的随机印记×3 一起量，{how}，一共量了 {len(st.run.gains)} 个人、"

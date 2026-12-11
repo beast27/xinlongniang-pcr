@@ -355,10 +355,12 @@ class Recovery:
         self.recovering = False
 
     # ---- Runner 那边调用 ----
-    def try_fix(self, seen: Any, waited: float) -> bool:
+    def try_fix(self, seen: Any, waited: float, *, opening_navigation: bool = False) -> bool:
         """seen = 认不出的那张画面；waited = 已经连续认不出多少秒。点了一下返回 True。"""
         from longniang_pcr.ops.runner import Halt
         dialog = seen.res.bar_y is not None
+        if opening_navigation and not (self.opening and self.on and dialog):
+            return False
         if waited < ACT_GAP or (not self.on and not dialog):
             return False
         now = time.time()
@@ -379,6 +381,10 @@ class Recovery:
         generic_ok = dialog and waited >= GENERIC_AFTER and self.generic < GENERIC_MAX
         act = decide(items, dialog, self.recovering, poke_ok, generic_ok, bar_y=seen.res.bar_y,
                      img=seen.img)
+        if opening_navigation and (not isinstance(act, Act) or act.kind not in ("neterr", "retry")
+                                   or "6002" not in act.label):
+            self.last_act = now
+            return False  # 此处只接管有证据的 6002，不关闭其他弹窗、不补点
         if not self.on and (not isinstance(act, Act) or act.kind != "retry"):
             self.last_act = now
             return False

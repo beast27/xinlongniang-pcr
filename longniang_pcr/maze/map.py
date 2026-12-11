@@ -1,7 +1,7 @@
 """子流程：地图和走格子。读地图上的数、开局看两只首领、进新区域先看全图排路线、按路线点下一格、移动确认、撤退。
 
 寻路只有一种（route.best_route：整层得分期望最高的路）。勾了的重开选项是路线的硬条件，不满足才撤退重开。
-最终首领跟前：没勾「使用门票」就停下交给玩家；勾了看分数线，到了才打。撤退只走「撤退（无报酬）」。
+最终首领跟前：没勾「使用门票」先询问；勾了看分数线，到了才打。撤退只走「撤退（无报酬）」。
 """
 from __future__ import annotations
 
@@ -100,6 +100,9 @@ def on_map(ctx: Ctx, seen: Seen) -> LapResult | None:
         held = _final_gate(ctx, seen)
         if held is not None:
             return held
+        if not ctx.opts.spend and s.settled == "fight":
+            ctx.keep_going()
+            return None  # 等待回答期间画面可能变化，下一轮重新截图定位。
     if s.area_map is None and rc and view.area and not s.retreat:
         loaded = _load_server_map(ctx, view)
         if loaded is not True:
@@ -708,13 +711,13 @@ def _choose_tile(ctx: Ctx, rc: list, view):
 
 
 # ---------------------------------------------------------------- 最终首领跟前、撤退
-SHOP_BEST = 3600             # 最后一家商店乐观能加的分（9 件遗物 × 400）
+SHOP_BEST = 3600             # 最后一家商店的实战经验阈值，不是理论上限
 
 
 def _early_retreat_before_shop(ctx: Ctx, tile) -> bool:
-    """进最后一家店之前先算一次：连「商店给满」都到不了分数线，就不进店、直接撤退，省下逛商店的时间。
+    """进最后一家店之前先算一次：按商店经验阈值加分仍到不了分数线，就不进店、直接撤退，省下逛商店的时间。
 
-    只在区域 5、最后一格是首领的那家店、勾了使用门票并设了分数线时生效；用的是乐观上限，不会误杀。
+    只在区域 5、最后一格是首领的那家店、勾了使用门票并设了分数线时生效；不用它断言商店最高可能得分。
     """
     s, o = ctx.state, ctx.opts
     if not getattr(o, "early_retreat", False) or not o.spend or not o.settle:
@@ -732,7 +735,7 @@ def _early_retreat_before_shop(ctx: Ctx, tile) -> bool:
     projected = score_if_cleared(chars, relics, s.score_wins["normal"], s.score_wins["extreme"], difficulty)
     if projected + SHOP_BEST >= o.settle:
         return False
-    why = (f"现在 {projected:,} 分，就算商店给满 {SHOP_BEST:,} 分也只有 {projected + SHOP_BEST:,}，"
+    why = (f"现在 {projected:,} 分，按商店经验阈值加 {SHOP_BEST:,} 分也只有 {projected + SHOP_BEST:,}，"
            f"到不了 {o.settle:,}")
     s.want_retreat(why, restart=True)
     ctx.log.say(f"      {why}：不进商店了，撤退重开。")
@@ -769,7 +772,7 @@ def _final_score(ctx: Ctx) -> int | None:
 
 
 def _final_gate(ctx: Ctx, seen: Seen) -> LapResult | None:
-    """走到最终首领跟前。没勾「使用门票」：停在这里交给玩家。勾了：估分没到分数线 → 撤退重打（不用门票、不算一局）；到了 → 打。"""
+    """未预授权时只询问当前局；开始时已授权的自动分数线不变。"""
     s, o = ctx.state, ctx.opts
     s.at_final = True
     ctx.log.shot(seen.img, "before_final_boss", png=True)
@@ -781,10 +784,21 @@ def _final_gate(ctx: Ctx, seen: Seen) -> LapResult | None:
         s.want_retreat("连跑测试：走到最终首领跟前，撤退（不用门票）", restart=False)
         return None
     if not o.spend:
+        estimate = f"预计 {score:,} 分。" if score is not None else "估分未确认。"
+        prompt = ("【最终首领确认】" + estimate + "继续打完并结算会用掉 1 张迷宫通行证。"
+                  "只授权当前这一局；直接回车保留当前局。 [stop/ticket] ")
+        ctx.log.event("final_ticket_prompt", score=score, threshold=o.settle)
+        waiting = time.monotonic()
+        response = console.ask_stoppable(prompt, ctx.r.stop)
+        ctx.r.t0 += time.monotonic() - waiting
+        if response.casefold() == "ticket":
+            s.settled = "fight"
+            ctx.log.say("      已确认继续打完本局；通关结算用 1 张门票。不会修改「使用门票」选项。")
+            ctx.log.event("settle", decision="fight", score=score, want=o.settle, why="confirmed_final_ticket")
+            return None
         s.settled = "hold"
-        ctx.log.event("settle", decision="hold", score=score, want=o.settle)
-        why = ("走到最终首领跟前了" + (f"（把它打掉能得 {score:,} 分）" if score is not None else "（中途接手的一局，不估分）" if s.history_unseen else "")
-               + "。这一次没有勾「使用门票」，所以停在这里：你自己打掉它就结算；不想要这一局就在地图上点「撤退（无报酬）」")
+        why = "已在最终首领前停下并保留当前局；未使用门票。"
+        ctx.log.event("settle", decision="hold", score=score, want=o.settle, why="final_ticket_not_confirmed")
         return LapResult(ok=True, at_final=True, hold=True, why=why, score=score)
     if o.settle > 0 and score is None and s.history_unseen:
         s.settled = "fight"
@@ -904,6 +918,9 @@ def on_move(ctx: Ctx, seen: Seen) -> LapResult | None:
             _clear_move(t)
             tap_key(ctx, seen, "move.cancel", "取消（这一次不打最终首领）")
             return held
+        if not ctx.opts.spend:
+            ctx.keep_going()
+            return None  # 同样不使用询问前的移动确认截图。
     if ctx.opts.experimental_speed:
         team.pre_route(ctx, kind)
     elif kind == "mark":                         # 地图上没认准、到了确认框才知道是印记格

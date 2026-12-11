@@ -141,7 +141,7 @@ class BossBook:
         return self._hp
 
     def teams(self) -> list[tuple]:
-        return [t for (t, q, s) in self.ev.memo if q == self.quest and s == S0[0]]
+        return [t for (t, q, s), o in self.ev.memo.items() if q == self.quest and s == S0[0] and o is not None and o.ok]
 
     def plan(self, teams: Sequence[tuple]) -> Plan:
         order = sorted(teams, key=lambda t: (-self.damage(t), t))

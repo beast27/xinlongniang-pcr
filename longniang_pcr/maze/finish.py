@@ -7,6 +7,7 @@ from __future__ import annotations
 from longniang_pcr.maze import checkpoint
 from longniang_pcr.ops.layout import BOX
 from longniang_pcr.ops.runner import Seen
+from longniang_pcr.ops.vision import settlement_loot as loot
 from longniang_pcr.maze.state import INSIDE
 from longniang_pcr.maze.common import BEAT, halt, tap_key
 from longniang_pcr.maze.depart import note_relics
@@ -44,13 +45,31 @@ def on_result(ctx: Ctx, seen: Seen) -> None:
                 checkpoint.save_settlement(ctx)
                 ctx.log.say(f"      本局实得 {s.actual_score:,} 分。")
                 console.progress(score=f"{s.actual_score:,}")
-    tap_key(ctx, seen, "result.btn", "关闭（结算）" if btn == "close" else "下一步（结算）")
+    def remember_first_chest(frame: Seen) -> None:
+        if frame.page == "dlg_chest_result":
+            ctx.services.setdefault("initial_chest_frame", frame)
+
+    kwargs = {"on_arrival": remember_first_chest} if btn == "close" else {}
+    tap_key(ctx, seen, "result.btn", "关闭（结算）" if btn == "close" else "下一步（结算）", **kwargs)
 
 
 def on_chest(ctx: Ctx, seen: Seen) -> None:
     """宝箱开封结果：宝箱一开始是盖着的，点一下翻开，翻开以后才有「确认」。"""
     confirm_settlement(ctx)
-    if ctx.eyes.chest_open(seen.img):
+    opened = ctx.eyes.chest_open(seen.img)
+    if not ctx.services.get("initial_chest_checked"):
+        ctx.services["initial_chest_checked"] = True
+        first = ctx.services.pop("initial_chest_frame", None)
+        if first is None and ctx.came_from == "result":
+            first = seen
+        if (ctx.state.initial_gold_chests is None and first is not None
+                and not (opened if first is seen else ctx.eyes.chest_open(first.img))):
+            count = loot.initial_gold_count(first.img)
+            if count is not None:
+                ctx.state.initial_gold_chests = count
+                checkpoint.save_settlement(ctx)
+        ctx.log.event("settlement_initial_gold", count=ctx.state.initial_gold_chests)
+    if opened:
         ctx.log.shot(seen.img, "chest_result", png=True)
         note_relics(ctx, ctx.eyes.relic_names_in(seen.img) or [])
         tap_key(ctx, seen, "chest.ok", "确认（宝箱开封结果）")

@@ -167,8 +167,8 @@ def intro(log: RunLog, opts: RunOptions, cfg: dict[str, Any]) -> None:
                 log.say("  接着打时若无法恢复此前的战斗计数，本局会继续打最终首领。通关会结算并使用门票，分数以结算页为准。")
     else:
         guild = opts.queue[0][0] if opts.queue else GD.SCORE
-        log.say(f"  公会：{guild}。五个区域一路走到最终首领跟前就停下、任务结束——没有勾「使用门票」，"
-                "不打最终首领、不会用门票。停下以后这一局交给你。")
+        log.say(f"  公会：{guild}。没勾「使用门票」：这一轮只走一局，到了最终首领前再问你。"
+                "选择继续才会打最终首领并在结算时用 1 张票；否则保留当前局。")
     log.say("  编队、开局三人、招募、遗物、印记、公会管理协会：都问判断模块。事件照事件表。战斗里只点「立即发动」（全 SET）和四倍速。")
     log.say("  商店购买策略：" + ("看完整批货，按期望分数购买（V1.05）。" if opts.shop_expected else "按原有购买规则。"))
     if opts.keep_team:
@@ -273,7 +273,7 @@ def main(argv: list[str] | None = None, soak: int = 0) -> int:
     enemies = load_enemies(paths.PROJECT_ROOT / "data")
     if opts.brush_before and not opts.resume:
         try:
-            opening.preflight(opts, enemies, int(cfg["maze"]["difficulty"]))
+            opening.preflight(opts, enemies, int(cfg["maze"]["difficulty"]), require_installed=False)
         except opening.OpeningError as exc:
             log.say(f"  × {exc}")
             log.close()

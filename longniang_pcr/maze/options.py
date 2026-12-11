@@ -32,7 +32,7 @@ def _opt(default: Any, label: str, kind: str, remember: bool = True, lo: int = 0
 class RunOptions:
     queue: list = _opt([[guilds.SCORE, 1]], "公会排队", "queue",
                        note="每行一个公会和局数，打完一行再打下一行；成功打完才算一局。「刷分」= 让工具自己挑公会")
-    spend: bool = _opt(False, "使用门票（不勾选则停在最终首领前）", "bool", remember=False)
+    spend: bool = _opt(False, "使用门票（不勾选则到最终首领前再询问）", "bool", remember=False)
     settle: int = _opt(0, "到多少分才结算（0 = 不看分数）", "int", lo=0, hi=99999)
     resume: bool = _opt(False, "接着打进行中的一局", "bool", remember=False)
     brush_before: bool = _opt(False, "每次开始前刷开局", "bool",
@@ -44,8 +44,8 @@ class RunOptions:
     shop_expected: bool = _opt(False, "商店按期望分数购买（V1.05）", "bool",
                                note="先扫完整批货，再比较购买、刷新和留钱的预期得分。关闭时沿用原有购买规则")
     early_retreat: bool = _opt(True, "进最后一家店前先算一次分", "bool",
-                               note="进最后一个商店之前，按「现在的分数 + 商店最多再加 3600 分」算一次：连这个上限都到不了分数线，就直接撤退，省下逛商店的时间。"
-                                    "不会误杀——只有商店给满也到不了的局才会撤。")
+                               note="进最后一个商店前，若预计通关分数加 3600 仍低于分数线，就提前撤退。3600 是取舍用的实战阈值，不是商店最高可能得分。"
+                                    "想保留仍有机会达标的边缘局，可关闭此项。")
     high_star: bool = _opt(False, "选遗物奖励只选高星", "bool", group=PICK,
                            note="遗物三选一只在星数最高的几件里挑（挑哪件还是判断模块定）：高星的拿走了，商店更新出来的低星遗物更多，买起来更划算")
     perf: str = _opt(PF.DEFAULT, "性能档位", "choice", choices=PF.LEVELS, group=PERF, extra={"equiv": dict(PF.EQUIV)},
@@ -74,7 +74,7 @@ class RunOptions:
     opening_area2: str = _opt("任意", "区域 2 第 4 格", "choice", choices=("任意", "遗物", "商店"), group="opening")
     opening_area35: str = _opt("任意", "区域 3 / 5 第 3 格", "choice", choices=("任意", "遗物", "事件"), group="opening")
     opening_tries: int = _opt(20, "最多尝试（含首次）", "int", lo=1, hi=100, group="opening")
-    opening_replace: bool = _opt(False, "允许放弃开始前已存在的一局", "bool", remember=False, group="opening")
+    opening_replace: bool = _opt(False, "允许放弃开始前已存在的一局", "bool", group="opening")
     pause: int = _opt(0, "测试用：回到地图就停（1 = 这次打完一场以后；2 = 一到地图就停；3 = 同 1，另外每场开打前等你回答 y）", "int",
                       remember=False, lo=0, hi=3,
                       group="dev", note="只在测试版起作用（有 tools\\dev 文件夹）；界面不画这一项，测试时从接口传")

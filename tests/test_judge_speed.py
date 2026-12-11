@@ -18,6 +18,10 @@ class JudgeSpeedTest(unittest.TestCase):
             self.assertEqual(search.piece_size(96, False, now + 1.0, now), 9)     # 剩 1 秒：三成 = 9 场
             self.assertEqual(search.piece_size(96, False, now + 0.1, now), 0)     # 连 4 场都装不下：不发
             self.assertEqual(search.piece_size(96, False, None, now), 30)         # 没时限：按 1 秒的量
+            self.assertEqual(search.piece_size(96, False, now + 0.2, now), 1)     # 不被四场最小值顶穿
+            search._RATE.clear()
+            self.assertEqual(search.piece_size(96, False, now - 0.1, now), 0)
+            self.assertEqual(search.piece_size(96, False, now + 1.0, now), 6)
         finally:
             search._RATE.clear()
             search._RATE.update(old)

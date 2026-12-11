@@ -122,6 +122,7 @@ def save_settlement(ctx: Ctx, *, recorded: bool = False) -> None:
                  "game_id": s.game_id, "guild": s.guild, "actual_score": s.actual_score,
                  "page": s.last_page, "game_at": s.game_at,
                  "chars": s.hud.chars, "relics": s.hud.relics, "inventory": s.settlement_relics,
+                 "initial_gold_chests": s.initial_gold_chests,
                  "bosses": s.defeated_bosses, "partial": s.took_over and s.played_before is None,
                  "seconds": (s.played_before or 0) + (time.monotonic() - s.game_started if s.game_started else 0)})
 
@@ -155,6 +156,9 @@ def restore_settlement(ctx: Ctx) -> None:
     s.actual_score = data.get("actual_score")
     s.hud.chars, s.hud.relics = data.get("chars"), data.get("relics")
     s.settlement_relics = data.get("inventory")
+    count = data.get("initial_gold_chests")
+    if type(count) is int and 0 <= count <= 24:
+        s.initial_gold_chests = count
     s.defeated_bosses = {int(area): name for area, name in (data.get("bosses") or {}).items()}
     if not data.get("partial"):
         s.played_before = data.get("seconds")

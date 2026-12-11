@@ -15,7 +15,7 @@ from longniang_pcr.ops.runner import Seen
 from longniang_pcr.maze.state import INSIDE
 from longniang_pcr.ops.vision import cards as CD
 from longniang_pcr.ops.vision import shop as SH
-from longniang_pcr.maze.common import BEAT, tap_key, tap_wait
+from longniang_pcr.maze.common import BEAT, took, tap_key, tap_wait
 from longniang_pcr.maze.loop import Ctx, Page
 
 SHOP_DRAG = ((434.0, 520.0), (434.0, 330.0))     # 把商品列表往上拖一截：从哪到哪
@@ -414,7 +414,7 @@ def on_bought(ctx: Ctx, seen: Seen) -> None:
                         ctx.log.say(f"      购买回执确认遗物：{actual['名字']}。")
                         ctx.log.event("shop_relic_confirmed", relic=rid, stars=stars)
                         break
-    if tap_key(ctx, seen, "bought.ok", "确认（购买完毕）") != "changed" and pend is v.late_receipt:
+    if took(tap_key(ctx, seen, "bought.ok", "确认（购买完毕）")) and pend is v.late_receipt:
         v.late_receipt = None
 
 
@@ -460,7 +460,7 @@ def on_refresh(ctx: Ctx, seen: Seen) -> None:
 
 def on_exit(ctx: Ctx, seen: Seen) -> None:
     """商店确认（要离开商店吗）：确认。这一家逛完了，下一家重新开始记。"""
-    if tap_key(ctx, seen, "shop_exit.ok", "确认（退出商店）") != "changed":
+    if took(tap_key(ctx, seen, "shop_exit.ok", "确认（退出商店）")):
         ctx.services.pop("shop", None)
 
 

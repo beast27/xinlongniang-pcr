@@ -100,7 +100,7 @@ class Session:
         if seen.page == "lab_home":
             state.passes_before = self.eyes.passes(seen.img)
         try:
-            opening.preflight(opts, self.shared["enemies"], int(self.cfg["maze"]["difficulty"]))
+            opening.preflight(opts, self.shared["enemies"], int(self.cfg["maze"]["difficulty"]), require_installed=False)
             if self.opening_account_revision is None:
                 self.opening_account_revision = opening.load_login().revision
             snapshot = {}
@@ -200,6 +200,11 @@ class Session:
                 "characters": state.hud.chars, "relics": state.hud.relics, "strength": strength,
                 "seconds": round((state.played_before or 0) + elapsed, 1), "partial": partial,
                 "bosses": {str(area): name for area, name in state.defeated_bosses.items()}}
+        if cleared:
+            gold = state.initial_gold_chests
+            game["initial_gold_chests"] = gold
+            gold_text = f"{gold} 个" if gold is not None else "未确认（不按 0 计）"
+            self.log.say(f"  本局初始金箱：{gold_text}。")
         self.log.event("game_summary", **game)
         console.progress(stats_game=game)
 

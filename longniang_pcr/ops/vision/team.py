@@ -17,6 +17,7 @@ from dataclasses import dataclass
 import cv2
 import numpy as np
 
+from longniang_pcr.ops import ocr
 from longniang_pcr.ops.vision.pages import PageBook, to_norm
 
 COL_X0, COL_DX, COLS = 146, 141, 8
@@ -95,6 +96,49 @@ def sort_state(book: PageBook, img: np.ndarray) -> tuple[str | None, tuple[float
         lv = float(cv2.matchTemplate(roi, t, cv2.TM_CCOEFF_NORMED).max())
     box = (x - 96.0, y + 3.0, 112.0, max(12.0, h - 8.0))            # 文字到三条横线之间那一段，整块都在按钮里
     return ("lv" if lv >= SORT_LV_MIN else "other"), box, lv
+
+
+# Only the confirmed heading plus an unambiguous icon qualifies. Cache the
+# text crop (not the direction), so changing only the icon is read immediately.
+OTHER_SORT_WORDS = {"等级", "战力", "稀有度", "品级", "角色顺序", "加入顺序", "角色编号", "获得顺序", "我的顺序"}
+
+
+def formation_sort(book: PageBook, img: np.ndarray, view: str, cache: dict) -> str | None:
+    """Return front/back/other; None is unreadable, never a guessed sort."""
+    hits = []
+    for key in SORT_ICONS:
+        if key not in book.marks:
+            continue
+        score, box = book.find_mark(img, key)
+        hits.append((score, key, box))
+    if not hits:
+        return None
+    hits.sort(reverse=True)
+    score, key, (x, y, w, h) = hits[0]
+    threshold = max(0.82, float(book.marks[key].get("thr", 0.8)))
+    # Guard against matching scroll/card icons elsewhere in the same search region.
+    expected_y = {"opening": 131, "normal": 104, "boss": 197}[view]
+    if score < threshold or abs(x - 1041) > 15 or abs(y - expected_y) > 12:
+        return None
+    if len(hits) != 2 or score - hits[1][0] < 0.07:
+        return None
+    crop = to_norm(img)[y-4:y+h+4, x-132:x-11]
+    if crop.size == 0:
+        return None
+    stamp = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+    previous = cache.get(view)
+    if previous is not None and stamp.shape == previous[0].shape and float(cv2.absdiff(stamp, previous[0]).mean()) < 1.8:
+        label = previous[1]
+    else:
+        words = ocr.read_items_or_none(cv2.resize(crop, None, fx=2, fy=2))
+        if words is None:
+            return None
+        labels = ["".join(t.split()) for t, _box, confidence in words if confidence >= 0.85]
+        label = labels[0] if len(labels) == 1 else ""
+        cache[view] = (stamp, label)
+    if label == "编组顺序":
+        return "front" if key == "sort_icon_up" else "back"
+    return "other" if label in OTHER_SORT_WORDS else None
 
 
 def sort_lv_selected(img: np.ndarray) -> bool:

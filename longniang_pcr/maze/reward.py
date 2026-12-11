@@ -103,7 +103,7 @@ def on_recruit(ctx: Ctx, seen: Seen) -> None:
     who = ctx.eyes.names.name(cands[pick]) if pick < len(cands) and cands[pick] is not None else "没认出来的那个"
     ctx.log.say(f"      招募三选一：{show}。{ch.by}选第 {pick + 1} 个（{who}）。{ch.reason}")
     _record(ctx, "选人", cands, pick, ch)
-    res = tap_wait(ctx, seen, btns[pick], f"选择第 {pick + 1} 个（{who}）", think=True)
+    res = tap_wait(ctx, seen, btns[pick], f"选择第 {pick + 1} 个（{who}）", think=True, fast=True)
     if _after(ctx, "选人", cands, pick, res) and pick < len(cands) and cands[pick] is not None:
         unit = cands[pick]                     # 点成了才记进名单；认不出来的等「角色加入」对话框再认一次
         borrowed_of = ctx.services.get("expected_borrowed")
@@ -126,7 +126,7 @@ def on_item(ctx: Ctx, seen: Seen) -> None:
         if chosen:
             ctx.log.say(f"      这个印记要自己选人的话，判断模块说选：{chosen}。")
         _record(ctx, "印记", marks, pick, ch)
-        if _after(ctx, "印记", marks, pick, tap_wait(ctx, seen, btns[pick], f"选择第 {pick + 1} 个（{what}）", think=True)):
+        if _after(ctx, "印记", marks, pick, tap_wait(ctx, seen, btns[pick], f"选择第 {pick + 1} 个（{what}）", think=True, fast=True)):
             t.mark_wait_until = time.monotonic() + 4.0
         return
     relics = ctx.eyes.relics(seen.img)
@@ -148,7 +148,7 @@ def on_item(ctx: Ctx, seen: Seen) -> None:
     what = relic_text(ctx, relics[pick]) if pick < len(relics) else "？"
     ctx.log.say(f"      遗物三选一：{show}。{ch.by}选第 {pick + 1} 个（{what}）。{ch.reason}")
     _record(ctx, "选遗物", relics, pick, ch)
-    res = tap_wait(ctx, seen, btns[pick], f"选择第 {pick + 1} 个（{what}）", think=True)
+    res = tap_wait(ctx, seen, btns[pick], f"选择第 {pick + 1} 个（{what}）", think=True, fast=True)
     if _after(ctx, "选遗物", relics, pick, res) and pick < len(relics) and relics[pick] is not None:
         s.gain_relic(relics[pick])               # 点成了当场记下；连系列都没认出来的记不了，之后地图上的遗物数会对不上、照少一件算
 

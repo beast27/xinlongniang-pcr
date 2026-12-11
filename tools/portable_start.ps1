@@ -6,24 +6,16 @@ $runtime = Join-Path $root 'runtime'
 $lock = $null
 $transcribing = $false
 
-# 2026-12-10：DSH（以及同类 Windows 沙箱）会把整个工作区标成「低完整性」，
-# 程序目录和 新龙娘pcr.exe 会继承这个标签，Windows 就把它们当成不可信：
-# 启动时 SmartScreen/未签名提示，浏览器应用窗口一片空白（页面不加载）。
-# 启动前自检一次：发现是 Low 就改回 Medium。只改标签，不动文件内容和所有者；
-# 已经是 Medium 时这里是一次空操作。
+# 诊断低完整性，不在便携启动时静默修改整棵目录的完整性标签。
+# SDDL 的 SID 和 LW 别名不随系统语言变化；读取不了时不推断标签或白屏根因。
 try {
-    $labelText = (& icacls.exe $root 2>$null | Out-String)
-    if ($labelText -match 'Low Mandatory Level') {
-        Write-Host '程序目录的完整性标签是「低」（Windows 会当成不可信，界面会白屏），正在改回正常……'
-        & icacls.exe $root /setintegritylevel '(OI)(CI)M' /T /C 2>&1 | Out-Null
-        if (Test-Path -LiteralPath (Join-Path $runtime 'setup.log')) {
-            $line = '{0} 程序目录的完整性标签是 Low（Windows 当成不可信），已改回 Medium。' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss')
-            Add-Content -LiteralPath (Join-Path $runtime 'setup.log') -Value $line -Encoding UTF8
-        }
+    $sections = [System.Security.AccessControl.AccessControlSections]::All
+    $sddl = (Get-Acl -LiteralPath $root -Audit).GetSecurityDescriptorSddlForm($sections)
+    if ($sddl -match '\(ML;[^)]*;(?:LW|S-1-16-4096)\)') {
+        Write-Warning '程序根目录带低完整性标签；如启动异常，建议把便携版放到普通用户目录再试。未修改权限。'
     }
 } catch {
-    Write-Host ('检查/修复程序目录完整性标签失败：{0}' -f $_.Exception.Message)
-    Write-Host '如果启动正常可以忽略；如果界面白屏，请把这段输出发回来。'
+    Write-Verbose '无法读取完整性标签；未修改权限。'
 }
 
 function Test-PythonArchive($file) {

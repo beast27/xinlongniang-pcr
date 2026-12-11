@@ -16,6 +16,7 @@ from longniang_pcr.maze import events
 from longniang_pcr import paths
 from longniang_pcr.ops import afk, rules
 from longniang_pcr.judge import BATTLE_CN
+from longniang_pcr.judge.search import SEEDS
 from longniang_pcr.ops.layout import BOX
 from longniang_pcr.ops.runner import Halt, Seen
 from longniang_pcr.maze.state import INSIDE, Fight
@@ -367,6 +368,33 @@ def hp_share(f: Fight) -> float | None:
     return round(max(0.0, min(1.0, 1.0 - f.hp / f.hp_top)), 4)
 
 
+def _training_hint(ctx: Ctx, f: Fight) -> None:
+    """只给同一关卡、整队多种子均胜却实战失败的方案做提示，不改编队或重打。"""
+    p = f.predicted
+    if not f.quest or p.get("赢") is not True or p.get("接力") or len(f.teams) != 1:
+        return
+    if p.get("复核种子") != len(SEEDS) or p.get("胜率", 1.0) != 1.0:
+        return
+    lineup = list(f.teams[0])
+    if f.verified_hint_key != (f.quest, f.attempt, tuple(lineup)):
+        return                       # 保留队、保险队或重打不能拿旧关卡/旧尝试的预测作证
+    if (len(lineup) != 5 or len(set(lineup)) != 5 or f.plan_roster is None or f.plan_borrowed is None
+            or not set(lineup) <= set(f.plan_roster) or not set(lineup) <= set(ctx.state.roster)):
+        return
+    assumed_npc = set(f.plan_borrowed)
+    if set(lineup) & (assumed_npc ^ set(ctx.state.borrowed)):
+        return                       # 阵容的模拟练度口径已变化，不能说是同一次模拟
+    npc = [u for u in lineup if u in assumed_npc]
+    use_ex_check = f"；模拟按 NPC（无 EX）计算的是 {names(ctx, npc)}，请核对这些人在游戏里是否也用 NPC 练度" if npc else ""
+    ctx.log.say(f"      练度核对提醒：{names(ctx, lineup)} 在这一关模拟 {len(SEEDS)}/{len(SEEDS)} 个种子全胜，"
+                "实战却输了。可能是本地资料和游戏不一致，也可能是战斗随机性。请打开当前账号档案的「角色与练度」，"
+                "对照这五人的等级、品级、专一／专二及实战 EX 配置"
+                f"{use_ex_check}。这条提醒不影响正常重试。")
+    ctx.log.event("battle_training_check", area=ctx.state.area, quest=f.quest, enemy=f.enemy,
+                  attempt=f.attempt + 1, team=lineup, assumed_npc=npc, verified_seeds=len(SEEDS),
+                  actual_result="lose")
+
+
 def _finish(ctx: Ctx, f: Fight, won: bool, real: float, game: int | None, waived: bool = False) -> None:
     """一次战斗出结果了：记账，写战斗记录。输了的队记到这一场上，下一次问判断模块时排除。"""
     s = ctx.state
@@ -378,6 +406,8 @@ def _finish(ctx: Ctx, f: Fight, won: bool, real: float, game: int | None, waived
                     + (f"（判断模块预计{'能赢' if f.predicted.get('赢') else f'打掉 {pred * 100:.0f}%' if isinstance(pred, (int, float)) else '赢不了'}）" if f.predicted else ""))
     f.result, f.game_seconds, f.waived = won, game, waived
     ctx.services["battles_this_run"] = int(ctx.services.get("battles_this_run", 0)) + 1
+    if not won and not f.logged:
+        _training_hint(ctx, f)
     _record(ctx, f, won, real, game)
     if won:
         if f.kind in s.wins:

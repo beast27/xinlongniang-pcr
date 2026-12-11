@@ -1,11 +1,15 @@
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 from types import SimpleNamespace as NS
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from longniang_pcr.maze import team
 from longniang_pcr.maze.eyes import ListCard, TeamScreen
 from longniang_pcr.maze.options import RunOptions
-from longniang_pcr.maze.state import Fight, RunState
+from longniang_pcr.maze.state import INSIDE, Fight, RunState
+from longniang_pcr.ops.runner import Halt
 
 
 UID = 120901
@@ -23,27 +27,48 @@ def context(target):
 
 
 class TeamIdentityTest(unittest.TestCase):
-    def test_final_boss_degrades_to_the_member_lineup_instead_of_dropping_the_lap(self):
-        c = context([UID])
-        c.state.area = 5
-        c.state.fight = Fight(kind="boss")
-        c.state.roster = [1, 2, 3, 4, 5]
-        ts = TeamScreen(member_units=[1, 2, 3, 4, 5])
-        self.assertTrue(team._degrade_final(c, NS(img=object()), ts, team.EditStuck("身份对不上")))
-        self.assertEqual(c.state.fight.teams, [[1, 2, 3, 4, 5]])
-        self.assertIn("编队核对失败", c.state.fight.reason)
-        c.log.event.assert_called_with("team_degraded", reason="身份对不上", team=[1, 2, 3, 4, 5], area=5, attempt=0)
+    def test_actual_retry_handler_stops_after_two_reopens_and_keeps_plan(self):
+        for area, kind in ((4, "normal"), (5, "boss")):
+            with self.subTest(area=area), TemporaryDirectory() as dest:
+                c = context([1, 2, 3, 4, 5])
+                c.state.stage, c.state.area, c.state.fight.kind = INSIDE, area, kind
+                c.log.dir = Path(dest)
+                c.keep_going = Mock()
+                c.eyes.team.return_value = TeamScreen(boss_tab=2 if kind == "boss" else 0,
+                                                      member_units=[6, 7, 8, 9, 10])
+                seen = NS(page="team", img=object())
+                with (patch.object(team, "_edit", side_effect=team.EditStuck("验证冲突")),
+                      patch.object(team, "_clear_final_back_teams", return_value=True),
+                      patch.object(team, "_reopen") as reopen):
+                    for count in (1, 2):
+                        team.on_team(c, seen)
+                        self.assertEqual(c.services["team_reopens"], count)
+                        team.reset(c, preserve_reopens=True)  # 战斗准备页重新进入编队时保留计数
+                    with self.assertRaisesRegex(Halt, "保留当前局"):
+                        team.on_team(c, seen)
+                self.assertEqual(reopen.call_count, 2)
+                self.assertEqual(c.state.fight.teams, [[1, 2, 3, 4, 5]])
+                evidence = json.loads((Path(dest) / "team_incident.json").read_text(encoding="utf-8"))
+                self.assertEqual((evidence["reopens"], evidence["members"]), (2, [6, 7, 8, 9, 10]))
+                c.r.tap.assert_not_called()
 
-    def test_degrade_needs_five_known_members_and_a_final_boss(self):
+    def test_unknown_list_identity_is_not_a_click_target(self):
+        ts = TeamScreen()
+        unknown = ListCard(4, None, False, False, BOX, 0)
+        self.assertEqual(team._click_identity(ts, team.Edit(0), "add", 4, UID, unknown, None),
+                         "identity_unknown")
+
+    def test_ex_cancel_stuck_keeps_retry_pending_and_does_not_confirm(self):
         c = context([UID])
-        c.state.area = 5
-        c.state.fight = Fight(kind="boss")
-        c.state.roster = [1, 2, 3, 4, 5]
-        bad = TeamScreen(member_units=[1, 2, None, None, None])
-        self.assertFalse(team._degrade_final(c, NS(img=object()), bad, team.EditStuck("x")))
-        c.state.area = 4
-        full = TeamScreen(member_units=[1, 2, 3, 4, 5])
-        self.assertFalse(team._degrade_final(c, NS(img=object()), full, team.EditStuck("x")))
+        ed = team.Edit(1)
+        c.services.update(edit=ed, auto_dead=(ed,))
+        with patch.object(team, "tap_wait", side_effect=["stuck", "tapped"]):
+            team.on_equip(c, NS(img=None))
+            self.assertFalse(ed.equipped)
+            self.assertIn("auto_dead", c.services)
+            team.on_equip(c, NS(img=None))
+        self.assertTrue(ed.equipped)
+        self.assertNotIn("auto_dead", c.services)
 
     def test_identity_conflicts_and_unknown_never_click_and_report_distinct_evidence(self):
         cases = ((UID + 1, dict(), "unit_conflict"),
@@ -60,7 +85,7 @@ class TeamIdentityTest(unittest.TestCase):
                 self.assertEqual(args[0], "team_identity_conflict")
                 self.assertEqual((data["failure"], data["expected_unit"]), (reason, UID))
                 self.assertEqual((data["shot"], data["previous_action_shot"]), ("shots/conflict.png", "shots/previous.png"))
-                c.services["team_reopens"] = 1
+                c.services["team_reopens"] = team.MAX_REOPENS
                 for _ in range(team.CHECK_WAITS - 1):
                     self.assertFalse(team._apply(c, seen, ts, ed))
                 with self.assertRaises(team.EditStuck):

@@ -253,8 +253,11 @@ class WalkTests(unittest.TestCase):
     def test_final_boss_holds_without_ticket_authorization(self):
         self.state.enter_area(5)
         self.show([tile(400, 416, "boss", True)], area=5)
-        with patch.object(checkpoint, "save"):
+        self.ctx.r.t0 = 0.0
+        with (patch.object(checkpoint, "save"),
+              patch.object(walking.console, "ask_stoppable", return_value="stop") as ask):
             result = walking.on_map(self.ctx, frame("map"))
+        ask.assert_called_once()
         self.assertTrue(result.hold)
         self.ctx.r.tap.assert_not_called()
 

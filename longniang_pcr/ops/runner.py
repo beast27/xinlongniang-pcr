@@ -15,7 +15,7 @@ from typing import Any, Callable
 
 import numpy as np
 
-from longniang_pcr.ops.human import LATE_MS, Human
+from longniang_pcr.ops.human import LATE_MS, Human, TapRecord
 from longniang_pcr.ui.runlog import RunLog
 from longniang_pcr.ops.stop import StopFlag, Stopped
 from longniang_pcr.ops.vision.pages import NORM_H, NORM_W, PageBook, PageResult
@@ -40,6 +40,10 @@ class Limits:
     settle: float = 0.25                         # 一个页面至少连续出现这么久才算数
     settle_pages: dict[str, float] = field(default_factory=lambda: {"map": 1.2})
     # ↑ 地图要多等一会儿：对话框弹出来之前，地图会先露出来将近 1 秒（演练里实测）
+
+
+POST_TAP_POLL = 0.12          # 只在快速 MuMu 截图下短时复查
+POST_TAP_WINDOW = 1.0
 
 
 REACT_FLOOR = 0.12          # 画面早就看到了、想的时间也够了：点之前最少还是留这么一小下
@@ -78,6 +82,7 @@ class Runner:
         self.hands: Any = None                       # 你手动操作模拟器时先让一让（hands.Hands）；没挂就和以前一样
         self.helper: Any = None                      # 认不出的画面等过时限以后先问它（只在开发用的电脑上有，见 tools/dev/claude_help.py）
         self.hands_poll = 0.5
+        self._post_tap_watch: tuple[str, float] | None = None
         self.settled: str | None = None              # 流程刚自己等过这个页面稳定（见 observe）：下一次看到它不用再多看一眼
         self.hand_asks: list[float] = []             # 认不出画面、请你手动点过去的那几次：每次等了多少秒（流程靠它知道“画面被你动过”）
         self.press_held: list[float] = []            # 每一下实际按了多久（毫秒）：运行结束时报「抬手晚了」几次（查点击被当成长按用）
@@ -161,9 +166,12 @@ class Runner:
         self.log.say(f"      截不到模拟器的画面（{first}）：模拟器可能一时卡住了，每 {SHOT_POLL_S:.0f} 秒再试一次，"
                      f"最多等 {SHOT_WAIT_S / 60:.0f} 分钟。")
         self.log.event("screen_lost", why=str(first))
-        t0, last = time.time(), first
-        while time.time() - t0 < SHOT_WAIT_S:
-            self.stop.sleep(SHOT_POLL_S)
+        t0, last = time.monotonic(), first
+        deadline = t0 + SHOT_WAIT_S
+        while (left := deadline - time.monotonic()) > 0:
+            self.stop.sleep(min(SHOT_POLL_S, left))
+            if time.monotonic() >= deadline:
+                break
             try:
                 img = self.dev.screenshot()
             except Exception as e:  # noqa: BLE001
@@ -171,7 +179,7 @@ class Runner:
                     raise
                 last = e
                 continue
-            waited = time.time() - t0
+            waited = time.monotonic() - t0
             self.t0 += waited                        # 等画面的这段时间不算进时间上限
             self.log.say(f"      又截到画面了（等了 {waited:.0f} 秒），接着走。")
             self.log.event("screen_back", seconds=round(waited))
@@ -274,7 +282,9 @@ class Runner:
                 files = self.log.dump_recent("stuck")
                 self.log.event("halt", why="stuck", shots=files)
                 raise Halt(f"等了 {now - start:.0f} 秒，画面一直没有停在能操作的页面上")
-            self.stop.sleep(self.limits.poll)
+            watch = self._post_tap_watch
+            until = watch[1] if watch is not None and watch[0] == s.page and s.res.known and not s.res.wait else 0.0
+            self.stop.sleep(self._post_tap_delay(until))
 
     def hand_over(self, seen: Seen, what: str) -> None:
         """这一步工具拿不准：单步模式下请你来点，点完回车；自动模式下直接停。"""
@@ -302,16 +312,64 @@ class Runner:
         self.log.say(f"      点了「{label}」以后页面没变：补发一次抬手（游戏可能没收到刚才那一下的抬手，还当按着）。")
         self.log.event("release_extra", page=seen.page, label=label, up=codes)
 
-    def wait_leave(self, page: str, timeout: float = 8.0) -> bool:
-        """等当前页面消失（点击生效的标志）。超时返回 False。"""
-        end = time.time() + timeout
-        while time.time() < end:
+    def _fast_capture(self) -> bool:
+        # ADB 抓图成本高；单步模式优先保持原交互节奏。
+        return not self.step_mode and getattr(getattr(self.dev, "grabber", None), "name", None) == "MuMu 接口"
+
+    def _post_tap_delay(self, until: float) -> float:
+        left = until - time.monotonic()
+        if left > 0 and self._fast_capture():
+            return min(self.limits.poll, POST_TAP_POLL, left)
+        return self.limits.poll
+
+    def pause_after_team_tap(self, page: str, fallback: float, *, arm: bool = False) -> bool:
+        """只让接下来的编队页多看几眼；不跳过 observe 原有的页面判稳。"""
+        if arm and page == "dlg_team" and self._fast_capture():
+            self._post_tap_watch = (page, time.monotonic() + POST_TAP_WINDOW)
+        watch = self._post_tap_watch
+        until = watch[1] if watch is not None and watch[0] == page else 0.0
+        fast = until > time.monotonic() and self._fast_capture()
+        self.pause(min(fallback, self._post_tap_delay(until)) if fast else fallback)
+        return fast
+
+    def wait_leave(self, page: str, timeout: float = 8.0, *, fast: bool = False,
+                   opening_navigation: bool = False, on_arrival=None) -> bool:
+        """等认识的、不是过渡帧的新页面；快速档只缩短前一秒的截屏间隔。"""
+        started = time.monotonic()
+        end = started + timeout
+        until = started + POST_TAP_WINDOW if fast else 0.0
+        fast_reads, reads = 0, 0
+        next_page = None
+        dialog_since: float | None = None
+        while time.monotonic() < end:
             self._check_limits()
             s = self.look()
-            if s.page != page:
-                return True
-            self.stop.sleep(self.limits.poll)
-        return False
+            reads += 1
+            if opening_navigation and self.recovery is not None and not s.res.known and s.res.bar_y is not None:
+                now = time.monotonic()
+                if dialog_since is None:
+                    dialog_since = now
+                if self.recovery.try_fix(s, now - dialog_since, opening_navigation=True):
+                    self.log.event("opening_nav_recover", page=page,
+                                   elapsed_ms=round((time.monotonic() - started) * 1000))
+                    return True                 # 已交还恢复流程，不再补抬手；不是确认已进迷宫
+            else:
+                dialog_since = None
+            if s.page != page and s.res.known and not s.res.wait:
+                next_page = s.page
+                if on_arrival is not None:
+                    on_arrival(s)
+                break
+            interval = self._post_tap_delay(until) if fast else self.limits.poll
+            fast_reads += interval < self.limits.poll
+            left = end - time.monotonic()
+            if left > 0:
+                self.stop.sleep(min(interval, left))
+        if fast:
+            self.log.event("post_tap_confirm", action="page_leave", page=page, next_page=next_page,
+                           elapsed_ms=round((time.monotonic() - started) * 1000),
+                           reads=reads, fast_intervals=fast_reads, confirmed=next_page is not None)
+        return next_page is not None
 
     # ---- 点 ----
     def swipe(self, seen: Seen, start: tuple[float, float], end: tuple[float, float], label: str,
@@ -407,9 +465,18 @@ class Runner:
             self.log.say(f"      画面已经变成「{again.res.name}」了，这一下不点，重新看。")
             self.log.event("skip_changed", page=seen.page, now=again.page, label=label)
             return "changed"
+        self._press(seen, dbox, label, card, shot)
+        if not self.step_mode:
+            self.log.did(f"  {seen.res.name}：点「{label}」")
+        return "tapped"
+
+
+    def _press(self, seen: Seen, dbox: NBox, label: str, card: bool, shot: str | None,
+               *, allow_idle: bool = True) -> TapRecord:
         self._own_touch(True)
         try:
-            rec = self.human.tap(dbox, label, card=card)
+            kwargs = {} if allow_idle else {"allow_idle": False}
+            rec = self.human.tap(dbox, label, card=card, **kwargs)
         finally:
             self._own_touch(False)
         self.taps += 1
@@ -426,9 +493,45 @@ class Runner:
             ok = rec.up[-1] == 0
             self.log.say(f"      抬手第一次没送进去（接口返回 {rec.up[0]}），补发了一次，{'这次成功' if ok else '还是没成功'}。", detail=ok)
         self.log.say(f"      点了 ({rec.x}, {rec.y})，按了 {rec.press_ms:.0f} 毫秒", detail=True)
-        if not self.step_mode:
-            self.log.did(f"  {seen.res.name}：点「{label}」")
-        return "tapped"
+        return rec
+
+    def tap_card_series(self, seen: Seen, box: NBox, count: int, label: str,
+                        confirm: Callable[[Seen], bool]) -> tuple[int, bool]:
+        """仅供关底清旧编队。同一个成员槽，头尾确认；中间不读图。返回发出次数及触摸是否正常。"""
+        if self.step_mode or seen.page != "dlg_team" or not 2 <= count <= 5:
+            return 0, False
+        self._check_limits()
+        if self.yield_to_hands(seen.page):
+            return 0, False
+        again = self.look()
+        if again.page != seen.page or not confirm(again):
+            return 0, False
+        dbox = self.to_device(box)
+        shot = self.log.shot(_mark(again.img, dbox), f"{seen.page}_clear_{self.step_no + 1:02d}")
+        self.log.say(f"      {label}：连点 {count} 次，结束后核对成员栏。")
+        start = time.monotonic()
+        sent, clean = 0, True
+        for i in range(count):
+            self._check_limits()
+            # 短间隔会落在常规鼠标屏蔽期内；指针若正在模拟器里按下，宁可让手。
+            if self.hands is not None:
+                self.hands.sample(between_touches=True)
+            if self.yield_to_hands(seen.page):
+                clean = False
+                break
+            pressed = time.monotonic()
+            self.step_no += 1
+            rec = self._press(again, dbox, label, True, shot, allow_idle=False)
+            sent += 1
+            if (getattr(self.dev, "last_down", None) != 0 or rec.up != [0]
+                    or rec.held_ms > LATE_MS):
+                clean = False
+                break
+            if i + 1 < count:
+                self.stop.sleep(max(0.0, 0.180 - (time.monotonic() - pressed)))
+        self.log.event("final_team_clear_presses", requested=count, sent=sent, clean=clean,
+                       elapsed_ms=round((time.monotonic() - start) * 1000))
+        return sent, clean
 
 
 def _arrow(img: np.ndarray, p0: tuple[float, float], p1: tuple[float, float]) -> np.ndarray:

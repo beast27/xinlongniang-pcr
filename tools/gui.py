@@ -19,6 +19,7 @@ import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Any
 
 TOOLS = Path(__file__).resolve().parent
@@ -204,6 +205,7 @@ class Launcher:
         self.why = ""                       # 这一项里「停下了 / 出错」的那一行
         self.facts: dict[str, Any] = {}     # 跑到哪了（脚本用 console.progress 报上来的）
         self.prefs_path = prefs_path or (state_dir() / "gui_prefs.json")
+        self._prefs_received: dict[tuple[str, str], int] = {}
         self.sim = SimKeeper(self.root, note=self.note, busy=self.running, account_path=lambda: self.profile().account)
         self.restart = 0.0                  # 新龙娘pcr 换上了新版本的时刻（0 = 没有）：界面该重新打开了
         self.first = first_needed(self.root)  # 还没做过首次设置：界面最上面出一栏
@@ -367,7 +369,7 @@ class Launcher:
             if run_opts.opening_only or (run_opts.brush_before and (not run_opts.resume or run_opts.spend)):
                 try:
                     opening.preflight(run_opts, load_enemies(self.root / "data"),
-                                      None if run_opts.opening_only else int(config.load(profile)["maze"]["difficulty"]))
+                                      None if run_opts.opening_only else int(config.load(profile)["maze"]["difficulty"]), require_installed=False)
                     account_revision = opening.load_login().revision
                 except opening.OpeningError as exc:
                     return False, str(exc)
@@ -422,13 +424,17 @@ class Launcher:
 
     def account_editor(self) -> dict:
         try:
-            return manual.editor_payload(self.profile().account, self.account_catalog())
+            with self.action_lock:
+                profile = self.profile()
+                return {**manual.editor_payload(profile.account, self.account_catalog()), "profile": profile.key}
         except (OSError, ValueError, TypeError, KeyError) as e:
             return {"ok": False, "msg": f"读取账号数据失败：{e}"}
 
     def enhancement_editor(self) -> dict:
         try:
-            return manual.enhancement_payload(self.profile().account, self.account_catalog())
+            with self.action_lock:
+                profile = self.profile()
+                return {**manual.enhancement_payload(profile.account, self.account_catalog()), "profile": profile.key}
         except (OSError, ValueError, TypeError, KeyError) as e:
             return {"ok": False, "msg": f"读取账号强化失败：{e}"}
 
@@ -437,8 +443,8 @@ class Launcher:
         防止「在 A 打开编辑器 → 切到 B → 保存」把 A 的数据写进 B。"""
         cur = self.profile()
         key = body.get("profile")
-        if key is not None and key != cur.key:
-            return None, "账号已切换，请重新打开「角色与练度」后再保存。"
+        if not isinstance(key, str) or key != cur.key:
+            return None, "档案缺失或账号已切换，请重新打开编辑器后再保存。"
         return cur, ""
 
     def save_account(self, body: dict) -> tuple[bool, str]:
@@ -525,28 +531,70 @@ class Launcher:
             shared.update({key: local.get(key, {}) for key in ("maze", "opening")})
         return shared
 
-    def _write_prefs(self, d: dict[str, Any], path: Path | None = None) -> None:
+    def _write_prefs(self, d: dict[str, Any], path: Path | None = None) -> bool:
         path = self.prefs_path if path is None else path
+        tmp: Path | None = None
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(json.dumps(d, ensure_ascii=False), encoding="utf-8")
+            with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as stream:
+                tmp = Path(stream.name)
+                json.dump(d, stream, ensure_ascii=False)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(tmp, path)
+            return True
         except OSError as e:
             self.note(f"  ! 上次的选择没存上：{e}")
+            return False
+        finally:
+            if tmp is not None:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
     def save_prefs(self, opts: RunOptions, submitted: dict[str, Any], opening_only: bool = False,
-                   profile: profiles.Profile | None = None) -> None:
+                   profile: profiles.Profile | None = None) -> bool:
         profile = self.profile() if profile is None else profile
         prefs = self.load_prefs(profile)
         settings = opts.to_dict(remembered_only=True)
         if not opening_only:
-            prefs["maze"] = {name: value for name, value in settings.items() if not name.startswith("opening_")}
+            maze = dict(prefs.get("maze") or {})
+            maze.update({name: value for name, value in settings.items()
+                         if not name.startswith("opening_") and name in submitted})
+            prefs["maze"] = maze
         saved = {name: value for name, value in (prefs.get("opening") or {}).items() if name in settings}
         saved.update({name: value for name, value in settings.items() if name.startswith("opening_") and name in submitted})
         prefs["opening"] = saved
         if profile.key == profiles.LEGACY:
-            self._write_prefs(prefs)
-        else:
-            self._write_prefs({"maze": prefs.get("maze", {}), "opening": saved}, profile.root / "gui_prefs.json")
+            return self._write_prefs(prefs)
+        return self._write_prefs({"maze": prefs.get("maze", {}), "opening": saved}, profile.root / "gui_prefs.json")
+
+    def receive_prefs(self, body: dict[str, Any]) -> tuple[bool, str]:
+        """同一页面的旧请求不能覆盖关窗时送到的新快照；写失败保持可重试。"""
+        values, client, seq = body.get("opts"), body.get("client"), body.get("seq")
+        if not isinstance(values, dict):
+            return False, "选项格式有误。"
+        key = None
+        if client is not None or seq is not None:
+            if not isinstance(client, str) or not re.fullmatch(r"[a-z0-9-]{1,64}", client) or type(seq) is not int or seq < 1:
+                return False, "保存序号格式有误。"
+            key = client
+        with self.action_lock:
+            profile = self.profile()
+            if body.get("profile") != profile.key:
+                return False, "账号已切换，设置未保存到其他档案。"
+            receipt = (profile.key, key) if key is not None else None
+            if receipt is not None and seq <= self._prefs_received.get(receipt, 0):
+                return True, ""
+            if not self.save_prefs(RunOptions.from_dict(values), values, profile=profile):
+                return False, "设置未写入，请检查程序目录是否可写后重试。"
+            if receipt is not None:
+                self._prefs_received.pop(receipt, None)
+                self._prefs_received[receipt] = seq
+                if len(self._prefs_received) > 128:
+                    self._prefs_received.pop(next(iter(self._prefs_received)))
+            return True, ""
 
     def change_opening_account(self, body: dict[str, Any]) -> dict[str, Any]:
         with self.action_lock:
@@ -590,9 +638,10 @@ class Launcher:
 
     def set_flag(self, name: str, value: bool = True) -> None:
         """记一个记号：「已经提醒过」（首次开局前的提醒），或者测试那一栏里的开关（认不出的画面问 Claude）。"""
-        d = self._read_prefs(self.prefs_path)
-        d.setdefault("flags", {})[name] = bool(value)
-        self._write_prefs(d)
+        with self.action_lock:
+            d = self._read_prefs(self.prefs_path)
+            d.setdefault("flags", {})[name] = bool(value)
+            self._write_prefs(d)
 
     def devmode(self) -> bool:
         """开发版 = 带着 tools/dev 这个文件夹。正式版不带它：「测试」「模拟和账号」两栏都没有。"""
@@ -825,24 +874,17 @@ class Server:
                 elif path == "/api/quit":
                     ok, msg = True, ""
                     outer.quit.set()
-                elif path == "/api/restart":                 # 页面看到「更新好了」以后叫的：这个后台退出，main() 接着重新打开
+                elif path == "/api/restart":                 # 更新后先保存，再关后台
                     ok, msg = bool(la.restart), "" if la.restart else "没有更新过，不用重新打开"
-                    if la.restart:
+                    if ok and isinstance(body.get("prefs"), dict):
+                        ok, msg = la.receive_prefs(body["prefs"])
+                    if ok:
                         outer.quit.set()
                 elif path == "/api/bye":
-                    ok, msg = True, ""
+                    ok, msg = la.receive_prefs(body["prefs"]) if isinstance(body.get("prefs"), dict) else (True, "")
                     outer.bye = time.time()
-                elif path == "/api/prefs":                   # 页面上改了选项：马上记下（下次打开还是这样），不用等点「开始」
-                    values = body.get("opts")
-                    if isinstance(values, dict):
-                        with la.action_lock:
-                            profile = la.profile()
-                            ok = body.get("profile") == profile.key
-                            if ok:
-                                la.save_prefs(RunOptions.from_dict(values), values, profile=profile)
-                        msg = "" if ok else "账号已切换。"
-                    else:
-                        ok, msg = False, "选项格式有误。"
+                elif path == "/api/prefs":
+                    ok, msg = la.receive_prefs(body)
                 elif path == "/api/first_skip":
                     ok, msg = la.skip_first()
                 else:

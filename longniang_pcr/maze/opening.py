@@ -68,7 +68,8 @@ def installed() -> bool:
             and (source_dir() / "autopcr" / "core" / "pcrclient.py").is_file())
 
 
-def preflight(opts: RunOptions, enemies: dict, maze_difficulty: int | None = None) -> None:
+def preflight(opts: RunOptions, enemies: dict, maze_difficulty: int | None = None, *,
+              require_installed: bool = True) -> None:
     if maze_difficulty is not None and maze_difficulty != DIFFICULTY:
         raise OpeningError(f"刷开局固定使用难度 {DIFFICULTY}，请核对迷宫设置中的难度。")
     choices = opening_bosses(enemies)
@@ -78,8 +79,8 @@ def preflight(opts: RunOptions, enemies: dict, maze_difficulty: int | None = Non
             raise OpeningError(f"区域 {area} 有无法识别的首领选项。")
     if not opening_account.credentials_path().is_file():
         raise OpeningError("刷开局需要登录。请先在「刷开局」里保存账号和密码。")
-    if not installed():
-        raise OpeningError("刷开局所需的运行环境还未准备好，请重新启动程序完成首次准备。")
+    if require_installed and not installed():
+        raise OpeningError("刷开局依赖安装未完成，请查看本次准备日志。")
 
 
 def find_routes(blocks: list, opts: RunOptions, targets: dict[int, set[int]],

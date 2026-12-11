@@ -1,0 +1,11 @@
+const assert = require('node:assert/strict'), fs = require('node:fs'), vm = require('node:vm'), path = require('node:path');
+const app = fs.readFileSync(process.argv[2] || path.join(__dirname, '../tools/gui_page/app.js'), 'utf8');
+const begin = app.indexOf('function askParts('), end = app.indexOf('function drawAsk(', begin);
+assert.ok(begin >= 0 && end > begin);
+const box = vm.createContext({});
+vm.runInContext(app.slice(begin, end), box);
+const final = JSON.parse(JSON.stringify(box.askParts('【最终首领确认】预计 51,200 分；继续会用 1 张票。 [stop/ticket] ')));
+assert.equal(final.free, false);
+assert.deepEqual(final.choices, [['stop', '停止并保留本局'], ['ticket', '继续打完（用 1 张票）']]);
+assert.equal(box.askParts('别的问题 [y/N]').choices[0][0], 'n');
+console.log('final ticket prompt labels OK');

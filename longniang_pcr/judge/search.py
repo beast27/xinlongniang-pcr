@@ -26,9 +26,9 @@ Team = tuple[int, ...]
 
 # 一批发多少场（2026-12-04 性能档位）：低档时模拟程序只用八分之一的线程，一批 96 场要算好几秒——
 # 时间快到了还发一整批，判断就超时；后台在算的那一批太大，当场要答的题也要等它算完。所以按这台电脑现在每秒算几场来定一批多大：
-# 一批最多估计算 PIECE_SECONDS 秒；有时限的，这一批估计算完不能超过剩下时间的 DEADLINE_MARGIN 成，连 MIN_PIECE 场都装不下就不发了。
+# 每批预估不超过 PIECE_SECONDS 秒（冷启动另设探测上限）；有截止时间时留出余量。
 PIECE_SECONDS = 1.0
-DEADLINE_MARGIN = 0.85
+COLD_RATE = 20.0                    # 未测吞吐时先按保守值探测，不承诺真实回包用时
 PIECE_SHARE = 0.30                 # 一批最多用掉剩余预算的三成：留出重试、换候选、回包的余地（低性能档尤其重要）
 MIN_PIECE = 4
 FIRST_PIECE = 24                   # 还不知道这台电脑多快时，第一批先发这么多
@@ -39,19 +39,16 @@ _RATE: dict[bool, float] = {}      # 每秒真算几场（首领战 / 别的分�
 def piece_size(chunk: int, boss: bool, deadline: float | None, now: float | None = None) -> int:
     """下一批发几场；0 = 时间不够了，不发。"""
     rate = _RATE.get(boss)
-    if rate is None:
-        return min(chunk, FIRST_PIECE)
-    size = min(chunk, max(MIN_PIECE, int(rate * PIECE_SECONDS)))
-    if deadline is not None:
-        left = deadline - (time.time() if now is None else now)
-        if left <= 0:
-            return 0
-        fit = int(left * rate * DEADLINE_MARGIN)
-        if fit < MIN_PIECE:
-            return 0
-        share = int(left * rate * PIECE_SHARE)       # 一批不超过剩余预算的三成
-        size = min(size, max(MIN_PIECE, min(fit, share)))
-    return size
+    if deadline is None:
+        return min(chunk, FIRST_PIECE if rate is None else max(MIN_PIECE, int(rate * PIECE_SECONDS)))
+    left = deadline - (time.time() if now is None else now)
+    if left <= 0:
+        return 0
+    # 未测吞吐时只发保守探测批；有时限不能用最小批量把上限顶穿。
+    estimate = rate if rate is not None else COLD_RATE
+    return min(chunk, FIRST_PIECE if rate is None else max(1, int(rate * PIECE_SECONDS)),
+               int(left * estimate * PIECE_SHARE))
+
 
 
 def learn_rate(boss: bool, simulated: int, seconds: float) -> None:

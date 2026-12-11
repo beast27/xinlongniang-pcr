@@ -158,7 +158,12 @@ class Eyes:
         self.book, self.faces, self.names, self.enemies = book, faces, names, enemies
         self.buttons = buttons or {}                 # 战斗按钮「开着」的样子（assets/pages/battle_buttons.npz）
         self.relic_table: dict[int, dict[str, Any]] = {}     # 遗物编号 → {名字, 系列, 标记}（判断模块的名单；判断模块连上以后填）
+        self._formation_labels: dict = {}
+        self.formation_sort_tip = False
         self.team_reset()
+
+    def formation_sort(self, img: np.ndarray, view: str) -> str | None:
+        return TM.formation_sort(self.book, img, view, self._formation_labels)
 
     def can_read(self) -> bool:
         """读字的组件能不能用。不能用时凡是要读字的都返回「没读出来」。"""

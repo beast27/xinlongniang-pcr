@@ -198,7 +198,7 @@ class Human:
         return int(round(min(max(cx, lo_x), hi_x))), int(round(min(max(cy, lo_y), hi_y)))
 
     # ---- 动作 ----
-    def tap(self, box: Box, label: str = "", card: bool = False) -> TapRecord:
+    def tap(self, box: Box, label: str = "", card: bool = False, *, allow_idle: bool = True) -> TapRecord:
         """在 box 里点一下：按下 →（也许轻微挪一下）→ 抬起。card：点的是名单里的卡（按得再短一点，见 card_max_ms）。"""
         self.stop.check()
         x, y = self.pick_point(box)
@@ -229,7 +229,7 @@ class Human:
         self.taps += 1
         rec = TapRecord(x, y, ms, len(moves), box, label, held_ms=held, up=list(getattr(self.dev, "last_up", None) or []), card=card,
                         pinned=pinned)
-        if self.idle and self.rng.random() < self.p.idle_prob:
+        if allow_idle and self.idle and self.rng.random() < self.p.idle_prob:
             self.wait(self.rng.uniform(self.p.idle_min_s, self.p.idle_max_s))
         return rec
 

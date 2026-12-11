@@ -66,23 +66,52 @@ function drawQueue(){
   const opts = g => menu.maze.guilds.map(n => '<option' + (n === g ? ' selected' : '') + '>' + esc(n) + '</option>').join('');
   $('queue').innerHTML = queue.map(([g, n], i) =>
     '<div class="qrow"><span>' + (i + 1) + '.</span><select onchange="queueSet(' + i + ',0,this.value)">' + opts(g) + '</select>' +
-    '<span>打</span><input type="number" min="1" max="50" value="' + n + '" onchange="queueSet(' + i + ',1,this.value)"><span>局</span>' +
+    '<span>打</span><input type="number" min="1" max="50" value="' + n + '" oninput="queueSet(' + i + ',1,this.value,false)" onchange="queueSet(' + i + ',1,this.value)"><span>局</span>' +
     '<button title="去掉这一行" onclick="queueDrop(' + i + ')"' + (queue.length < 2 ? ' disabled' : '') + '>×</button></div>').join('') +
     '<button class="qadd" onclick="queueAdd()">＋ 再排一个公会</button><span class="qsum">一共 ' + queue.reduce((a, r) => a + r[1], 0) + ' 局</span>';
 }
-function queueSet(i, col, v){ queue[i][col] = col ? Math.min(50, Math.max(1, parseInt(v, 10) || 1)) : v; drawQueue(); savePrefsSoon(); }
+function queueSet(i, col, v, redraw = true){
+  if (col && !redraw && (v === '' || !Number.isFinite(Number(v)))) return;
+  queue[i][col] = col ? Math.min(50, Math.max(1, parseInt(v, 10) || 1)) : v;
+  if (redraw) drawQueue();
+  savePrefsSoon();
+}
 function queueDrop(i){ if (queue.length > 1){ queue.splice(i, 1); drawQueue(); savePrefsSoon(); } }
 function queueAdd(){ queue.push([menu.maze.guilds[0], 1]); drawQueue(); savePrefsSoon(); }
 // 选项一改就记下（性能档位、判断时间这些，下次打开还是上次选的；2026-12-04 16:01 用户要的）。「使用门票」「接着打」不记，后台会去掉
-let prefsTimer = 0, prefsWrite = Promise.resolve();
+let prefsTimer = 0, prefsWrite = Promise.resolve(true), prefsPending = null, prefsSeq = 0;
+const prefsClient = window.crypto?.randomUUID?.() || (Date.now().toString(36) + '-' + Math.random().toString(36).slice(2));
+function prefsNotice(msg){
+  const el = $('prefs-save-note');
+  if (!el) return;
+  el.textContent = msg || '';
+  el.hidden = !msg;
+}
 function savePrefsNow(){
   clearTimeout(prefsTimer);
   prefsTimer = 0;
-  const body = {profile: menu.profile, opts: {...mazeOpts(false), ...openingOpts()}};
-  prefsWrite = prefsWrite.then(() => api('/api/prefs', body)).catch(() => {});
+  const body = prefsPending;
+  if (!body) return prefsWrite;
+  prefsWrite = prefsWrite.then(async () => {
+    if (prefsPending !== body) return true;  // 更新的选项已有自己的保存任务
+    try {
+      const result = await api('/api/prefs', body);
+      if (!result.ok) throw new Error(result.msg || '设置未保存。');
+      if (prefsPending === body){ prefsPending = null; prefsNotice(''); }
+      return true;
+    } catch (e) {
+      if (prefsPending === body) prefsNotice(e.message || '设置未保存，请重试。');
+      return false;
+    }
+  });
   return prefsWrite;
 }
-function savePrefsSoon(){ clearTimeout(prefsTimer); prefsTimer = setTimeout(savePrefsNow, 400); }
+function savePrefsSoon(){
+  if (!menu || gone) return;
+  prefsPending = {profile: menu.profile, client: prefsClient, seq: ++prefsSeq, opts: {...mazeOpts(false), ...openingOpts()}};
+  clearTimeout(prefsTimer);
+  prefsTimer = setTimeout(savePrefsNow, 120);
+}
 function drawHero(){
   const m = menu.maze, hero = $('hero');
   queue = spec('queue').value.map(r => [r[0], r[1]]);
@@ -105,6 +134,7 @@ function drawHero(){
     '<div class="note perfnote">' + esc(gpu.note) + '</div>' +
     '<div class="optrow">' + rest.map(s => checkHtml(s)).join('') + '</div>' +
     '<div class="optrow reroll">' + lower.map(s => checkHtml(s)).join('') + '</div></details>' +
+    '<p id="prefs-save-note" class="note" role="status" hidden></p>' +
     '<div class="gorow"><button class="primary" data-key="maze" onclick="runMaze(false)"' + (m.ready ? '' : ' disabled') + '>开始</button>' +
     '<button class="ghost" data-key="maze" title="' + esc(spec('resume').note || spec('resume').label) + '" onclick="runMaze(true)"' + (m.ready ? '' : ' disabled') + '>接着打</button></div>';
   hero.style.display = '';
@@ -142,7 +172,7 @@ async function runMaze(resume){
       (o.settle > 0 ? '\n估分没到 ' + o.settle + ' 的局会撤退重打，不用门票、不算一局。' : '') + '\n确定开始吗？')) return;
   if (o.resume && !await askBox('接着打进行中的一局。\n\n游戏里如果有一局打到一半，工具会从那一局的地图接手往下打；该撤退重开的时候（某一场打了几次都没过、勾了的重开选项不满足）会把那一局撤退掉。' +
     '\n续打会先核对进度记录和当前地图。完整记录可以恢复估分' + (o.spend ? '，缺少开头记录时沿用直接打首领的规则。' : '。') +
-      (o.spend ? '' : '\n没勾「使用门票」：走到最终首领跟前就停下，不打它。') + '\n确定开始吗？')) return;
+      (o.spend ? '' : '\n没勾「使用门票」：走到最终首领跟前会询问是否继续；只有确认继续才用票。') + '\n确定开始吗？')) return;
   const r = await api('/api/run', {key: 'maze', opts: o, profile: menu.profile});
   if (!r.ok && r.msg) await tellBox(r.msg);
   poll();
@@ -180,10 +210,10 @@ function drawOpening(){
     <label class="opening-check"><input id="opening_dual" type="checkbox" ${o.settings.opening_dual ? 'checked' : ''}>首层能走到双角色格</label>
     <div class="training-grid">${bosses('opening_boss3', '区域 3 首领')}${bosses('opening_boss5', '区域 5 首领')}</div>
     <p class="note">每个区域可多选，命中其中一个即可。全空为任意。</p>
-    <label class="opening-check"><input id="opening_replace" type="checkbox">允许放弃开始前已存在的一局</label>
+    <label class="opening-check"><input id="opening_replace" type="checkbox" ${o.settings.opening_replace ? 'checked' : ''}>允许放弃开始前已存在的一局</label>
     <button type="button" class="primary" data-key="opening" onclick="runOpening()">开始刷开局</button>`;
   $('opening-panel').hidden = false;
-  controls.onchange = e => {
+  controls.onchange = controls.oninput = e => {
     if (e.target.closest('#opening-account-controls')) return;
     $('opening_dual').disabled = $('opening_perfect').checked;
     savePrefsSoon();
@@ -219,7 +249,7 @@ async function changeOpeningAccount(body){
   openingAccountBusy = true;
   setButtons();
   try {
-    await (prefsTimer ? savePrefsNow() : prefsWrite);
+    if (!await savePrefsNow()) return false;
     const r = await api('/api/opening/account', body);
     if (!r.ok) { await tellBox(r.msg); return false; }
     if (r.profile !== menu.profile){
@@ -396,6 +426,9 @@ function quick(c){ $('inp').value = c; send(); }
 function askParts(q){
   let text = String(q || '').trim().replace(/[>＞:：]\s*$/, '').trim();
   const out = {text: text, choices: [], free: true};
+  const finalTicket = text.match(/^【最终首领确认】\s*(.*?)\s*\[stop\/ticket\]$/);
+  if (finalTicket) return {text: finalTicket[1],
+    choices: [['stop', '停止并保留本局'], ['ticket', '继续打完（用 1 张票）']], free: false};
   const parts = text.split(/[；;]/).map(x => x.trim()).filter(x => x);
   const kv = parts.map(p => p.match(/^(直接回车|回车|[A-Za-z0-9]{1,3})\s*=\s*(.+)$/));
   if (kv.length >= 2 && kv.every(m => m)){
@@ -492,6 +525,11 @@ function stepStatsGame(step){
   const next = games[index + step];
   if (next) selectStatsGame(next.id);
 }
+function goldChestLabel(game){
+  if (!Object.prototype.hasOwnProperty.call(game, 'initial_gold_chests')) return '未记录';
+  if (!Number.isInteger(game.initial_gold_chests) || game.initial_gold_chests < 0) return '未确认';
+  return game.initial_gold_chests + ' 个';
+}
 function drawStats(){
   const games = statsGames();
   if (!games.some(game => game.id === statsGame)) statsGame = games[0]?.id || '';
@@ -530,6 +568,7 @@ function drawStats(){
       ['实得分', gameScore(game.actual_score)],
       ['获得角色', game.characters == null ? '未记录' : game.characters + ' 名'],
       ['获得遗物', game.relics == null ? '未记录' : game.relics + ' 件'],
+      ['初始金箱', goldChestLabel(game)],
       [game.partial ? '接手后用时' : '用时', game.approximate_time && game.seconds != null ? '约 ' + duration : duration],
       ['第 3 层击败首领', game.bosses?.['3'] ?? '未记录'],
       ['第 5 层击败首领', game.bosses?.['5'] ?? '未记录'],
@@ -599,7 +638,10 @@ async function startupPopups(){
 async function restartNow(){         // 新龙娘pcr 换上了新版本：这个窗口关掉，后台会重新打开一个新的
   if (gone) return;
   gone = true;
-  try { await api('/api/restart', {}); } catch (e) {}
+  try {
+    const result = await api('/api/restart', prefsPending ? {prefs: prefsPending} : {});
+    if (!result.ok){ gone = false; prefsNotice(result.msg || '重启前没能保存设置。'); return; }
+  } catch (e) { gone = false; prefsNotice('重启前没能保存设置。'); return; }
   document.body.innerHTML = '<div style="padding:28px;font-size:14px">更新好了，新的界面窗口马上打开；这个窗口可以关了。</div>';
   setTimeout(() => { try { window.close(); } catch (e) {} }, 400);
 }
@@ -866,8 +908,8 @@ async function saveAccount(){
   accountEditor.busy = true;
   $('account-save').disabled = true;
   try {
-    const {revision, version, changed} = accountEditor;
-    const r = await api('/api/account', {revision, version, changes: Object.fromEntries(changed), profile: menu?.profile});
+    const {revision, version, changed, profile} = accountEditor;
+    const r = await api('/api/account', {revision, version, changes: Object.fromEntries(changed), profile});
     if (!r.ok){ $('account-message').textContent = r.msg; return; }
     $('account-editor').close();
     await tellBox(r.msg);
@@ -992,7 +1034,7 @@ async function saveEnhancements(event){
   if (!Object.keys(d.edits).length){ $('enhancement-editor').close(); return; }
   d.busy = $('enhancement-save').disabled = true;
   try {
-    const r = await api('/api/enhancements', {revision: d.revision, version: d.version, changes: d.edits, profile: menu?.profile});
+    const r = await api('/api/enhancements', {revision: d.revision, version: d.version, changes: d.edits, profile: d.profile});
     if (!r.ok){ $('enhancement-message').textContent = r.msg; return; }
     $('enhancement-editor').close();
     await tellBox(r.msg);
@@ -1035,7 +1077,12 @@ async function poll(){
   wasRunning = running;
   setButtons();
 }
-window.addEventListener('pagehide', () => { if (!gone) navigator.sendBeacon('/api/bye?t=' + encodeURIComponent(T), '{}'); });
+window.addEventListener('pagehide', () => {
+  if (gone) return;
+  clearTimeout(prefsTimer);
+  const url = '/api/bye?t=' + encodeURIComponent(T), body = JSON.stringify(prefsPending ? {prefs: prefsPending} : {});
+  if (!navigator.sendBeacon(url, body)) fetch(url, {method: 'POST', body, keepalive: true}).catch(() => {});
+});
 (async () => {
   const u = '/logo.png?t=' + encodeURIComponent(T);
   $('logo').src = u;
