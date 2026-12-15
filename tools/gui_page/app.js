@@ -605,7 +605,8 @@ function drawSimUpgrade(notice){
   box.hidden = $('sim-upgrade-badge').hidden = !show;
   if (!show) return;
   const title = $('sim-upgrade-title');
-  const text = 'PCRCalculator 已更新：' + notice.previous + ' → ' + notice.version;
+  const cnDate = v => v.replace(/^(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})$/, '$1-$2-$3 $4:$5');
+  const text = '国服数据已更新：' + cnDate(notice.previous) + ' → ' + cnDate(notice.version);
   if (title.textContent !== text) title.textContent = text;
   const progress = $('sim-upgrade-progress');
   const line = notice.remaining == null ? '暂不能核对当前角色库，请确认已加载最新国服资料并登记持有角色。'
