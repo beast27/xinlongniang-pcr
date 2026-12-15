@@ -394,7 +394,11 @@ class SimKeeper:
             text = self.phase + (f"（{d['done'] / 1e6:.0f}/{d['total'] / 1e6:.0f} MB）" if d["total"] else "")
         elif self.state == READY and st is not None:
             text = f"在：PCRCalculator {st.version or '？'}，" + self.warm_text(sim)
-        return {"state": self.state, "text": text, "reason": self.reason, "job": self.job, "missing": self.missing, "auto": self.auto,
+        reason = self.reason
+        if st is not None and st.fallback_from and self.state == READY:
+            text += f" · 兼容模式：国服数据 {cn_time_text(st.cn_version)}"
+            reason = f"国服数据 {cn_time_text(st.fallback_from)} 无法解析，改用本机已试算通过的旧数据；新角色或专武可能不可用。"
+        return {"state": self.state, "text": text, "reason": reason, "job": self.job, "missing": self.missing, "auto": self.auto,
                 "blocked": self.blocked(), "waited": round(self.waited), "warm": list(self.warm),
                 "checked": bool(self.update), "have": self.update.get("have", ""),
                 "cn": cn_time_text(st.cn_version) if st is not None and st.cn_version else "",

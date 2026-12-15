@@ -12,7 +12,9 @@ import hashlib
 import json
 import os
 import re
+import sqlite3
 import subprocess
+import tempfile
 import threading
 import time
 import urllib.error
@@ -28,7 +30,7 @@ from longniang_pcr.sim import request as R
 from longniang_pcr.sim.cache import ResultCache
 from longniang_pcr.sim.gamedata import KIND_CN, MODE_CHANGE, SUMMON, GameData, read_db
 from longniang_pcr.sim.netwatch import QUIET_LIMIT, NetWatch, explain_stall
-from longniang_pcr.sim.server import Server, ServerInfo, find_exe, memory_mb, open_local, port_in_use
+from longniang_pcr.sim.server import Server, ServerInfo, find_exe, memory_mb, open_local, port_in_use, read_log
 
 READY = "在"
 PREPARING = "模拟正在准备"
@@ -56,6 +58,47 @@ DL_STALL = 180.0                                  # 现下资源从第一次没�
 DL_MOVING = 150.0                                 # 模拟程序的日志这么久内还有下载的新消息：算它还在下，不按「没回答」的时限算
 
 
+# PCRCalculator v2.11.1 SQLiteTool also wraps network failures in its
+# download/unhash exception. Require a specific decoding cause, not the wrapper.
+_CN_DATABASE = re.compile(r"(?:prod|国服数据库\s*(?:prod)?)(\d{12})\b", re.I)
+_CN_ERROR = re.compile(r"数据库(?:下载/反哈希失败|读取失败|\s+prod\d{12}\s+下载或反哈希失败)", re.I)
+_UNHASH_CAUSE = re.compile(
+    r"rainbow table (?:not found|is empty)|invalid rainbow (?:table|column) mapping|"
+    r"数据库反哈希事务失败|(?:failed|unable) to unhash|transition table(?:s| data) differ",
+    re.I,
+)
+
+
+def _failed_cn(log: str) -> str:
+    versions = set()
+    lines = log.splitlines()
+    for i, line in enumerate(lines):
+        if not _CN_ERROR.search(line) or re.search(r"optionalSchema\s*=\s*true", line, re.I):
+            continue
+        matches = {m.group(1) for m in _CN_DATABASE.finditer(line)}
+        if len(matches) != 1:
+            continue
+        # .NET prints nested causes on successive " ---> ..." lines. Stop
+        # before stack frames or the next independent log message.
+        causes = [line]
+        for following in lines[i + 1:i + 6]:
+            if not following.lstrip().startswith("--->"):
+                break
+            causes.append(following)
+        explicit = re.search(r"(?:error\s*=\s*|[:：]\s*)反哈希失败", line, re.I)
+        required_schema = ("数据库读取失败" in line and any(
+            re.search(r"\b(?:SqliteException|SQLite Error)\b.*\bno such (?:table|column)\b", cause, re.I)
+            for cause in causes))
+        if explicit or required_schema or any(_UNHASH_CAUSE.search(cause) for cause in causes):
+            versions.update(matches)
+    return next(iter(versions)) if len(versions) == 1 else ""
+
+
+def _auto_cn(version_data: dict) -> bool:
+    return (not version_data.get("useJP") and version_data.get("useLatestProd", True) is True
+            and "BossVersionCN" not in version_data)
+
+
 @dataclass
 class SimStatus:
     state: str = OFF
@@ -69,6 +112,8 @@ class SimStatus:
     owner: bool = False                           # 是不是这个进程开的（是的话退出时要关）
     owner_pid: int = 0                            # 开它的那个进程（新龙娘pcr 的窗口或者单独跑的子程序）
     version: str = ""                             # PCRCalculator 的版本（例 2.11.1；认不出是空的）
+    verification_cache: str = ""                  # 可记录自动模式成功试算的缓存目录（主人发布，子进程核对）
+    fallback_from: str = ""                       # 读不了的国服版本（为空 = 没回退）
     warm: str = ""                                # 热身过的账号数据和游戏数据（一样就不用再热身）
 
 
@@ -316,32 +361,111 @@ class Simulator:
             if self.cfg.get("server_dir") and not info.cmd:
                 info = install.import_server(info)
                 install.reuse_local_resources(info.folder)
-            self.server = Server(info, "127.0.0.1", int(self.cfg.get("port") or 18200), self._server_log or paths.logs_dir() / "sim_server.log",
-                                 version_data=self.cfg.get("version_data") or DEFAULT_VERSION_DATA, persistent_path=str(persistent))
-            self.server.start()
         except OSError as e:
             return self._off(f"模拟程序启动不了：{e}", load_snapshot=True)
-        version = install.version_of(info.folder)
-        self.status = SimStatus(PREPARING, "第一次要加载数据", self.server.port, self.server.proc.pid, program=info.identity, owner=True,
-                                owner_pid=os.getpid(), version=version)
-        self._write_state()
-        if not self.server.wait_ready(float(self.cfg.get("ready_timeout") or 900), tick):
-            why = "中途退出了" if not self.server.alive() else "等了太久还没准备好"
-            tail, reason = self.server.log_tail(5), self.server.log_reason()
-            self.stop()
-            return self._off(f"模拟程序{why}。" + (f"它说：{reason}\n" if reason else "") +
-                             f"日志最后几行（完整的在 logs\\sim_server.log）：\n{tail}", load_snapshot=True)
+        version_data = dict(self.cfg.get("version_data") or DEFAULT_VERSION_DATA)
+        self._verified_cn_record = None
+        reason, failed_cn = self._launch(info, persistent, version_data, tick)
+        fallback_from, pinned_cn = "", ""
+        if reason and failed_cn and _auto_cn(version_data) and not info.cmd:
+            pinned_cn = self._verified_cn(info.identity, persistent, failed_cn)
+            if pinned_cn:
+                original = reason
+                self._say(f"国服数据 {cn_time_text(failed_cn)} 解析失败，仅重试一次已试算通过的 {cn_time_text(pinned_cn)}")
+                pinned_data = {**version_data, "useLatestProd": False, "BossVersionCN": int(pinned_cn)}
+                reason, _ = self._launch(info, persistent, pinned_data, tick)
+                if reason:
+                    reason = f"{original}\n旧数据重试失败：{reason}"
+                else:
+                    fallback_from = failed_cn
+            else:
+                reason += "\n没有同一模拟程序已成功试算、且仍在本机的旧国服数据，不自动切换。"
+        if reason:
+            return self._off(reason, load_snapshot=True)
         versions = self.server.data_versions()
         cn = next((v for v in versions if CN_VERSION.match(v)), "")
-        self.status = SimStatus(READY, "", self.server.port, self.server.proc.pid, self.server.ready_seconds, versions, cn,
-                                info.identity, owner=True, owner_pid=os.getpid(), version=version)
-        self.gamedata = self._load_gamedata(cn, str(persistent))
+        if fallback_from and cn != pinned_cn:
+            self.stop()
+            return self._off("模拟程序实际加载的数据与已验证版本不一致，停止兼容重试", load_snapshot=False)
+        self.status = replace(self.status, state=READY, reason="", ready_seconds=self.server.ready_seconds,
+                              data_versions=versions, cn_version=cn, fallback_from=fallback_from)
+        self.gamedata = self._load_gamedata(cn, str(persistent), exact=bool(fallback_from))
+        if self.gamedata is not None and self.gamedata.version == cn and _auto_cn(version_data) and not fallback_from and not info.cmd:
+            if CN_VERSION.fullmatch(cn) and (persistent / f"prod{cn}.db").is_file():
+                resolved = str(persistent.resolve())
+                self.status = replace(self.status, verification_cache=resolved)
+                self._verified_cn_record = (info.identity, resolved, cn)
         if self.gamedata is None:
             self.stop()
             return self._off(f"找不到模拟程序这次用的国服数据库（prod{cn}.db），也没有游戏资料快照", load_snapshot=False)
         self._write_state()
         self._say(f"模拟程序准备好了（{self.server.ready_seconds} 秒，国服数据 {cn_time_text(cn)}）")
         return True
+
+    def _launch(self, info: ServerInfo, persistent: Path, version_data: dict, tick) -> tuple[str, str]:
+        try:
+            self.server = Server(info, "127.0.0.1", int(self.cfg.get("port") or 18200),
+                                 self._server_log or paths.logs_dir() / "sim_server.log",
+                                 version_data=version_data, persistent_path=str(persistent))
+            self.server.start()
+        except OSError as e:
+            self.server = None
+            return f"模拟程序启动不了：{e}", ""
+        self.status = SimStatus(PREPARING, "第一次要加载数据", self.server.port, self.server.proc.pid,
+                                program=info.identity, owner=True, owner_pid=os.getpid(),
+                                version=install.version_of(info.folder))
+        self._write_state()
+        if self.server.wait_ready(float(self.cfg.get("ready_timeout") or 900), tick):
+            return "", ""
+        exited = not self.server.alive()
+        why = "中途退出了" if exited else "等了太久还没准备好"
+        tail, reason = self.server.log_tail(5), self.server.log_reason()
+        try:
+            failed = _failed_cn(read_log(self.server.log_file)) if exited else ""
+        except OSError:
+            failed = ""
+        self.server.stop()
+        self.server = None
+        return (f"模拟程序{why}。"+ (f"它说：{reason}\n" if reason else "") + f"日志最后几行：\n{tail}", failed)
+
+    @property
+    def _verified_cn_file(self) -> Path:
+        return self.state_file.with_name("sim_verified_cn.json")
+
+    def _verified_cn(self, program: str, persistent: Path, failed: str) -> str:
+        try:
+            if not persistent.resolve().is_relative_to(paths.runtime_dir().resolve()):
+                return ""
+            d = json.loads(self._verified_cn_file.read_text(encoding="utf-8"))
+            if not isinstance(d, dict) or d.get("engine") != program or d.get("cache") != str(persistent.resolve()):
+                return ""
+            cn = d.get("cn", "")
+            if isinstance(cn, str) and CN_VERSION.fullmatch(cn) and cn < failed and (persistent / f"prod{cn}.db").is_file():
+                return cn
+        except (OSError, ValueError):
+            pass
+        return ""
+
+    def _record_verified_cn(self) -> None:
+        with self._lock:
+            record = getattr(self, "_verified_cn_record", None)
+            if record is None:
+                return
+            engine, cache, cn = record
+            path = self._verified_cn_file
+            tmp = None
+            try:
+                with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as f:
+                    tmp = Path(f.name)
+                    json.dump({"engine": engine, "cache": cache, "cn": cn}, f)
+                tmp.replace(path)
+                self._verified_cn_record = None
+            except OSError:
+                if tmp is not None:
+                    try:
+                        tmp.unlink(missing_ok=True)
+                    except OSError:
+                        pass
 
     def _read_state(self) -> dict[str, Any] | None:
         try:
@@ -369,6 +493,7 @@ class Simulator:
 
     def _attach(self) -> bool:
         """运行目录里记着一个开着的模拟程序、而且它能回答：接上去用。"""
+        self._verified_cn_record = None
         d = self._read_state()
         if not d or d.get("state") != READY or not d.get("port"):
             return False
@@ -380,11 +505,23 @@ class Simulator:
         probe.proc = None
         self.status = SimStatus(READY, "", int(d["port"]), d.get("pid"), d.get("ready_seconds"), list(d.get("data_versions") or []),
                                 str(d.get("cn_version") or ""), str(d.get("program") or ""), owner=False,
-                                owner_pid=int(d.get("owner_pid") or 0), version=str(d.get("version") or ""), warm=str(d.get("warm") or ""))
+                                owner_pid=int(d.get("owner_pid") or 0), version=str(d.get("version") or ""), warm=str(d.get("warm") or ""),
+                                fallback_from=str(d.get("fallback_from") or ""),
+                                verification_cache=str(d.get("verification_cache") or ""))
         persistent = str(cache_dir(self.cfg))
-        self.gamedata = self._load_gamedata(self.status.cn_version, persistent)    # 快照旧了（比如没有 EX 的主属性、词条）就从数据库重读
+        self.gamedata = self._load_gamedata(self.status.cn_version, persistent, exact=bool(self.status.fallback_from))    # 快照旧了（比如没有 EX 的主属性、词条）就从数据库重读
         if self.gamedata is None:
             return False
+        cn = self.status.cn_version
+        if (self.status.verification_cache and self.status.program and not self.status.fallback_from
+                and _auto_cn(dict(self.cfg.get("version_data") or DEFAULT_VERSION_DATA))
+                and CN_VERSION.fullmatch(cn) and self.gamedata.version == cn):
+            try:
+                cache = Path(persistent).resolve()
+                if str(cache) == self.status.verification_cache and (cache / f"prod{cn}.db").is_file():
+                    self._verified_cn_record = (self.status.program, str(cache), cn)
+            except OSError:
+                pass
         self._say(f"接上了已经开着的模拟程序（端口 {self.status.port}，国服数据 {cn_time_text(self.status.cn_version)}）")
         return True
 
@@ -444,18 +581,25 @@ class Simulator:
         except (OSError, ValueError, TypeError, KeyError):
             return None
 
-    def _load_gamedata(self, cn: str, persistent: str) -> GameData | None:
+    def _load_gamedata(self, cn: str, persistent: str, *, exact: bool = False) -> GameData | None:
         """优先读模拟程序这次用的国服数据库，读完存一份快照；读不到就用最新的快照。"""
         got = self._snapshot(cn)
         db = Path(persistent) / f"prod{cn}.db"
+        if exact and got is not None and got.version != cn:
+            got = None
         if got is not None and ((got.ex_complete() and got.training_limits and got.relic_scaling is not None)
                                 or not (cn and db.is_file())):
             return got                                  # 旧快照里特别装备没有主属性和词条：数据库在就重读一遍
         if cn and db.is_file():
-            gd = read_db(db, cn)
-            gd.save(self.snapshot_dir() / f"cn_{cn}.json")
-            return gd
-        return self._latest_snapshot()
+            try:
+                gd = read_db(db, cn)
+                gd.save(self.snapshot_dir() / f"cn_{cn}.json")
+            except (OSError, ValueError, sqlite3.Error):
+                if exact:
+                    return None
+                raise
+            return gd if not exact or gd.version == cn else None
+        return None if exact else self._latest_snapshot()
 
     def _latest_snapshot(self) -> GameData | None:
         return latest_snapshot(self.snapshot_dir())
@@ -626,6 +770,7 @@ class Simulator:
             self.busy_seconds += time.time() - t0
             self._tl.sent += len(part)
             fresh = {}
+            verified = False
             skipped = 0
             for j, (i, a) in enumerate(zip(part, answers)):
                 q = gd.quests[battles[i].quest]
@@ -637,10 +782,13 @@ class Simulator:
                     o = R.Outcome(False, STUCK_AGAIN)
                     skipped += 1
                 out[i] = o
+                verified |= o.ok
                 if o.ok and store:
                     d = o.to_dict()
                     fresh[keys[i]] = d
                     self._remember(keys[i], d)
+            if verified and getattr(self, "_verified_cn_record", None) is not None:
+                self._record_verified_cn()
             if fresh:
                 self.cache.put_many(fresh)
             if skipped:

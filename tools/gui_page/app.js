@@ -718,6 +718,10 @@ const basicTraining = [
   ['level', '等级', 1, 999], ['rank', '品级 / Rank', 1, 99], ['rarity', '星级', 1, 6],
   ['love', '好感度', 0, 12], ['uniqueEqLv', '专武 1（0 未装备）', 0, 999], ['uniqueEq2Lv', '专武 2（-1 未装备）', -1, 5],
 ];
+const uniqueFilters = [
+  {id: 'account-ue1', available: 'ue1', key: 'uniqueEqLv', unopened: 0, label: '专一'},
+  {id: 'account-ue2', available: 'ue2', key: 'uniqueEq2Lv', unopened: -1, label: '专二'},
+];
 const talentNames = ['', '火', '水', '风', '光', '暗'];
 const skillNames = ['UB', '技能 1', '技能 2', 'EX 技能'];
 const defaultTraining = () => ({level: 1, rank: 1, rarity: 3, love: 0, uniqueEqLv: 0, uniqueEq2Lv: -1,
@@ -731,6 +735,7 @@ async function openAccount(){
     accountEditor = {...data, byId: new Map(data.rows.map(row => [row.id, row])), changed: new Map(), busy: false};
     $('account-search').value = '';
     $('account-element').value = '';
+    for (const {id} of uniqueFilters) $(id).value = '';
     setRosterFilter('all');
     $('account-filter').querySelector('[value="training"]').disabled = !data.limits?.level;
     showRoster();
@@ -746,6 +751,7 @@ function closeAccount(){
 $('account-editor').addEventListener('cancel', e => { e.preventDefault(); closeAccount(); });
 $('account-search').addEventListener('input', drawRoster);
 $('account-element').addEventListener('change', drawRoster);
+for (const {id} of uniqueFilters) $(id).addEventListener('change', drawRoster);
 $('account-filter').addEventListener('click', e => {
   const button = e.target.closest('button');
   if (button && !button.disabled){ setRosterFilter(button.value); drawRoster(); }
@@ -763,18 +769,48 @@ function setTraining(row, build){
   if (JSON.stringify(build) === JSON.stringify(row.training)) accountEditor.changed.delete(row.id);
   else accountEditor.changed.set(row.id, build);
 }
+function uniqueLevel(row, build, rule){
+  if (!build || !row[rule.available]) return null;
+  return Number.isInteger(build[rule.key]) ? build[rule.key] : rule.unopened;
+}
+function matchesUniqueFilter(row, build, rule, value){
+  if (value === '') return true;
+  const level = uniqueLevel(row, build, rule);
+  if (level === null) return false;
+  if (value === 'unopened') return level <= rule.unopened;
+  if (value === 'opened') return level > rule.unopened;
+  return level > rule.unopened && String(level) === value;
+}
+function refreshUniqueFilters(){
+  for (const rule of uniqueFilters){
+    const select = $(rule.id), chosen = select.value;
+    const levels = new Set(accountEditor.rows.map(row => uniqueLevel(row, currentTraining(row), rule))
+      .filter(level => level !== null && level > rule.unopened));
+    // 编辑最后一个匹配项后保留当前筛选，避免突然跳回全部角色。
+    if (/^\d+$/.test(chosen)) levels.add(Number(chosen));
+    const options = '<option value="">不限</option><option value="unopened">未开</option><option value="opened">已开</option>' +
+      [...levels].sort((a, b) => a - b).map(level => '<option value="' + level + '">' + level + (rule.unopened < 0 ? ' 星' : ' 级') + '</option>').join('');
+    if (select.dataset.options !== options){
+      select.innerHTML = options;
+      select.value = chosen;
+      select.dataset.options = options;
+    }
+  }
+}
 function matchingRows(){
   const query = $('account-search').value.trim().toLowerCase();
   const element = $('account-element').value;
-  return accountEditor.rows.filter(row => (String(row.id).includes(query) || row.name.toLowerCase().includes(query)) &&
-    (element === '' || row.talent === Number(element)) &&
-    matchesTrainingFilter(row, currentTraining(row)));
+  const uniqueValues = uniqueFilters.map(rule => $(rule.id).value);
+  return accountEditor.rows.filter(row => {
+    if (!(String(row.id).includes(query) || row.name.toLowerCase().includes(query)) || (element !== '' && row.talent !== Number(element))) return false;
+    const build = currentTraining(row);
+    return matchesTrainingFilter(row, build) && uniqueFilters.every((rule, i) => matchesUniqueFilter(row, build, rule, uniqueValues[i]));
+  });
 }
 function matchesTrainingFilter(row, build){
   const {filter, limits} = accountEditor;
   if (filter === 'owned') return !!build;
   if (filter === 'unowned') return !build;
-  if (filter === 'unique') return !!build && ((row.ue1 && build.uniqueEqLv <= 0) || (row.ue2 && build.uniqueEq2Lv < 0));
   if (filter !== 'training') return true;
   if (!build || !limits?.level || row.maxRank == null) return false;
   return build.level < limits.level || build.rank < row.maxRank || build.rarity < (row.six ? 6 : 5) ||
@@ -783,11 +819,16 @@ function matchesTrainingFilter(row, build){
     (build.rank === row.maxRank && row.maxGear?.some((v, i) => build.equipLevel[i] < v));
 }
 function drawRoster(){
+  refreshUniqueFilters();
   const list = $('account-list'), top = list.scrollTop;
   const rows = matchingRows();
   list.innerHTML = rows.map(row => {
     const build = currentTraining(row);
-    const summary = [talentNames[row.talent], build ? `Lv.${build.level} · R${build.rank} · ${build.rarity}★` : ''].filter(Boolean).join(' · ');
+    const unique = uniqueFilters.flatMap(rule => {
+      const level = uniqueLevel(row, build, rule);
+      return level === null ? [] : [rule.label + (level <= rule.unopened ? '未开' : ' ' + level + (rule.unopened < 0 ? ' 星' : ' 级'))];
+    });
+    const summary = [talentNames[row.talent], ...unique, build ? `Lv.${build.level} · R${build.rank} · ${build.rarity}★` : ''].filter(Boolean).join(' · ');
     return `<div class="account-row"><label><input type="checkbox" ${build ? 'checked' : ''} onchange="toggleOwned(${row.id},this.checked)">
       <span>${esc(row.name)}<small>${esc(summary)}</small></span></label>
       <button type="button" ${build ? '' : 'disabled'} onclick="editTraining(${row.id})" aria-label="编辑${esc(row.name)}练度">编辑</button></div>`;

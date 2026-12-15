@@ -45,7 +45,11 @@
  <section id="account-overview">
   <div class="account-actions"><input id="account-search" type="search" placeholder="角色名或编号" aria-label="搜索角色"><select id="account-element" aria-label="属性筛选"><option value="">全部属性</option><option value="1">火</option><option value="2">水</option><option value="3">风</option><option value="4">光</option><option value="5">暗</option><option value="0">未知</option></select></div>
   <div class="account-actions" id="account-filter" role="group" aria-label="练度筛选">
-   <button type="button" value="all" aria-pressed="true">全部</button><button type="button" value="owned" aria-pressed="false">持有</button><button type="button" value="unowned" aria-pressed="false">未持有</button><button type="button" value="unique" aria-pressed="false" title="已持有，且有已开放的专武未装">未开专</button><button type="button" value="training" aria-pressed="false">未满练</button>
+   <button type="button" value="all" aria-pressed="true">全部</button><button type="button" value="owned" aria-pressed="false">持有</button><button type="button" value="unowned" aria-pressed="false">未持有</button><button type="button" value="training" aria-pressed="false">未满练</button>
+  </div>
+  <div class="account-actions" id="account-unique-filters" role="group" aria-label="专武筛选">
+   <label>专一 <select id="account-ue1" aria-label="专一等级筛选"><option value="">不限</option></select></label>
+   <label>专二 <select id="account-ue2" aria-label="专二等级筛选"><option value="">不限</option></select></label>
   </div>
   <div class="account-actions"><button type="button" onclick="selectMatching()">勾选筛选结果</button><button type="button" onclick="editTraining(null)">批量设置练度</button><span id="account-count"></span></div>
   <div id="account-list" aria-label="角色列表"></div>
