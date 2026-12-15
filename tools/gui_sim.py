@@ -5,19 +5,31 @@
 """
 from __future__ import annotations
 
+import json
+import re
 import threading
 import time
 import traceback
+from hashlib import sha256
 from pathlib import Path
 from typing import Any, Callable
 
 from longniang_pcr import config, paths
+from longniang_pcr.account import manual
 from longniang_pcr.account.store import Account
 from longniang_pcr.sim import install
 from longniang_pcr.sim.server import find_exe
 from longniang_pcr.sim.simulator import OFF, PREPARING, READY, SimDown, Simulator, cache_dir, cn_time_text
 
 ACCOUNT = "data/account.json"
+
+
+def _known_version(value: Any) -> str:
+    """Only compare versions we can identify, not paths or unknown versions."""
+    if not isinstance(value, str):
+        return ""
+    value = value.strip().lstrip("vV")
+    return value if re.fullmatch(r"\d{1,6}\.\d{1,6}\.\d{1,6}", value, flags=re.ASCII) else ""
 
 
 class SimKeeper:
@@ -43,6 +55,96 @@ class SimKeeper:
         self.last_error = ""
         self._stop_warm = threading.Event()
         self._closing = threading.Event()
+        self._upgrade_file = self.root / "runtime" / "sim_upgrade_notice.json"
+        self._installed_previous = ""
+        try:
+            saved = json.loads(self._upgrade_file.read_text(encoding="utf-8"))
+            saved = saved if isinstance(saved, dict) else {}
+        except (OSError, ValueError):
+            saved = {}
+        self._upgrade_seen = _known_version(saved.get("version"))
+        self._upgrade_from = _known_version(saved.get("previous"))
+        dismissed = saved.get("dismissed")
+        self._upgrade_dismissed = {key for key in dismissed if isinstance(key, str)} if isinstance(dismissed, list) else set()
+        self._upgrade_progress_cache = None
+        if not (self._upgrade_seen and self._upgrade_from and install.newer(self._upgrade_seen, self._upgrade_from)):
+            self._upgrade_from = ""
+
+    def _save_upgrade_notice(self, version: str, previous: str, dismissed: set[str]) -> None:
+        self._upgrade_file.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self._upgrade_file.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps({"version": version, "previous": previous, "dismissed": sorted(dismissed)}), encoding="utf-8")
+        tmp.replace(self._upgrade_file)
+
+    def _observe_version(self, version: str, previous_hint: str = "") -> None:
+        version = _known_version(version)
+        if not version:
+            return
+        with self.lock:
+            prior = self._upgrade_seen or _known_version(previous_hint)
+            if self._upgrade_seen and not install.newer(version, self._upgrade_seen):
+                return
+            previous = prior if prior and install.newer(version, prior) else ""
+            try:
+                self._save_upgrade_notice(version, previous, set())
+            except OSError as e:
+                self.log(f"  保存 PCRCalculator 版本提醒失败：{e}")
+            self._upgrade_seen, self._upgrade_from = version, previous
+            self._upgrade_dismissed = set()
+            self._upgrade_progress_cache = None
+        if previous:
+            self.note(f"  PCRCalculator 已更新：{previous} → {version}。请核对新角色及已开放的专一、专二；未开新专武可能导致黎明界用 NPC 练度。")
+
+    def _upgrade_profile(self) -> tuple[Path, str]:
+        path = self.account_path().resolve()
+        root = self.root.resolve()
+        identity = path.relative_to(root) if path.is_relative_to(root) else path
+        return path, sha256(identity.as_posix().casefold().encode("utf-8")).hexdigest()[:24]
+
+    def _upgrade_notice(self, sim: Simulator | None) -> dict[str, Any] | None:
+        with self.lock:
+            st = sim.status if sim is not None else None
+            if (not self._upgrade_from or st is None or self.state != READY
+                    or _known_version(st.version) != self._upgrade_seen):
+                return None
+            try:
+                path, profile = self._upgrade_profile()
+            except (OSError, ValueError):
+                return None
+            if profile in self._upgrade_dismissed:
+                return None
+            progress = None
+            gd = sim.gamedata
+            if not st.fallback_from and gd is not None and st.cn_version and gd.version == st.cn_version:
+                try:
+                    stamp = path.stat()
+                    key = (path, stamp.st_mtime_ns, stamp.st_size, stamp.st_ino)
+                    cached = self._upgrade_progress_cache
+                    if cached is not None and cached[0] == key and cached[1] is gd:
+                        progress = cached[2]
+                    else:
+                        progress = manual.upgrade_training_progress(Account.load(path), gd)
+                        self._upgrade_progress_cache = key, gd, progress
+                except (OSError, ValueError, KeyError, TypeError):
+                    pass   # Missing/incomplete data must not hide the reminder.
+            if progress == (0, 0, 0):
+                return None
+            return {"previous": self._upgrade_from, "version": self._upgrade_seen, "profile": profile,
+                    "remaining": progress[0] if progress else None,
+                    "unopened": progress[1] if progress else None, "unknown": progress[2] if progress else None}
+
+    def dismiss_upgrade_notice(self, version: object, profile: object) -> tuple[bool, str]:
+        with self.lock:
+            notice = self._upgrade_notice(self.sim)
+            if not notice or (version, profile) != (notice["version"], notice["profile"]):
+                return False, "提醒或账号档案已变化，请重新查看。"
+            dismissed = self._upgrade_dismissed | {notice["profile"]}
+            try:
+                self._save_upgrade_notice(self._upgrade_seen, self._upgrade_from, dismissed)
+            except OSError as e:
+                return False, f"提醒未能关闭：{e}"
+            self._upgrade_dismissed = dismissed
+            return True, ""
 
     def note(self, text: str) -> None:
         """说给界面听，同时记进 logs/模拟安装.log。"""
@@ -98,6 +200,8 @@ class SimKeeper:
                 self.note(f"  没接模拟：{sim.status.reason}")
                 return
             self.state, self.phase = READY, "在"
+            hint, self._installed_previous = self._installed_previous, ""
+            self._observe_version(sim.status.version, hint)
             self.note(f"  模拟程序准备好了：PCRCalculator {sim.status.version or '（版本认不出）'}，国服数据 {cn_time_text(sim.status.cn_version)}，"
                       f"加载用了 {sim.status.ready_seconds} 秒。")
         except Exception as e:  # noqa: BLE001 —— 启动出错：写明原因（界面上能看到），不要一直停在「正在准备」
@@ -241,6 +345,7 @@ class SimKeeper:
     def _install(self) -> None:
         old_dir = install.server_dir(self.cfg_loader())
         try:
+            old_version = install.version_of(old_dir)
             rel = install.latest_release()
             self.phase = f"正在下载 PCRCalculator {rel.version}"
             self.note(f"  下载 PCRCalculator {rel.version}：{rel.asset_url}（{rel.size / 1e6:.0f} MB）")
@@ -286,6 +391,7 @@ class SimKeeper:
             if not result["ok"]:
                 raise OSError(f"新版体检没通过：{result['message']}")
             install.set_current(rel.tag, folder)
+            self._installed_previous = old_version
             if (self.cfg_loader().get("sim") or {}).get("server_dir"):
                 config.save_patch({"sim": {"server_dir": ""}})      # 以后用下载的这一份（你自己装的那一份不动）
             self.note(f"  PCRCalculator {rel.version} 装好了：{result['message']}。旧版留着：{old_dir or '（没有）'}")
@@ -398,7 +504,7 @@ class SimKeeper:
         if st is not None and st.fallback_from and self.state == READY:
             text += f" · 兼容模式：国服数据 {cn_time_text(st.cn_version)}"
             reason = f"国服数据 {cn_time_text(st.fallback_from)} 无法解析，改用本机已试算通过的旧数据；新角色或专武可能不可用。"
-        return {"state": self.state, "text": text, "reason": reason, "job": self.job, "missing": self.missing, "auto": self.auto,
+        return {"state": self.state, "text": text, "reason": reason, "upgrade_notice": self._upgrade_notice(sim), "job": self.job, "missing": self.missing, "auto": self.auto,
                 "blocked": self.blocked(), "waited": round(self.waited), "warm": list(self.warm),
                 "checked": bool(self.update), "have": self.update.get("have", ""),
                 "cn": cn_time_text(st.cn_version) if st is not None and st.cn_version else "",

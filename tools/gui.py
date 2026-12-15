@@ -869,6 +869,9 @@ class Server:
                     ok, msg = la.sim.install_latest(sync=False)
                 elif path == "/api/sim/sync":
                     ok, msg = la.sim.install_latest(sync=True)
+                elif path == "/api/sim/upgrade-seen":
+                    with la.action_lock:
+                        ok, msg = la.sim.dismiss_upgrade_notice(body.get("version"), body.get("profile"))
                 elif path == "/api/sim/restart":
                     ok, msg = la.sim.restart()
                 elif path == "/api/quit":

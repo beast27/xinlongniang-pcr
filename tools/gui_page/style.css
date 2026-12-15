@@ -274,3 +274,6 @@ details.adv>summary small{color:var(--ink2);font-weight:normal}
 .opening-bosses input{flex:none;margin:0}
 #opening-controls>.primary{padding:4px 9px;border:1px solid var(--blue2);border-radius:6px;background:var(--blue2);color:#fff;font-size:11px;cursor:pointer}
 #opening-controls>.primary:disabled{opacity:.55;cursor:default}
+
+#sim-upgrade-badge{color:var(--warn);font-weight:600}
+#sim-upgrade-notice .note{margin-bottom:4px}

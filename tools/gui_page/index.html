@@ -31,7 +31,12 @@
  </details>
  <div id="hero" class="card" style="display:none"></div>
  <details id="opening-panel" class="card" hidden><summary>刷开局</summary><div id="opening-controls"></div></details>
- <details id="more" class="card" open><summary>账号和工具</summary>
+ <details id="more" class="card" open><summary>账号和工具<small id="sim-upgrade-badge" hidden>模拟器已更新</small></summary>
+  <section id="sim-upgrade-notice" hidden aria-label="模拟器更新提醒">
+   <p class="note"><b id="sim-upgrade-title" role="status"></b><br>核对新角色和新开放的专一、专二。黎明界里，没开新专武的角色可能按 NPC 练度出战。</p>
+   <p id="sim-upgrade-progress" class="note"></p>
+   <div class="account-actions"><button type="button" onclick="openAccount()">角色与练度</button><button id="sim-upgrade-dismiss" type="button" onclick="dismissSimUpgrade()">关闭提醒</button></div>
+  </section>
   <div id="grid" class="btns"></div>
  </details>
  <details id="stats" class="card"><summary>统计</summary><div id="statsbody" class="note"></div></details>

@@ -598,6 +598,34 @@ async function clearStats(){
 
 // ---- PCRCalculator 设置 ----
 let simInfo = null, simBrief = null;
+let dismissedSimUpgrade = '', dismissingSimUpgrade = false;
+function drawSimUpgrade(notice){
+  const box = $('sim-upgrade-notice');
+  const show = !!notice && notice.version + ':' + notice.profile !== dismissedSimUpgrade;
+  box.hidden = $('sim-upgrade-badge').hidden = !show;
+  if (!show) return;
+  const title = $('sim-upgrade-title');
+  const text = 'PCRCalculator 已更新：' + notice.previous + ' → ' + notice.version;
+  if (title.textContent !== text) title.textContent = text;
+  const progress = $('sim-upgrade-progress');
+  const line = notice.remaining == null ? '暂不能核对当前角色库，请确认已加载最新国服资料并登记持有角色。'
+    : '当前档案：' + notice.remaining + ' 名未满练，' + notice.unopened + ' 名有专武未开'
+      + (notice.unknown ? '，另有 ' + notice.unknown + ' 名资料未确认。' : '。');
+  if (progress.textContent !== line) progress.textContent = line;
+}
+async function dismissSimUpgrade(){
+  const notice = simBrief?.upgrade_notice;
+  if (!notice || dismissingSimUpgrade) return;
+  const button = $('sim-upgrade-dismiss');
+  dismissingSimUpgrade = button.disabled = true;
+  try {
+    const r = await api('/api/sim/upgrade-seen', {version: notice.version, profile: notice.profile});
+    if (!r.ok) { await tellBox(r.msg); return; }
+    dismissedSimUpgrade = notice.version + ':' + notice.profile;
+    drawSimUpgrade(simBrief?.upgrade_notice);
+  } catch { await tellBox('未能保存提醒状态，请重试。'); }
+  finally { dismissingSimUpgrade = button.disabled = false; }
+}
 function drawSimLine(b){
   if (!b) return;
   simBrief = b;
@@ -608,6 +636,7 @@ function drawSimLine(b){
   $('cn').textContent = b.cn ? '当前版本：国服 ' + b.cn : '';
   $('simsum').textContent = b.newer ? '有新版' : '';
   updateSimControls();
+  drawSimUpgrade(b.upgrade_notice);
 }
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 async function until(ok, sec){ const end = Date.now() + sec * 1000; while (Date.now() < end){ if (ok()) return true; await sleep(400); } return ok(); }

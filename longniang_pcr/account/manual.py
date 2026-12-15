@@ -39,6 +39,32 @@ def editor_payload(path: Path, gd: GameData | None) -> dict:
             "version": gd.version if gd else "", "limits": gd.training_limits if gd else {}}
 
 
+def upgrade_training_progress(account: Account, gd: GameData) -> tuple[int, int, int] | None:
+    """Owned roster only: (under cap, unopened available UE, cannot verify)."""
+    level = gd.training_limits.get("level")
+    if type(level) is not int or level <= 0 or not account.units:
+        return None
+    under = unopened = unknown = 0
+    for uid, build in account.units.items():
+        unit, cap = gd.units.get(uid), gd.unit_training.get(uid)
+        if unit is None or not unit.playable:
+            unknown += 1
+            continue
+        unopened += bool(unit.ue1 and build.uniqueEqLv <= 0 or unit.ue2 and build.uniqueEq2Lv < 0)
+        ue1, ue2 = (gd.training_limits.get(k) for k in ("uniqueEqLv", "uniqueEq2Lv"))
+        if (cap is None or cap.rank <= 0 or len(cap.gear) != 6
+                or unit.ue1 and (type(ue1) is not int or ue1 <= 0)
+                or unit.ue2 and (type(ue2) is not int or ue2 < 0)
+                or len(build.skillLevel) != 4 or len(build.equipLevel) != 6):
+            unknown += 1
+            continue
+        under += bool(build.level < level or build.rank < cap.rank or build.rarity < (6 if unit.six else 5)
+                      or build.love < (12 if unit.six else 8) or min(build.skillLevel) < level
+                      or unit.ue1 and build.uniqueEqLv < ue1 or unit.ue2 and build.uniqueEq2Lv < ue2
+                      or build.rank == cap.rank and any(a < b for a, b in zip(build.equipLevel, cap.gear)))
+    return under, unopened, unknown
+
+
 def number(value: object, low: int, high: int, label: str) -> int:
     if type(value) is not int or not low <= value <= high:
         raise ValueError(f"{label}须为 {low}～{high} 的整数")
