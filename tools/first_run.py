@@ -100,7 +100,7 @@ def check_device(say: Any, log: RunLog) -> tuple[dict[str, Any], Any]:
         say("      " + ("✓ 截得到画面。" if out["shot_ok"] else "× 截到的画面是一片纯色：模拟器是不是最小化了、或者还在启动？把它打开放着再试。"))
         out["touch_ok"] = bool(getattr(dev, "can_touch", False))
         say("      " + ("✓ 触摸接口可用。" if out["touch_ok"] else "× 没有能用的触摸接口：工具点不了游戏。把 MuMu 更新到最新版再试；还不行把这次的记录给我。"))
-        if out["shot_ok"]:
+        if img is not None:
             log.shot(img, "first_run", png=True)
     finally:
         dev.close()
@@ -162,7 +162,11 @@ def main() -> int:
         print("\n  好，记下了：首次设置不再显示。以后想做一遍：python tools/first_run.py。")
         return 0
     cfg = config.load()
-    log = RunLog.configured("first_run", cfg)
+    with RunLog.configured("first_run", cfg) as log:
+        return _main(cfg, log)
+
+
+def _main(cfg, log) -> int:
     say = log.say
     checks: dict[str, Any] = {}
     say("")
@@ -181,6 +185,7 @@ def main() -> int:
     if not good:
         say("  ! 上面带 × 的要先弄好（每一条后面写了怎么改），弄好以后再点一次「开始首次设置」。这一次先不记「做完了」。")
         say(f"  记录在：{log.dir}")
+        log.dump_recent("first_run_failed")
         log.close()
         return 1
     say("  ✓ 前三步都行。" + ("" if checks["env"].get("ocr") else "（读字的组件没装好那一条，建议先处理。）"))

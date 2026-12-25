@@ -30,7 +30,7 @@ if str(TOOLS) not in sys.path:
     sys.path.insert(0, str(TOOLS))
 
 import features as FT  # noqa: E402
-from gui_sim import SimKeeper  # noqa: E402
+from gui_sim import SimKeeper, IDLE  # noqa: E402
 from longniang_pcr.sim.server import open_local  # noqa: E402
 from longniang_pcr.sim.simulator import OFF, latest_snapshot  # noqa: E402
 from longniang_pcr import __version__, config, paths, profiles  # noqa: E402
@@ -112,6 +112,13 @@ class Job:
         self.stop_asked: float | None = None
         self.out = out                      # 这一项的输出另存的文件（打不开就是 None）
         self.first = 0                      # 这一项的输出从第几行开始（记运行记录时取它的最后几行）
+
+
+class PendingStart:
+    """已确认的任务，等待按需启动/热身；未启动子进程，不重复确认或读取后来改过的排队表。"""
+    def __init__(self, feature, opts, profile, account_revision):
+        self.feature, self.opts, self.profile, self.account_revision = feature, opts, profile, account_revision
+        self.started = time.time()
 
 
 def first_needed(root: Path) -> bool:
@@ -200,6 +207,9 @@ class Launcher:
         self.tail = ""                      # 还没换行的那半行（脚本在提问时，问题就停在这里）
         self.tail_t = 0.0
         self.job: Job | None = None
+        self.pending: PendingStart | None = None
+        self._launching = False
+        self.closing = False
         self.last = ""                      # 上一项是怎么结束的
         self.doing = ""                     # 最近打印的一行
         self.why = ""                       # 这一项里「停下了 / 出错」的那一行
@@ -273,29 +283,46 @@ class Launcher:
                 break
             self._add(dec.decode(data))
         code = job.proc.wait()
-        try:
-            job.stop_file.unlink(missing_ok=True)
-        except OSError:
-            pass
-        mins = (time.time() - job.started) / 60
-        self.last = f"「{job.feature.title}」结束了（{'正常' if code == 0 else '代码 ' + str(code)}，用时 {mins:.1f} 分钟）"
-        self.note(f"—— {self.last} ——")
-        if job.feature.key in RECORDED:
-            self._record(job, code, mins)
-        if job.feature.key == FT.UPDATE.key and code == 0 and self.facts.get("updated"):
-            self.restart = time.time()                 # 换上了新版本：界面要重新打开才是新的
-        if job.feature.key == FT.FIRST.key and code == 0:
-            self.set_flag("join_anim")                 # 首次设置里已经提醒过关角色加入动画：第一次开始时不再弹
-        self.first = first_needed(self.root)           # 首次设置做完了、恢复初始状态清掉了：那一栏跟着出现 / 消失
-        with self.lock:
-            out, job.out = job.out, None
-        if out is not None:
+        with self.action_lock:
+            for pipe in (job.proc.stdin, job.proc.stdout):
+                if pipe is not None:
+                    try:
+                        pipe.close()
+                    except OSError:
+                        pass
+            if self.job is not job:
+                return
             try:
-                out.close()
+                job.stop_file.unlink(missing_ok=True)
             except OSError:
                 pass
-        if job.feature.key in SCAN_KEYS and code == 0:
-            self.sim.warm_async()
+            try:
+                mins = (time.time() - job.started) / 60
+                self.last = f"「{job.feature.title}」结束了（{'正常' if code == 0 else '代码 ' + str(code)}，用时 {mins:.1f} 分钟）"
+                self.note(f"—— {self.last} ——")
+                if job.feature.key in RECORDED:
+                    self._record(job, code, mins)
+                if job.feature.key == FT.UPDATE.key and code == 0 and self.facts.get("updated"):
+                    self.restart = time.time()
+                if job.feature.key == FT.FIRST.key and code == 0:
+                    self.set_flag("join_anim")
+                self.first = first_needed(self.root)
+            finally:
+                with self.lock:
+                    out, job.out = job.out, None
+                if out is not None:
+                    try:
+                        out.close()
+                    except OSError:
+                        pass
+                self.job = None
+                # 进程结束说明整项排队（含续局/重开/保险）已完全结束，不在 lap_end 释放。
+                if job.feature.key == FT.MAZE.key:
+                    self.sim.request_idle()
+                else:
+                    if job.feature.key in SCAN_KEYS and code == 0:
+                        self.sim.warm_async()
+                    self.sim.release_borrowed_when_idle()
 
     def _record(self, job: Job, code: int, mins: float) -> None:
         """「统计 → 运行记录」的一条。黎明界迷宫：用它自己写的小结（logs/summary.txt）；别的：它最后说的几行。"""
@@ -327,7 +354,7 @@ class Launcher:
 
     # ---- 启动 / 输入 / 停止 ----
     def running(self) -> bool:
-        return self.job is not None and self.job.proc.poll() is None
+        return self._launching or self.pending is not None or self.job is not None
 
     def sim_blocked(self, feature: FT.Feature) -> str:
         """模拟程序还没好时不开功能：没有模拟程序、在下载、在准备、在热身——一律不开（2026-12-02 用户定）；
@@ -343,6 +370,8 @@ class Launcher:
 
     def start(self, key: str, opts: dict[str, Any] | None = None, profile_key: str | None = None) -> tuple[bool, str]:
         with self.action_lock:
+            if self.closing:
+                return False, "界面正在关闭"
             if profile_key is not None and profile_key != self.profile().key:
                 return False, "账号已切换，请重新确认。"
             return self._start(key, opts)
@@ -352,7 +381,8 @@ class Launcher:
         if feature is None:
             return False, "没有这一项"
         if self.running():
-            return False, f"「{self.job.feature.title}」还在运行，先等它结束或者点停止"
+            current = self.job or self.pending
+            return False, f"「{current.feature.title if current else '正在启动的任务'}」还在运行，先等它结束或者点停止"
         profile = self.profile()
         run_opts = None
         account_revision = None
@@ -377,6 +407,62 @@ class Launcher:
         why = self.sim_blocked(feature)
         if why:
             return False, why
+        self._launching = True
+        try:
+            idle = self.sim.claim() if feature.sim else False
+            why = self.sim_blocked(feature)
+            if why:
+                return False, why
+            if idle:
+                pending = PendingStart(feature, run_opts, profile, account_revision)
+                self.pending = pending
+                self.doing, self.why, self.facts, self.tail = "正在重新准备模拟程序……", "", {}, ""
+                if not self.sim.start_async(check_update=False):
+                    self.pending = None
+                    return False, "模拟服务未开始准备，请稍后重试"
+                threading.Thread(target=self._resume_pending, args=(pending,), name="gui-wait-sim", daemon=True).start()
+                return True, ""
+            return self._launch(feature, run_opts, profile, account_revision)
+        finally:
+            self._launching = False
+
+    def _resume_pending(self, pending: PendingStart) -> None:
+        while self.pending is pending:
+            ready, why = self.sim.task_prepared()
+            if ready or why:
+                with self.action_lock:
+                    if self.pending is not pending:
+                        return
+                    self._launching = True
+                    self.pending = None
+                    try:
+                        if not ready:
+                            self.why = self.last = why or "模拟程序未准备成功"
+                            self.note("  × " + self.why)
+                            self.sim.request_idle()
+                            return
+                        if self.profile().key != pending.profile.key:
+                            self.why = self.last = "账号已切换，请重新确认任务"
+                            self.note("  × " + self.why)
+                            self.sim.request_idle()
+                            return
+                        ok, msg = self._launch(pending.feature, pending.opts, pending.profile, pending.account_revision, pending)
+                        if not ok:
+                            self.why = self.last = msg
+                            self.note("  × " + msg)
+                            self.sim.request_idle()
+                    except Exception as exc:
+                        self.why = self.last = f"任务启动失败：{exc}"
+                        self.note("  × " + self.why)
+                        if self.job is None:
+                            self.sim.request_idle()
+                    finally:
+                        self._launching = False
+                return
+            self.doing = self.sim.brief()["text"]
+            time.sleep(0.15)
+
+    def _launch(self, feature, run_opts, profile, account_revision, pending=None) -> tuple[bool, str]:
         stop_file = state_dir() / f"stop_{os.getpid()}_{int(time.time() * 1000)}.flag"
         env = dict(paths.portable_env(), PYTHONUNBUFFERED="1", PYTHONIOENCODING="utf-8",
                    LNPCR_STOP_FILE=str(stop_file), LNPCR_GUI="1",
@@ -392,6 +478,8 @@ class Launcher:
             return False, f"没能启动：{e}"
         self.doing, self.why, self.facts = "正在启动……", "", {}
         self.job = Job(feature, proc, stop_file, profile, output_file(profile.root, feature.key))
+        if pending is not None:
+            self.job.started = pending.started
         self.note(f"\n==================== {feature.title} ====================")
         with self.lock:
             self.job.first = self.base + len(self.lines)
@@ -399,8 +487,7 @@ class Launcher:
         return True, ""
 
     def account_catalog(self):
-        sim = self.sim.sim
-        return (sim.gamedata if sim else None) or latest_snapshot(self.root / "data" / "gamedata")
+        return self.sim.catalog() or latest_snapshot(self.root / "data" / "gamedata")
 
     def browse_sim_folder(self, initial: object) -> dict[str, Any]:
         if not isinstance(initial, str) or len(initial) > 2048 or "\0" in initial:
@@ -484,32 +571,44 @@ class Launcher:
             return True, "已保存账号强化。"
 
     def send(self, text: str) -> tuple[bool, str]:
-        if not self.running():
-            return False, "现在没有在运行的功能"
-        self._add(text + "\n")                       # 先把回答接在问题后面，再送进去（不然脚本的回话可能先到，一行里顺序乱掉）
-        try:
-            self.job.proc.stdin.write((text + "\n").encode("utf-8"))
-            self.job.proc.stdin.flush()
-        except OSError as e:
-            self.note(f"  ! 上面的回答没送进去：{e}")
-            return False, f"没送进去：{e}"
-        return True, ""
+        with self.action_lock:
+            job = self.job
+            if job is None or job.proc.poll() is not None:
+                return False, "现在没有需要回答的功能"
+            self._add(text + "\n")                   # 先把回答接在问题后面，再送进去（不然脚本的回话可能先到）
+            try:
+                job.proc.stdin.write((text + "\n").encode("utf-8"))
+                job.proc.stdin.flush()
+            except (OSError, ValueError) as e:
+                self.note(f"  ! 上面的回答没送进去：{e}")
+                return False, f"没送进去：{e}"
+            return True, ""
 
     def stop(self, force: bool = False) -> tuple[bool, str]:
-        if not self.running():
-            return False, "现在没有在运行的功能"
-        job = self.job
-        if force:
-            job.proc.kill()
-            self.note("—— 已强制结束。如果刚才正在点游戏，回游戏里看一眼画面 ——")
+        with self.action_lock:
+            if self.pending is not None:
+                self.pending = None
+                self.last = "已取消等待模拟准备的任务"
+                self.why = self.last
+                self.note("—— 已取消等待中的任务；模拟准备将停止并释放 ——")
+                self.sim.request_idle(cancel_prepare=True)
+                return True, ""
+            job = self.job
+            if job is None:
+                return False, "现在没有在运行的功能"
+            if job.proc.poll() is not None:
+                return False, "任务正在收尾"
+            if force:
+                job.proc.kill()
+                self.note("—— 已强制结束。未导出的内存截图已丢失；如果刚才正在点游戏，回游戏里看一眼画面 ——")
+                return True, ""
+            try:
+                job.stop_file.write_text("stop", encoding="utf-8")
+            except OSError as e:
+                return False, f"停止信号没发出去：{e}"
+            job.stop_asked = time.time()
+            self.note("—— 已经让它停下（会在下一个动作之前停）。几秒钟还没停的话，可以点「强制结束」 ——")
             return True, ""
-        try:
-            job.stop_file.write_text("stop", encoding="utf-8")
-        except OSError as e:
-            return False, f"停止信号没发出去：{e}"
-        job.stop_asked = time.time()
-        self.note("—— 已经让它停下（会在下一个动作之前停）。几秒钟还没停的话，可以点「强制结束」 ——")
-        return True, ""
 
     # ---- 上次选的 ----
     def profile(self, status: dict[str, Any] | None = None) -> profiles.Profile:
@@ -673,6 +772,24 @@ class Launcher:
         return self.has_dev() and bool((self.load_prefs().get("flags") or {}).get("claude_help", True))
 
     # ---- 给页面的数据 ----
+    def save_diagnostic_setting(self, name: Any, value: Any) -> tuple[bool, str]:
+        if name not in ("notify_end", "full_shots") or not isinstance(value, bool):
+            return False, "无效的通知或截图设置。"
+        with self.action_lock:
+            if self.running():
+                return False, "请先结束当前任务，修改设置后再开始。"
+            try:
+                config.save_patch({"notify_end": value} if name == "notify_end" else {"logs": {"full_shots": value}},
+                                  root=self.root, strict=True)
+            except (OSError, ValueError, TypeError) as exc:
+                return False, f"设置未保存：{exc}"
+        return True, ""
+
+    def diagnostic_settings(self) -> dict[str, bool]:
+        # 两项为程序级设置，切换账号不改变。如果旧版只设 notify，沿用它的结束通知偏好。
+        cfg = config._merge(config.DEFAULTS, config._read(self.root / "config" / "settings.json"))
+        return config.diagnostic_settings(cfg)
+
     def menu(self) -> dict[str, Any]:
         """页面要画的东西：最上面那一栏的选项和现在的值、「其他」和「测试」两栏的按钮、是不是开发版。"""
         try:
@@ -686,7 +803,7 @@ class Launcher:
         feats = FT.all_features(self.root)
         rows = lambda group: [{"key": f.key, "title": f.title, "desc": f.desc, "confirm": f.confirm, "sim": f.sim}      # noqa: E731
                               for f in feats.values() if f.group == group]
-        return {"profile": profile.key,
+        return {"profile": profile.key, "diagnostics": self.diagnostic_settings(),
                 "maze": {"ready": FT.MAZE.key in feats, "title": FT.MAZE.title, "desc": FT.MAZE.desc,
                          "specs": [dict(s, value=values[s["key"]]) for s in RunOptions.specs()],
                          "guilds": [guilds.SCORE] + list(guilds.NAMES)},
@@ -703,12 +820,13 @@ class Launcher:
             start = max(since, self.base)
             lines = self.lines[start - self.base:]
             total, tail = self.base + len(self.lines), self.tail
-        job, run = self.job, self.running()
-        asking = bool(run and tail.strip() and time.time() - self.tail_t > ASK_AFTER_S)
+        job, pending, run = self.job, self.pending, self.running()
+        current = job or pending
+        asking = bool(job and run and tail.strip() and time.time() - self.tail_t > ASK_AFTER_S)
         return {"lines": lines, "from": start, "next": total, "tail": tail, "running": run, "facts": dict(self.facts),
                 "doing": (tail.strip() if asking else self.doing) if run else "", "asking": asking, "why": "" if run else self.why,
-                "name": job.feature.title if job and run else "", "key": job.feature.key if job and run else "",
-                "seconds": round(time.time() - job.started) if job and run else 0,
+                "name": current.feature.title if current and run else "", "key": current.feature.key if current and run else "",
+                "seconds": round(time.time() - current.started) if current and run else 0,
                 "stop_asked": bool(job and run and job.stop_asked), "last": self.last, "sim": self.sim.brief(),
                 "restart": bool(self.restart), "first": self.first}
 
@@ -722,7 +840,7 @@ class Launcher:
 
     def clear_stats(self, key: Any) -> tuple[bool, str]:
         with self.action_lock:
-            if self.job is not None:
+            if self.running():
                 return False, "请等当前任务结束后再清除统计。"
             profile = self.profile()
             if key != profile.key:
@@ -845,6 +963,8 @@ class Server:
                 elif path == "/api/flag":
                     la.set_flag(str(body.get("name", ""))[:40], bool(body.get("value", True)))
                     ok, msg = True, ""
+                elif path == "/api/diagnostics":
+                    ok, msg = la.save_diagnostic_setting(body.get("name"), body.get("value"))
                 elif path == "/api/key":
                     ok, msg = la.save_key(str(body.get("key", "")))
                 elif path == "/api/sim/browse":
@@ -866,14 +986,17 @@ class Server:
                 elif path == "/api/enhancements":
                     ok, msg = la.save_enhancements(body)
                 elif path == "/api/sim/download":
-                    ok, msg = la.sim.install_latest(sync=False)
+                    with la.action_lock:
+                        ok, msg = la.sim.install_latest(sync=False)
                 elif path == "/api/sim/sync":
-                    ok, msg = la.sim.install_latest(sync=True)
+                    with la.action_lock:
+                        ok, msg = la.sim.install_latest(sync=True)
                 elif path == "/api/sim/upgrade-seen":
                     with la.action_lock:
                         ok, msg = la.sim.dismiss_upgrade_notice(body.get("version"), body.get("profile"))
                 elif path == "/api/sim/restart":
-                    ok, msg = la.sim.restart()
+                    with la.action_lock:
+                        ok, msg = la.sim.restart()
                 elif path == "/api/quit":
                     ok, msg = True, ""
                     outer.quit.set()
@@ -961,13 +1084,18 @@ class Server:
     def close(self, wait: float = STOP_WAIT_S) -> None:
         """退出：正在跑的功能先让它自己停下（和点「停止」一样），等一会儿还不停才强制结束。"""
         la = self.launcher
+        with la.action_lock:
+            la.closing = True
         if la.running():
             la.stop()
             t0 = time.time()
             while la.running() and time.time() - t0 < wait:
                 time.sleep(0.1)
             if la.running():
-                la.job.proc.kill()
+                la.stop(force=True)
+                until = time.monotonic() + 5.0
+                while la.running() and time.monotonic() < until:
+                    time.sleep(0.1)
         la.sim.stop()                       # 模拟程序跟着窗口关
         self.httpd.shutdown()
         self.httpd.server_close()

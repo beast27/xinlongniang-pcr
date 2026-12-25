@@ -39,8 +39,13 @@ from longniang_pcr.judge.gp import begin_model_timing, end_model_timing
 from longniang_pcr.judge.onet import Budget, Shooter as _Shooter, full_one, quick_one
 from longniang_pcr.judge.prior import CHOICE_BASE_W, UNIT_ORDER_W, Priors
 from longniang_pcr.judge.search import SEEDS, Evaluator, QuestInfo, Situation, Team, norm
+from longniang_pcr.judge.workload import KINDS, route_kinds
 from longniang_pcr.sim.simulator import DECISION_TIMEOUT, SimDown, SimNet
 from longniang_pcr.sim import request as R
+from longniang_pcr.sim.resource import WorkCancellation
+from longniang_pcr.judge.fast_mode import FastBook, FastGate, group as fast_group, REQUIRED as FAST_REQUIRED
+from longniang_pcr.judge.coverage import (CoverageBook, CoverGate, Headroom, family as extreme_family, general as general_family,
+    special as special_family, COVER_BATCH, COVER_TEAMS, SPECIAL_BATCH, SPECIAL_TEAMS, OPT_PROBES, OPT_SECONDS, OPT_SLICE)
 
 # 画面上的敌人名 → 数据库里的名字（黎明界的「装置」在数据库里叫「·遗物」）。都是游戏里的名字对照，实机核对时再看。
 ENEMY_ALIASES = {"炸弹装置": "爆炸·遗物", "破防装置": "破坏·遗物", "护盾装置": "护盾·遗物", "回复装置": "治愈·遗物",
@@ -100,6 +105,18 @@ class Judge:
         self.background_cpu = 0.0
         self.background_steps: dict[str, int] = {}
         self.experimental_speed = bool(jc.get("experimental_speed", False))
+        self.fast_mode = bool(jc.get("fast_mode", False))
+        self.fast_book = FastBook() if self.fast_mode else None
+        self.cover_book = CoverageBook(self.fast_book) if self.fast_mode else None
+        self._cover_plan = None
+        self._cover_priority = None
+        self._cover_opt_used = {}
+        self._cover_opt_next = 0.0
+        self._cover_opt_quiet = None
+        self._cover_headroom = Headroom() if self.fast_mode else None
+        self.fast_hand_count = None  # 实际 Session 每局绑定运行器接手计数；离线无需运行器
+        self._fast_account_stamp = None
+        self._fast_account_snapshot = None
         self.root = Path(cfg.get("root") or ".")
         self.gd = None
         self.priors: Priors | None = None
@@ -112,6 +129,13 @@ class Judge:
         self._queue: list[tuple] = []
         self._queue_lock = threading.Lock()
         self._closed = threading.Event()
+        self._lap_sealed = threading.Event()
+        self._route_scope = None
+        self._location = (1, 0)
+        self._active_spec = None
+        self._active_cancelled = WorkCancellation()
+        self.resource_cancels = {}
+        self.resource_uses = {}
         self._full: dict[tuple, _Full] = {}            # 战斗时在后台跑的正常判断（见 prepare_retry）；进入区域 3 / 5 以后提前算的首领（见 pre_boss）
         self._final_lock: _FinalTeam | None = None
         self._pre_said: set[Any] = set()               # 这一局里已经说过的（「开始提前算」「首领是谁没看到，不提前算」）
@@ -191,13 +215,21 @@ class Judge:
         return [] if g is None else [g.start_relic] + ([g.add_relic] if extra else [])
 
     # ---------------------------------------------------------------- 状态
-    def situation(self, s: Any, roster: Iterable[int] | None = None) -> Situation:
+    def situation(self, s: Any, roster: Iterable[int] | None = None, *, fast_check: bool = True) -> Situation:
         relics = [r for r in s.relics if isinstance(r, int)]
         coins = s.hud.coins if getattr(s.hud, "coins", None) is not None else self.start_coins
         lent = getattr(s, "borrowed", None) or ()
         if self.priors is not None:
             self.priors.set_lent(lent)
-        return Situation.of(s.roster if roster is None else roster, relics, coins, self.difficulty, lent)
+        if roster is not None and self.fast_mode and fast_check:
+            roster = tuple(roster)
+        trusted = True
+        if self.fast_mode and fast_check:
+            hands = self.fast_hand_count() if self.fast_hand_count is not None else 0
+            verify = getattr(s, "fast_inputs_trusted", None)
+            trusted = bool(callable(verify) and verify(hands) and
+                           (roster is None or set(roster) == set(s.roster)))
+        return Situation.of(s.roster if roster is None else roster, relics, coins, self.difficulty, lent, fast_trusted=trusted)
 
     def _quest_info(self, ids: Iterable[int]) -> dict[int, QuestInfo]:
         return {q: QuestInfo(q, self.gd.quests[q].kind == "boss", sum(e.hp for e in self.gd.quests[q].enemies)) for q in ids}
@@ -217,6 +249,8 @@ class Judge:
         return [q] if q else [x.id for x in self.gd.quests_for("boss", area, self.difficulty)]
 
     def _ready(self) -> None:
+        if self._lap_sealed.is_set():
+            raise JudgeDown("本局已结束，不再判断")
         if self.gd is None:
             raise JudgeDown("判断模块还没启动")
         if not self.sim.ready:
@@ -255,13 +289,81 @@ class Judge:
 
     def _ev(self, sit: Situation, quests: Iterable[int]) -> Evaluator:
         """同一局此刻的状态、同一组关卡共用一份记账（后台提前算的、上一次问的都在里面，不重算）。"""
-        key = (sit, tuple(quests))
+        qs = tuple(quests)
+        fast = sit.fast_trusted and self._fast_allowed(qs)
+        stamp = self._final_stamp() if fast else None
+        signature = self._fast_signature(qs) if fast else None
+        key = (sit, qs, ("fast",stamp,signature)) if fast else (sit, qs)
         ev = self.evs.get(key)
         if ev is None:
             if len(self.evs) > 40:
                 self.evs.clear()
-            ev = self.evs[key] = Evaluator(self.sim, self.account, sit, self._quest_info(quests), chunk=96)
+            account=self.account
+            if fast:
+                # 同一练度/数据版本的各关共享唯一只读快照，避免每个评估器都复制整份角色练度。
+                if self._fast_account_stamp != stamp:
+                    self._fast_account_stamp=stamp
+                    self._fast_account_snapshot=deepcopy(self.account)
+                account=self._fast_account_snapshot
+            ev = self.evs[key] = Evaluator(self.sim, account, sit, self._quest_info(qs), chunk=96)
+            if fast:
+                ev.fast_stamp = stamp
+                ev.fast_quests = signature
+        elif self._urgent.is_set() and ev.memo:
+            self._use("shared_evaluator_available")
         return ev
+
+    def _fast_allowed(self, quests):
+        return bool(getattr(self,"fast_mode",False) and quests and all(
+            q in self.gd.quests and fast_group(self.gd.quests[q]) is not None for q in quests))
+
+    def _fast_signature(self, quests):
+        return tuple((q.id,q.limit_time,tuple((e.id,e.unit,e.hp) for e in q.enemies))
+                     for q in (self.gd.quests[i] for i in quests))
+
+    def _cover_matrix(self,sit,qid,stamp):
+        q=self.gd.quests[qid]
+        key=extreme_family(q)
+        if key is None:
+            return None
+        allq=[self.gd.quests[x.id] for x in self.gd.quests_for("extreme",q.area,sit.difficulty)
+              if x.id in self.gd.quests]
+        qs=[x for x in allq if extreme_family(x)==key]
+        # 未纳入当前难度关卡列表的未来关卡仍可现场验证，但不能冒充一般同类全覆盖。
+        if qid not in {x.id for x in qs}:
+            qs=[q]
+        return self.cover_book.scope(sit,stamp,qs)
+
+    def _cover_note(self,action,**data):
+        if action=="coverage" and data.get("added"):
+            self._cover_opt_quiet=None  # 新证明可能提供新的跨组机会。
+        if self.log is not None:
+            q=self.gd.quests.get(data.get("quest")) if self.gd is not None else None
+            area=q.area if q is not None else self._location[0]
+            self.log.event("fast_extreme_"+action,area=area,col=self._location[1] if area==self._location[0] else 0,**data)
+
+    def _fast_cached_pair(self, sit, qs, stamp, generic=False):
+        if not sit.fast_trusted or not self._fast_allowed(qs):
+            return False
+        if len(qs)==1 and self.gd.quests[qs[0]].kind=="extreme":
+            m=self._cover_matrix(sit,qs[0],stamp)
+            if m is not None and len(m.selected(qs[0]))>=FAST_REQUIRED:
+                return True
+        limited=self._hardest(list(qs),SCREEN_QUESTS) if generic and len(qs)>SCREEN_QUESTS else qs
+        return len(self.fast_book.exact_teams(sit,[self.gd.quests[q] for q in limited],stamp))>=FAST_REQUIRED
+
+    def _fast_gate(self, ev, qs, budget, lost=(),current=()):
+        if not ev.sit.fast_trusted or not self._fast_allowed(qs):
+            return None
+        if len(qs)==1 and self.gd.quests[qs[0]].kind=="extreme":
+            m=self._cover_matrix(ev.sit,qs[0],ev.fast_stamp)
+            if m is not None:
+                return CoverGate(self.cover_book,m,ev,self.gd.quests[qs[0]],budget,lost,current,self._cover_note)
+        return FastGate(self.fast_book,ev,[self.gd.quests[q] for q in qs],ev.fast_stamp,budget,lost)
+
+    def _fast_note(self, gate, phase):
+        if self.log is not None and gate is not None and len(gate.scores()) >= FAST_REQUIRED:
+            self.log.event("fast_mode_ready", phase=phase, quests=gate.ids, teams=[list(s.team) for s in gate.scores()])
 
     # ---------------------------------------------------------------- 先验
     def _prior(self, quests: Iterable[int], w: float = 0.0) -> dict[int, float]:
@@ -380,7 +482,7 @@ class Judge:
         if not quests:
             return TeamAnswer([], reason=f"第 {s.area} 层、难度 {self.difficulty} 的{what}在游戏资料里一关都没有", seconds=0.0)
         lost = [norm(t) for t in (f.lost or []) if t]
-        sit = self.situation(s)
+        sit = self.situation(s, fast_check=kind != "boss")
         if kind == "boss" and s.area == 5:
             if generic:
                 return TeamAnswer([], reason="最终首领的关卡尚未确认，保留当前局", generic=True)
@@ -391,12 +493,14 @@ class Judge:
         if lost:                                 # 打输了重打：用战斗时在后台跑的正常判断（算完了用结果，没算完用目前最好的）
             ans = self._retry_answer(sit, quests, generic, lost, boss, t0)
             if ans is not None:
+                self._use("retry_precomputed")
                 return ans
         extreme = (self._full.get(("pre_extreme", sit, tuple(quests), False, ()))
                    if self.experimental_speed and kind == "extreme" and not generic and not lost else None)
-        if extreme is not None and extreme.done and not extreme.cancel:
+        if extreme is not None and extreme.done and not extreme.cancel and (not self.fast_mode or not sit.fast_trusted):
             best = next((sc for sc in extreme.result or [] if sc.seeds == len(SEEDS) and sc.win == 1.0), None)
             if best is not None:
+                self._use("pre_extreme")
                 if self.log is not None:
                     self.log.event("pre_extreme_used", quest=quests[0], sims=extreme.sims, seconds=round(extreme.seconds, 2))
                 return self._one_answer(sit, quests, quests, False, best, self._pre_ev(extreme), 0, t0,
@@ -410,6 +514,7 @@ class Judge:
                 if pre is not None:
                     ans = self._pre_answer(sit, quests, boss, pre, t0)
                     if ans is not None:
+                        self._use("pre_boss")
                         return ans
                     extra, lead = self._pre_best(pre), self._pre_lead(pre, sit)
             if extreme is not None and not extreme.cancel:
@@ -418,7 +523,8 @@ class Judge:
                 return self._boss(sit, quests[0], lost, budget, t0, extra=extra, lead=lead)
             if kind == "normal":
                 return self._normal_team(sit, quests, generic, lost, budget, t0, current)
-            return self._one(sit, quests, generic, lost, budget, t0, extra=extra, lead=lead)
+            return self._one(sit, quests, generic, lost, budget, t0, extra=extra, lead=lead,
+                             **({"current":current} if kind=="extreme" and not generic and self.fast_mode else {}))
 
     def _normal_team(self, sit: Situation, allq: list[int], generic: bool, lost: list[Team], budget: Budget,
                      t0: float, current: Team | None) -> TeamAnswer:
@@ -427,6 +533,7 @@ class Judge:
         size, roster, bad = min(5, len(sit.roster)), set(sit.roster), set(lost)
         prior = self._prior(quests)
         shooter = _Shooter(ev, quests, budget)
+        fast = self._fast_gate(ev, quests, budget, lost)
 
         def usable():
             return [t for t, _ in shooter.ranked() if len(t) == size and t not in bad and set(t) <= roster]
@@ -438,8 +545,12 @@ class Judge:
             ranked = usable()
             if not ranked:
                 lineup = norm(current) if current else ()
+                if fast is not None and fast.hints:
+                    lineup = fast.hints[0]  # 仍保留原首队收包兜底；先用旧达标队作为当次真实首验
+                    candidate_source = "fast_recheck"
                 if len(lineup) == size and len(set(lineup)) == size and set(lineup) <= roster and lineup not in bad:
-                    candidate_source = "screen"
+                    if candidate_source != "fast_recheck":
+                        candidate_source = "screen"
                 else:
                     order = sorted(roster, key=lambda u: (-prior.get(u, -1.0), u))
                     lineup = next((norm(t) for t in combinations(order, size) if norm(t) not in bad), ())
@@ -463,11 +574,16 @@ class Judge:
             best = ev.score(ranked[0], quests, SEEDS[:1])
             if not budget.done():
                 _, fin = quick_one(ev, quests, sit.roster, size, budget, prior, openings=self._openings(sit, quests, size),
-                                   rng_seed=_stable(tuple(quests), sit.roster, sit.relics), exclude=lost)
+                                   rng_seed=_stable(tuple(quests), sit.roster, sit.relics), exclude=lost,
+                                   **({"finish_if":fast.check} if fast is not None else {}))
                 best = next((sc for sc in fin if sc.seeds >= 1), best)
+            if fast is not None:
+                best = fast.finish([best])[0]
+                self._fast_note(fast,"foreground")
             _, recovery, _ = getattr(self.sim, "decision_trace", lambda: (0, "", 0.0))()
             return self._one_answer(sit, allq, quests, generic, best, ev, budget.deadline or 0.0, t0,
-                                    method="普通战首队补验" if recovery == "received" else "快速判断")
+                                    lead="快速模式：当前模拟输入的五种子均达时间线；" if fast is not None and fast.scores() else "",
+                                    method=("快速模式（代表关达标队）" if generic else "快速模式（达标队）") if fast is not None and fast.scores() else "普通战首队补验" if recovery == "received" else "快速判断")
         finally:
             if self.log is not None:
                 batch, recovery, recovery_seconds = getattr(self.sim, "decision_trace", lambda: (0, "", 0.0))()
@@ -480,20 +596,51 @@ class Judge:
                                recovery_seconds=round(recovery_seconds, 3))
 
     def _one(self, sit: Situation, allq: list[int], generic: bool, lost: list[Team], budget: Budget, t0: float,
-             extra: list[Team] | None = None, lead: str = "") -> TeamAnswer:
+             extra: list[Team] | None = None, lead: str = "", current: Team | None = None) -> TeamAnswer:
         quests = self._hardest(allq, SCREEN_QUESTS) if generic and len(allq) > SCREEN_QUESTS else list(allq)
         ev = self._ev(sit, quests)
         size = min(5, len(sit.roster))
         prior = self._prior(quests)
-        _search, fin = quick_one(ev, quests, sit.roster, size, budget, prior, openings=list(extra or []) + self._openings(sit, quests, size),
-                                 rng_seed=_stable(tuple(quests), sit.roster, sit.relics), exclude=lost)
+        fast = self._fast_gate(ev,quests,budget,lost,current or ())
+        fin = None
+        if isinstance(fast,CoverGate) and not generic:
+            # 已核实的在场队第一优先；其余可靠覆盖队/旧队先复验，避免再搜新组合。
+            good=fast.scores()
+            if good and (good[0].team==fast.current or len(good)>=FAST_REQUIRED):
+                fin=good
+            else:
+                fast.check()
+                good=fast.scores()
+                # 若复验确有反例，按原预算补另一支；一支已可靠且未出现反例可直接用。
+                if good and (len(good)>=FAST_REQUIRED or good[0].team==fast.current
+                             or not any(fast.matrix.failed(quests[0],t) for t in fast.rechecked)):
+                    fin=good
+            if fin:
+                self._cover_note("reuse",quest=quests[0],team=list(fin[0].team),
+                                 kept=bool(fast.current and fin[0].team==fast.current),
+                                 covered=len(fast.matrix.coverage(fin[0].team)),groups=len(fast.matrix.quests))
+        if fin is None:
+            _search, fin = quick_one(ev, quests, sit.roster, size, budget, prior, openings=list(extra or []) + self._openings(sit, quests, size),
+                                      rng_seed=_stable(tuple(quests), sit.roster, sit.relics), exclude=lost,
+                                      **({"finish_if":fast.check} if fast is not None else {}))
+        if fast is not None:
+            fin=fast.finish(fin)
+            self._fast_note(fast,"foreground")
         fin = [candidate for candidate in fin if candidate.seeds >= 1]
         if not fin and (issue := self._budget_issue(budget)):
             raise JudgeDown(issue)
         if not fin:
             return TeamAnswer([], reason="名单里凑不出没输过的队" if lost else "名单里凑不出能上场的队", sims=ev.sims,
                               seconds=round(time.time() - t0, 2), generic=generic)
-        return self._one_answer(sit, allq, quests, generic, fin[0], ev, budget.deadline or 0.0, t0, lead=lead)
+        if fast is not None and fast.scores():
+            lead += "快速模式：当前模拟输入的五种子均达时间线；"
+            if isinstance(fast,CoverGate) and not generic:
+                cover=len(fast.matrix.coverage(fin[0].team))
+                lead += f"同类已核实覆盖 {cover}/{len(fast.matrix.quests)} 组；"
+                if fast.current and fin[0].team==fast.current:
+                    lead += "沿用当前编队；"
+        return self._one_answer(sit, allq, quests, generic, fin[0], ev, budget.deadline or 0.0, t0, lead=lead,
+                                **({"method":"快速模式（代表关达标队）" if generic else "快速模式（达标队）"} if fast is not None and fast.scores() else {}))
 
     def _one_answer(self, sit: Situation, allq: list[int], quests: list[int], generic: bool, best: Any, ev: Evaluator,
                     deadline: float, t0: float, lead: str = "", method: str = "快速判断") -> TeamAnswer:
@@ -564,6 +711,7 @@ class Judge:
         f = s.fight
         locked = self._final_candidate(s.game_id, quest, sit) if not f.attempt and not lost else None
         if locked and locked.inputs == self._final_inputs(sit, quest, locked.team):
+            self._use("final_lock")
             self._final_event("reuse", quest, t0, team=locked.order, seeds=len(locked.results), reason="inputs_match")
             return self._confirmed_final([locked.order], [], t0, 0, locked.results, "沿用第五层预计算")
         ev = self._final_ev(sit, quest, s.game_id)
@@ -588,6 +736,8 @@ class Judge:
         if seeds_needed:
             B.verify(book, [min(seeds_needed, key=lambda t: (book.seconds(t), t))], budget.part(0.25))
         plan = B.verified_plan(book, None, sit.roster, self.boss_teams, lost)
+        if plan is not None and lost:
+            self._use("final_retry_cached")
         if plan is None:
             plan = B.quick_boss(ev, quest, sit.roster, budget.part(0.8), self._prior([quest]), k=self.boss_teams,
                                 openings=extra + self._openings(sit, [quest], 5), exclude=lost, final_boss=True,
@@ -697,11 +847,13 @@ class Judge:
 
     def prepare_retry(self, s: Any, single: bool = False) -> bool:
         """战斗开始时：趁打的这段时间，后台接着找「万一输了换哪一队」（把这一次上的队也当成输过的）。"""
-        if not self.jobs["retry"] or not self.background_on or self.gd is None or not self.sim.ready or s.fight is None or not s.roster:
+        if self._lap_sealed.is_set() or not self.jobs["retry"] or not self.background_on or self.gd is None or not self.sim.ready or s.fight is None or not s.roster:
             return False
         if any(not isinstance(r, int) for r in s.relics):
             return False
         f = s.fight
+        if single or int((self.cfg.get("maze") or {}).get("defeat_retries", 2)) <= f.attempt:
+            return False
         final = f.kind == "boss" and s.area == 5
         if f.reserve and not final:                # 第三层旧流程的重打预案
             return False
@@ -711,12 +863,10 @@ class Judge:
         quests, generic = self._fight_quests(s)
         lost = tuple(sorted({norm(t) for t in list(f.lost or []) + list(f.teams or []) if t}))
         boss = kind == "boss" and not generic and not single and self.boss_teams > 1
-        spec = ("full_final" if final else "full_boss" if boss else "full_one", self.situation(s), tuple(quests), generic, lost)
+        spec = ("full_final" if final else "full_boss" if boss else "full_one", self.situation(s, fast_check=kind != "boss"), tuple(quests), generic, lost)
         with self._queue_lock:                   # 同一场又打了一次（输过的队多了一支）：上一次的那道作废，算过的都在记账里，接着用
-            for old in [j for j in self._queue if j[0].startswith("full") and j[1:4] == spec[1:4] and j != spec]:
-                self._queue.remove(old)
-                if old in self._full:
-                    self._full[old].cancel = True
+            self._remove_locked([j for j in self._queue if j[0].startswith("full") and j[1:4] == spec[1:4] and j != spec],
+                                "retry_refresh")
         if len(self._full) > 60:
             self._full = {k: v for k, v in self._full.items() if not v.cancel}
         self._full.setdefault(spec, _Full(spec, game_id=s.game_id if final else ""))
@@ -728,11 +878,7 @@ class Judge:
     def drop_retry(self) -> None:
         """这一场打赢了：战斗时在后台跑的正常判断不用再算了（提前算首领的那道不动：2026-12-04 真机，普通战一打赢它就被一起停掉、从头再算）。"""
         with self._queue_lock:
-            for j in [j for j in self._queue if j[0].startswith("full")]:
-                self._queue.remove(j)
-        for k, st in self._full.items():
-            if k[0].startswith("full"):
-                st.cancel = True
+            self._remove_locked([j for j in set(self._queue) | set(self._full) if j[0].startswith("full")], "won")
 
     def _retry_answer(self, sit: Situation, quests: list[int], generic: bool, lost: list[Team], boss: bool, t0: float) -> TeamAnswer | None:
         """打输了重打：战斗时在后台跑的那道正常判断。算完了用它的结果；没算完先用它目前找到的最好的（重打时接着算）。
@@ -741,6 +887,10 @@ class Judge:
         st = self._full.get(spec)
         if st is None or st.cancel:
             return None
+        if sit.fast_trusted and self._fast_allowed(quests) and st.ev is not None:
+            if (getattr(st.ev,"fast_stamp",None) != self._final_stamp()
+                    or getattr(st.ev,"fast_quests",None) != self._fast_signature(st.ev.quests)):
+                return None
         took = f"比了 {st.sims} 场、算了 {st.seconds:.0f} 秒"
         if st.done and st.ev is not None and st.result:
             lead, method = f"正常判断算完了（战斗时在后台算的：{took}）：", "正常判断（算完了）"
@@ -794,7 +944,7 @@ class Judge:
             targets = [t for t in targets if not self.gd.quests[t[0]].kind == "boss" or t[0] in want] or targets
         pri = (lambda q: self.priors.mix(q, CHOICE_BASE_W)) if self.priors is not None else (lambda q: {})
         order = (lambda q: self.priors.mix(q, UNIT_ORDER_W)) if self.priors is not None else None
-        return C.Ctx(self.sim, self.account, self.situation(s), targets, pri, seeds=SEEDS[:1] if quick else C.FULL_SEEDS, order_prior=order)
+        return C.Ctx(self.sim, self.account, self.situation(s, fast_check=False), targets, pri, seeds=SEEDS[:1] if quick else C.FULL_SEEDS, order_prior=order)
 
     def _decide(self, values: list[float], valid: list[int], labels: list[str], what: str, sims: int, t0: float,
                 extra: dict[int, str] | None = None) -> Choice:
@@ -948,14 +1098,14 @@ class Judge:
     def _mark_spec(self, s: Any) -> tuple:
         """提前算印记的那道题是哪道：此刻的局面（名单、遗物、金币）+ 所在区域 + 要看的首领（和当场答题用的现场一样）。"""
         area = max(1, min(5, int(s.area or 1)))
-        return ("pre_mark", self.situation(s), (area,) + tuple(self._boss_target(s)), False, ())
+        return ("pre_mark", self.situation(s, fast_check=False), (area,) + tuple(self._boss_target(s)), False, ())
 
     def pre_marks(self, s: Any, urgent: bool = True) -> str:
         """下一格是连结印记格子（2026-12-05 你要的）：趁道中，后台按现在的名单、遗物、金币、所在区域，
         把五个属性的随机印记 ×3 一起量一遍（量法和当场答题一样，时间给到 PRE_MARK_SECONDS），排在后台第一位
         （正在算的首领那一段先停下让它）。到了印记页面直接从给的三个里挑量出来最好的（见 _pre_mark_answer）。
         同一个局面只算一次；局面变了就换成新的（只留最新的一个）。返回要说给你听的一句（开始算的时候），别的时候返回空串。"""
-        if not self.jobs["marks"] or not self.background_on or self.gd is None or not self.sim.ready or not s.roster:
+        if self._lap_sealed.is_set() or not self.jobs["marks"] or not self.background_on or self.gd is None or not self.sim.ready or not s.roster:
             return ""
         if any(not isinstance(r, int) for r in s.relics):
             return ""
@@ -974,6 +1124,8 @@ class Judge:
                 if self.experimental_speed:
                     starts.update({t.quest: (t.team, *t.others) for t in v.run.ctx.targets if t.team})
                 v.cancel = True
+                if k == self._active_spec:
+                    self._active_cancelled.set()
                 if k in self._queue:
                     self._queue.remove(k)
             self._marks.clear()
@@ -982,6 +1134,7 @@ class Judge:
         run = C.MarkRun(self._ctx(s), specs, rng_seed=_stable("base", tuple(s.roster)), starts=starts)
         st = _MarkPre(spec, run, tuple(f"{P.ELEMENTS[o.value - 1]}属性的随机印记×3" for o in MARK_TILE), urgent=urgent)
         with self._queue_lock:
+            self._remove_locked([j for j in self._queue if j[0]=="ext_opt"],"coverage_preempt")
             self._marks[spec] = st
             if urgent:
                 self._queue.insert(0, spec)
@@ -1000,6 +1153,8 @@ class Judge:
         with self._queue_lock:
             for spec, job in self._marks.items():
                 job.cancel = True
+                if spec == self._active_spec:
+                    self._active_cancelled.set()
                 if spec in self._queue:
                     self._queue.remove(spec)
             self._marks.clear()
@@ -1011,7 +1166,7 @@ class Judge:
             return True
         st.rounds += 1
         deadline = time.time() + WAIT_SLICE if self.experimental_speed else None
-        st.run.step(lambda: self._urgent.is_set() or self._closed.is_set() or st.cancel,
+        st.run.step(lambda: self._urgent.is_set() or self._closed.is_set() or self._lap_sealed.is_set() or self._active_cancelled.is_set() or st.cancel,
                     PRE_MARK_BASE, PRE_MARK_SECONDS, deadline=deadline)
         if st.cancel:
             return True
@@ -1080,6 +1235,7 @@ class Judge:
         ch = self._decide(vals, [i for i, _o in valid], labels, "印记", st.run.ctx.sims, t0)
         ch.reason = (f"道中提前算好的（五个属性的随机印记×3 一起量，{how}，一共量了 {len(st.run.gains)} 个人、"
                      f"模拟 {st.run.ctx.sims} 场）：" + ch.reason)
+        self._use("pre_mark")
         self._mark_event(st, "pre_mark_used", st.run.values())
         with self._queue_lock:
             if spec in self._queue:
@@ -1094,9 +1250,346 @@ class Judge:
         return self._mark_like(s, opts, [str(r or "没认出来") for r in roles], "公会管理协会", "事件")
 
     # ---------------------------------------------------------------- 空闲时提前算
+    def begin_lap(self) -> None:
+        """上一局已停止；在新一局开始时才重新开放计算入口。"""
+        if not self._work.acquire(timeout=5.0):
+            raise JudgeDown("上一局的判断尚未退出，请稍后重试")
+        try:
+            with self._queue_lock:
+                self._queue.clear()
+                self._full.clear()
+                self._marks.clear()
+                self._final_lock = None
+                self.evs.clear()
+                if self.fast_book is not None:
+                    self.fast_book.clear()
+                    self.cover_book.clear()
+                    self._cover_plan = None
+                    self._cover_priority = None
+                    self._cover_opt_used = {}
+                    self._cover_opt_next = 0.0
+                    self._cover_opt_quiet = None
+                    self._fast_account_stamp = None
+                    self._fast_account_snapshot = None
+                self._pre_said.clear()
+                self._route_scope = None
+                self._location = (1, 0)
+                self._active_spec = None
+                self._active_cancelled = WorkCancellation()
+                self._nudge.clear()
+                self.resource_cancels = {}
+                self.resource_uses = {}
+                start = getattr(self.sim, "begin_lap_resources", None)
+                if callable(start):
+                    start()
+                self._lap_sealed.clear()
+        finally:
+            self._work.release()
+
+    def _remove_locked(self, jobs, reason: str, *, discard: bool = True) -> None:
+        """调用方持队列锁。正在执行的一小步也须停止，不能只删队列入口。"""
+        gone = set(jobs)
+        for spec in gone:
+            if spec == self._active_spec:
+                self._active_cancelled.set()
+            if spec in self._queue:
+                self._queue.remove(spec)
+                key = f"{reason}/{spec[0]}/{self._location[0]}:{self._location[1]}"
+                self.resource_cancels[key] = self.resource_cancels.get(key, 0) + 1
+            if discard:
+                if spec in self._full:
+                    self._full.pop(spec).cancel = True
+                if spec in self._marks:
+                    self._marks.pop(spec).cancel = True
+
+    def seal_lap(self, reason="finished") -> None:
+        """一旦确定本局不再战斗，立即停止派题；不等在途 HTTP，不关闭外部 PCR。"""
+        with self._queue_lock:
+            if self._lap_sealed.is_set():
+                return
+            seal = getattr(self.sim, "seal_lap_resources", None)
+            if callable(seal):
+                seal()
+            self._lap_sealed.set()
+            self._remove_locked(set(self._queue) | set(self._full) | set(self._marks), reason)
+            self._active_cancelled.set()
+            self._route_scope = None
+            self._cover_plan = None
+        if self.log is not None:
+            self.log.event("judge_lap_sealed", reason=reason, area=self._location[0], col=self._location[1])
+
+    def resource_summary(self):
+        summary = getattr(self.sim, "lap_resource_summary", None)
+        return {"tasks_cancelled": dict(self.resource_cancels), "precomputed_used": dict(self.resource_uses),
+                "sim": summary() if callable(summary) else {}}
+
+    def _use(self, name):
+        self.resource_uses[name] = self.resource_uses.get(name, 0) + 1
+
+    def _target_kind(self, spec):
+        return self.gd.quests[spec[2][0]].kind if spec[0] != "pre_mark" and spec[2] and spec[2][0] in self.gd.quests else None
+
+    def sync_route(self, s, next_kind=None, *, single=False):
+        """只剪本层失效的选队任务。实际遇到事件战或地图恢复会重新开放。"""
+        if self._lap_sealed.is_set() or self.gd is None or not self.background_on:
+            return
+        area = max(1, min(5, int(s.area or 1)))
+        known, needs = route_kinds(s, next_kind)
+        old = self._route_scope
+        self._location = (area, int(getattr(s, "col", 0)))
+        self._route_scope = (area, known, needs)
+        # 包括已算完的旧层逐敌任务；已验证结果仍在 evaluator / SQLite，允许复用。
+        allowed = {q.id for kind in needs for q in self.gd.quests_for(kind, area, self.difficulty)}
+        f = getattr(s, "fight", None)
+        boss_now = (getattr(f, "kind", None) == "boss" and f.result is not True)
+        boss_plan = boss_now and bool(f.teams)
+        boss_done = area == 3 and (3 in getattr(s, "defeated_bosses", {}) or getattr(s, "wins", {}).get("boss", 0) >= 1)
+        obsolete_boss = set(q.id for q in self.gd.quests_for("boss", 3, self.difficulty)) if area >= 4 or boss_done else set()
+        if boss_plan:
+            obsolete_boss.update(q.id for q in self.gd.quests_for("boss", area, self.difficulty))
+        if self._lap_sealed.is_set():
+            return
+        with self._queue_lock:
+            gone = []
+            for spec in set(self._queue) | set(self._full):
+                kind = self._target_kind(spec)
+                if ((spec[0] in ("one", "pre_extreme", "ext_cover", "ext_opt") and kind in KINDS and not set(spec[2]) <= allowed)
+                        or (spec[0] in ("ext_cover","ext_opt") and (boss_now or next_kind=="boss"))
+                        or (spec[0] in ("one", "boss", "pre_one", "pre_boss", "pre_final")
+                            and kind == "boss" and set(spec[2]) & obsolete_boss)):
+                    gone.append(spec)
+            if boss_now or boss_done or next_kind == "boss":
+                gone.extend(self._marks)
+            self._remove_locked(gone, "route")
+        if old != self._route_scope and self.log is not None:
+            self.log.event("judge_route_scope", area=area, col=self._location[1], known=known, kinds=sorted(needs))
+        # 只有重新开放已剪掉的种类或进入新层才补排，不反复提交已经完成的通用题。
+        if old is not None and (old[0] != area or needs - old[2]):
+            self.precompute(s, single=single, route_scope=needs)
+        if self.fast_mode and self.jobs["quests"]:
+            qs,opt,priority=self._cover_route(s,needs,known)
+            if boss_now or next_kind=="boss":
+                qs,opt,priority=[],False,None
+            if qs and getattr(s,"roster",None) and callable(getattr(s,"fast_inputs_trusted",None)):
+                sit=self.situation(s)
+                if sit.fast_trusted and not any(not isinstance(r,int) for r in s.relics):
+                    self._cover_jobs(s,sit,qs,opt,priority,sync=True)
+                else:
+                    with self._queue_lock:
+                        previous=self._cover_plan is not None
+                        self._cover_plan=None
+                        self._remove_locked([j for j in self._queue if j[0] in ("ext_cover","ext_opt")],"untrusted")
+                    # 从可信切为不可信时一次性恢复原通用安全题，不因每次读图无效而重复排。
+                    if previous and not any(not isinstance(r,int) for r in s.relics):
+                        self._submit([("one",sit,tuple(qs),len(qs)>1,())],front=False)
+            else:
+                with self._queue_lock:
+                    self._cover_plan=None
+                    self._remove_locked([j for j in self._queue if j[0] in ("ext_cover","ext_opt")],"route")
+
+    def _cover_route(self,s,needs=None,known=None,priority=None,upcoming=None):
+        """只在可用路线内安排精确极难；未知路线仍保留正常安全预计算，禁止额外空闲优化。"""
+        if needs is None or known is None:
+            known,needs=route_kinds(s)
+        f=getattr(s,"fight",None)
+        boss=getattr(f,"kind",None)=="boss" and getattr(f,"result",None) is not True
+        if boss or getattr(s,"retreat",False) or getattr(s,"ended",False) or getattr(s,"cleared",False):
+            return [],False,None
+        route=getattr(s,"route",None)
+        ahead=bool(route and any(col>s.col and k=="extreme" for (col,_),k in zip(route.path,route.kinds)))
+        active=getattr(f,"kind",None)=="extreme" and getattr(f,"result",None) is not True and (
+            not getattr(f,"teams",()) or getattr(f,"result",None) is False)
+        if priority is None and active and "extreme" in needs:
+            priority=getattr(f,"quest",None)
+        # 实验提速的 upcoming=False 仅表示它从眼前/route.path 没看到后续极难，
+        # 不能替代 route_kinds 的可信路线证据。未知未来保留全层；只有确认没有
+        # 后续且实际敌人已认出，才可缩成当前一关。
+        upcoming="extreme" in needs and (not known or ahead or not priority)
+        qs=[q.id for q in self.gd.quests_for("extreme",s.area,self.difficulty)] if upcoming else []
+        if priority and priority in self.gd.quests and self.gd.quests[priority].kind=="extreme" and priority not in qs:
+            qs.insert(0,priority)
+        return qs,bool(known and ahead and upcoming),priority
+
+    def _cover_jobs(self,s,sit,qs,opt,priority=None,*,sync=False):
+        """重建当前局面的一组精确题；已达两解、已用完同输入预算不重新排。"""
+        if not self.fast_mode:
+            return []
+        trusted=bool(sit.fast_trusted and sit.roster and not getattr(s,"unknown_joins",0)
+                     and not any(not isinstance(r,int) for r in s.relics))
+        stamp=self._final_stamp() if trusted and qs else ()
+        good=[q for q in qs if q in self.gd.quests and extreme_family(self.gd.quests[q]) is not None] if trusted else []
+        unknown=[q for q in qs if q not in good]
+        plan=(s.area,sit,stamp,tuple(good),opt) if good else None
+        jobs=[]
+        for q in good:
+            m=self._cover_matrix(sit,q,stamp)
+            if not self._fast_cached_pair(sit,(q,),stamp) and (m.can_search(q) or m.can_recheck(q)):
+                # 实际已辨识敌人允许原前台全部搜索；背景特殊预算不因重复显示同一页而复活。
+                jobs.append(("ext_cover",sit,(q,),False,()))
+        jobs.sort(key=lambda j:(j[2][0]!=priority,special_family(extreme_family(self.gd.quests[j[2][0]])),j[2][0]))
+        # 没有可靠敌方单位资料（或己方状态未核实）保留原通用安全回退。
+        if unknown:
+            jobs.append(("one",sit,tuple(unknown),len(unknown)>1,()))
+        with self._queue_lock:
+            if self._lap_sealed.is_set():
+                return []
+            changed=plan!=self._cover_plan
+            if changed:
+                self._cover_opt_quiet=None
+            self._cover_plan=plan
+            self._cover_priority=priority
+            if changed or jobs:
+                self._remove_locked([j for j in self._queue if j[0]=="ext_opt"],"coverage_refresh")
+            # 曾有旧策略精确题/通用题时取消，避免同时后台跑两套。
+            gone=[j for j in set(self._queue)|set(self._full)
+                  if (j[0] in ("ext_cover","pre_extreme") or (j[0]=="one" and self._target_kind(j)=="extreme"))
+                  and j not in jobs]
+            self._remove_locked(gone,"coverage_refresh")
+            if sync:
+                for j in jobs:
+                    if j not in self._queue:
+                        self._queue.append(j)
+                urgent=next((j for j in jobs if j[2]==(priority,)),None)
+                if urgent is not None and self._queue and self._queue[0]!=urgent:
+                    self._queue.remove(urgent)
+                    self._queue.insert(0,urgent)
+                    self._nudge.set()
+        return jobs
+
+    def _cover_idle_candidate_locked(self):
+        """仅当原工作队列彻底空、路线确认后还有极难时，按层限额补一次跨组证明。"""
+        if (not self.fast_mode or self._cover_plan is None or not self.jobs["quests"]
+                or self._queue or self._lap_sealed.is_set() or self._urgent.is_set() or self._closed.is_set()):
+            return None
+        area,sit,stamp,qids,opt=self._cover_plan
+        now=time.monotonic()
+        used,seconds=self._cover_opt_used.get(area,(0,0.0))
+        if not opt or area!=self._location[0] or used>=OPT_PROBES or seconds>=OPT_SECONDS or now<self._cover_opt_next:
+            return None
+        if self._cover_opt_quiet==self._cover_plan:
+            return None
+        self._cover_opt_next=now+1.0
+        seen=set()
+        for q in qids:
+            matrix=self._cover_matrix(sit,q,stamp)
+            if matrix is None or id(matrix) in seen or not general_family(matrix.kind):
+                continue
+            seen.add(id(matrix))
+            for target,team in matrix.optional_pairs():
+                if target in qids:
+                    return ("ext_opt",sit,(target,),False,(team,)) if self._cover_headroom.available(self.sim) else None
+        # 没有潜在跨组收益时停止轮询；等输入、路线或真实新证明变化才再考虑。
+        self._cover_opt_quiet=self._cover_plan
+        return None
+
+    def _cover_step(self,spec):
+        what,sit,quests,generic,lost=spec
+        qid=quests[0]
+        ev=self._ev(sit,[qid])
+        if not sit.fast_trusted or not getattr(ev,"fast_stamp",None):
+            return True
+        matrix=self._cover_matrix(sit,qid,ev.fast_stamp)
+        if matrix is None:
+            return True
+        plan=self._cover_plan
+        if what=="ext_opt":
+            area=self._location[0]
+            used,seconds=self._cover_opt_used.get(area,(0,0.0))
+            if (plan is None or plan[0]!=area or plan[1]!=sit or plan[2]!=ev.fast_stamp or qid not in plan[3]
+                    or not plan[4] or used>=OPT_PROBES or seconds>=OPT_SECONDS):
+                return True
+            def halted():
+                return (self._urgent.is_set() or self._closed.is_set() or self._lap_sealed.is_set()
+                        or self._active_cancelled.is_set() or self._nudge.is_set() or self._cover_plan!=plan
+                        or any(j[0]!="ext_opt" for j in tuple(self._queue))
+                        or not self._cover_headroom.available(self.sim,check_inflight=False))
+            ev.halt=halted
+            before=ev.sims;t0=time.monotonic();team=lost[0]
+            try:
+                budget=Budget(deadline=time.time()+min(OPT_SLICE,max(0,OPT_SECONDS-seconds)),max_teams=2,stop=halted)
+                if halted():
+                    return True
+                fast=CoverGate(self.cover_book,matrix,ev,self.gd.quests[qid],budget,note=self._cover_note)
+                if not matrix.known(qid,team):
+                    # 即使请求失败、被抢占或未收到回包，也消耗这次空闲额度，避免无限重试。
+                    self._cover_opt_used[area]=(used+1,seconds)
+                    try:
+                        fast.verify(team)
+                    finally:
+                        self._cover_opt_used[area]=(used+1,seconds+time.monotonic()-t0)
+                        self._cover_note("idle",quest=qid,team=list(team),sims=ev.sims-before,
+                                         reason="preempted_or_pressure" if halted() else "one_probe",
+                                         **matrix.snapshot())
+                return True
+            finally:
+                ev.halt=None
+        # 普通后台分组短片；特殊组只试一短片，留时间给一般组和现场题。
+        search=matrix.can_search(qid)
+        if self._fast_cached_pair(sit,quests,ev.fast_stamp) or not (search or matrix.can_recheck(qid)):
+            return True
+        end=time.time()+BACKGROUND_STEP
+        def halted():
+            return (self._urgent.is_set() or self._closed.is_set() or self._lap_sealed.is_set()
+                    or self._active_cancelled.is_set() or self._nudge.is_set())
+        # 到片时限不再新发；已承诺的一批自然返回，不因短片超时反复发同一批。
+        ev.halt=halted
+        before=ev.sims
+        version=matrix.version
+        try:
+            budget=Budget(deadline=end,stop=halted,max_teams=SPECIAL_TEAMS if special_family(matrix.kind) else COVER_TEAMS)
+            fast=CoverGate(self.cover_book,matrix,ev,self.gd.quests[qid],budget,note=self._cover_note)
+            if search:
+                matrix.step_used(qid)
+                quick_one(ev,[qid],sit.roster,min(5,len(sit.roster)),budget,self._prior([qid]),
+                          openings=self._openings(sit,[qid],min(5,len(sit.roster))),
+                          rng_seed=_stable(qid,sit.roster,sit.relics),
+                          batch=SPECIAL_BATCH if special_family(matrix.kind) else COVER_BATCH,finals=0,finish_if=fast.check)
+            else:
+                matrix.hint_used(qid)
+                # 之前搜索预算用完，仅验证后来在同类其它关已证实的候选，不开新组合。
+                for t in fast.hints:
+                    if budget.done() or len(fast.attempted)>=2 or len(fast.scores())>=FAST_REQUIRED:
+                        break
+                    if matrix.coverage(t):
+                        fast.verify(t)
+            fast.harvest()
+            done=len(fast.scores())>=FAST_REQUIRED
+            if search and (done or (not halted() and time.time()<end and ev.sims==before)):
+                matrix.finish_search(qid)
+            # 一组找到新证据后，已停止的同类不足两解组允许限额补验新队。
+            if matrix.version!=version and not halted() and plan is not None:
+                with self._queue_lock:
+                    if self._cover_plan==plan and not self._lap_sealed.is_set():
+                        for other in matrix.quests:
+                            if other==qid or other not in plan[3] or not matrix.can_recheck(other):
+                                continue
+                            job=("ext_cover",sit,(other,),False,())
+                            if job not in self._queue:
+                                self._queue.append(job)
+            if done or not (matrix.can_search(qid) or matrix.can_recheck(qid)):
+                self._cover_note("stop",quest=qid,reason="two_ready" if done else "bounded",
+                                 **matrix.snapshot())
+                return True
+            return False
+        finally:
+            ev.halt=None
+
     def pre_extremes(self, s: Any, upcoming: bool, priority: int | None = None) -> None:
         """为路线上的极难按关卡分别准备阵容，战斗准备页确认敌人后优先补它。"""
-        if not self.jobs["quests"] or not self.experimental_speed or not self.background_on or self.gd is None or not self.sim.ready:
+        if self._lap_sealed.is_set() or not self.jobs["quests"] or not self.background_on or self.gd is None or not self.sim.ready:
+            return
+        if self.fast_mode and self.situation(s).fast_trusted:
+            known,needs=route_kinds(s)
+            # team.pre_route 先调用 sync_route(next_kind)，它能发现眼前格与旧路径的矛盾。
+            # 随后的精确题入口没有 next_kind，不能把这次已撤销的路线确定性恢复。
+            scope=self._route_scope
+            if scope is not None and self._location==(s.area,int(getattr(s,"col",0))) and scope[0]==s.area:
+                known=known and scope[1]
+                needs=needs | scope[2]
+            qs,opt,priority=self._cover_route(s,needs,known,priority,upcoming)
+            self._cover_jobs(s,self.situation(s),qs,opt,priority,sync=True)
+            return
+        if not self.experimental_speed:
             return
         quests = [q.id for q in self.gd.quests_for("extreme", s.area, self.difficulty)] if upcoming else []
         if priority is not None and priority not in quests:
@@ -1104,18 +1597,24 @@ class Judge:
         if not s.roster or s.unknown_joins or any(not isinstance(r, int) for r in s.relics):
             quests = []
         sit = self.situation(s)
+        build = self._final_stamp() if self.fast_mode and quests else ()
+        if self.fast_mode:
+            quests=[q for q in quests if not self._fast_cached_pair(sit,(q,),build)]
         jobs = {q: ("pre_extreme", sit, (q,), False, ()) for q in quests}
+        stamps = {q:(build,self._fast_signature((q,))) if self.fast_mode else () for q in quests}
         with self._queue_lock:
+            if jobs:
+                self._remove_locked([j for j in self._queue if j[0]=="ext_opt"],"coverage_preempt")
             previous = {}
-            for key in [k for k in self._full if k[0] == "pre_extreme" and k != jobs.get(k[2][0])]:
+            for key in [k for k,v in self._full.items() if k[0] == "pre_extreme" and
+                        (k != jobs.get(k[2][0]) or self.fast_mode and v.stamp != stamps.get(k[2][0]))]:
                 old = self._full.pop(key)
                 old.cancel = True
-                if key in self._queue:
-                    self._queue.remove(key)
+                self._remove_locked([key], "extreme_refresh", discard=False)
                 previous[key[2][0]] = old if old.ev is not None else old.prev
             for q, spec in jobs.items():
                 if spec not in self._full:
-                    self._full[spec] = _Full(spec, prev=previous.get(q))
+                    self._full[spec] = _Full(spec, prev=previous.get(q), stamp=stamps[q])
                     self._queue.append(spec)
             urgent = jobs.get(priority)
             if urgent is not None and urgent in self._queue and self._queue[0] != urgent:
@@ -1123,9 +1622,9 @@ class Judge:
                 self._queue.insert(0, urgent)
                 self._nudge.set()
 
-    def precompute(self, s: Any, single: bool = False) -> None:
+    def precompute(self, s: Any, single: bool = False, route_scope=None) -> None:
         """名单、遗物、所在的层变了：后台按「接下来最可能问的」先后提前算（普通战斗的通用队、接下来的首领、这一层的极难）。"""
-        if not self.jobs["quests"] or not self.background_on or self.gd is None or not self.sim.ready or not s.roster:
+        if self._lap_sealed.is_set() or not self.jobs["quests"] or not self.background_on or self.gd is None or not self.sim.ready or not s.roster:
             return
         if any(not isinstance(r, int) for r in s.relics):
             return
@@ -1133,15 +1632,31 @@ class Judge:
         area = max(1, min(5, int(s.area or 1)))
         single = single and area <= 3            # 「第三层首领一队过不了就重开」只管区域 3 首领；区域 4、5 接下来的是最终首领，照旧几队接力
         jobs = []
+        needs = route_kinds(s)[1] if route_scope is None else route_scope
         normal = [q.id for q in self.gd.quests_for("normal", area, self.difficulty)]
-        if normal:
+        if normal and "normal" in needs:
             jobs.append(("one", sit, tuple(normal), True, ()))
         bq = self._boss_target(s)
-        if bq and area < 5 and not (len(bq) == 1 and self._pre_live(int(bq[0]))):
-            jobs.append(("boss" if len(bq) == 1 and not single and self.boss_teams > 1 else "one", sit, tuple(bq), len(bq) > 1, ()))
+        boss_done = area == 3 and (3 in getattr(s, "defeated_bosses", {}) or getattr(s, "wins", {}).get("boss", 0) >= 1)
+        f = getattr(s, "fight", None)
+        boss_plan = getattr(f, "kind", None) == "boss" and f.result is not True and bool(f.teams)
+        if bq and area < 5 and not boss_done and not boss_plan and not (len(bq) == 1 and self._pre_live(int(bq[0]))):
+            boss_sit = self.situation(s, fast_check=False) if self.fast_mode else sit
+            jobs.append(("boss" if len(bq) == 1 and not single and self.boss_teams > 1 else "one", boss_sit, tuple(bq), len(bq) > 1, ()))
         extreme = [q.id for q in self.gd.quests_for("extreme", area, self.difficulty)]
-        if extreme:
+        if self.fast_mode:
+            if sit.fast_trusted:
+                qs,opt,priority=self._cover_route(s,needs,route_kinds(s)[0])
+                jobs.extend(self._cover_jobs(s,sit,qs,opt,priority))
+            else:
+                self._cover_jobs(s,sit,[],False)
+                if extreme and "extreme" in needs:
+                    jobs.append(("one", sit, tuple(extreme), True, ()))
+        elif extreme and "extreme" in needs:
             jobs.append(("one", sit, tuple(extreme), True, ()))
+        if self.fast_mode and jobs:
+            stamp=self._final_stamp()
+            jobs=[j for j in jobs if j[0]!="one" or not self._fast_cached_pair(sit,j[2],stamp,j[3])]
         self._submit(jobs, front=False, replace=True)
 
     # ---------------------------------------------------------------- 进入区域 3 / 区域 5：提前算首领
@@ -1151,9 +1666,11 @@ class Judge:
         名单、遗物、金币变了：换成新局面接着算，上一个局面最好的几队带过去当起点（不从头找）。
         single = 只许一队（区域 3 首领勾了「第三层首领一队过不了就重开」）。首领是谁开局没看到就不算。
         返回要说给你听的一句（这一层第一次开始算、或者算不了的时候），别的时候返回空串。"""
-        if not self.jobs["boss"] or not self.background_on or self.gd is None or not self.sim.ready or not s.roster:
+        if self._lap_sealed.is_set() or not self.jobs["boss"] or not self.background_on or self.gd is None or not self.sim.ready or not s.roster:
             return ""
         if any(not isinstance(r, int) for r in s.relics):
+            return ""
+        if s.area == 3 and (3 in getattr(s, "defeated_bosses", {}) or getattr(s, "wins", {}).get("boss", 0) >= 1):
             return ""
         which = "区域 3 首领" if int(s.area or 1) <= 3 else "最终首领"
         bq = self._boss_target(s)
@@ -1163,7 +1680,7 @@ class Judge:
             self._pre_said.add(which)
             return f"{which}是谁开局没看到，不提前算（打它的时候照常快速判断）。"
         quest = int(bq[0])
-        sit = self.situation(s)
+        sit = self.situation(s, fast_check=False)
         relay = not single and self.boss_teams > 1
         final = s.area == 5
         spec = ("pre_final" if final else "pre_boss" if relay else "pre_one", sit, (quest,), False, ())
@@ -1181,11 +1698,14 @@ class Judge:
             prev = max((v for _k, v in olds if v.game_id == game_id), key=lambda v: v.started, default=None)
             for k, v in olds:
                 v.cancel = True                               # 上一个局面的停下（记账留在它身上：带好队过来用）
+                if k == self._active_spec:
+                    self._active_cancelled.set()
                 if k in self._queue:
                     self._queue.remove(k)
                 self._full.pop(k, None)
             new = _Full(spec, which=which, first=prev.first if prev is not None else time.time(),
                         changes=prev.changes + 1 if prev is not None else 0, prev=prev, game_id=game_id, stamp=stamp)
+            self._remove_locked([j for j in self._queue if j[0]=="ext_opt"],"coverage_preempt")
             self._full[spec] = new
             self._queue.insert(0, spec)
         if self.log is not None:
@@ -1207,8 +1727,10 @@ class Judge:
                     and (quest is None or k[2] == (quest,))}
             for key in keys:
                 self._full.pop(key).cancel = True
-            self._queue = [job for job in self._queue if job not in keys
-                           and not (job[0] == "boss" and (quest is None or job[2] == (quest,)))]
+            gone = keys | {job for job in self._queue if job[0] == "boss" and (quest is None or job[2] == (quest,))}
+            if self._active_spec in gone:
+                self._active_cancelled.set()
+            self._queue = [job for job in self._queue if job not in gone]
 
     def _pre_live(self, quest: int) -> bool:
         with self._queue_lock:
@@ -1285,9 +1807,8 @@ class Judge:
 
     def stop_precompute(self) -> None:
         """这一局结束了：没算完的作废，这一局的记账也不留了。"""
+        self.seal_lap("lap_end")
         self._pre_said = set()
-        with self._queue_lock:
-            self._queue.clear()
         for st in list(self._full.values()):
             st.cancel = True
         for mk in list(self._marks.values()):
@@ -1305,12 +1826,17 @@ class Judge:
 
     def _submit(self, jobs: list[tuple], front: bool, replace: bool = False) -> None:
         with self._queue_lock:
+            if self._lap_sealed.is_set():
+                return
+            if any(j[0]!="ext_opt" for j in jobs):
+                self._remove_locked([j for j in self._queue if j[0]=="ext_opt"],"coverage_preempt")
             if replace:
                 for j in self._queue:
                     if j not in jobs and j[0].startswith("full") and j in self._full:
                         self._full[j].cancel = True          # 换了下一场（打赢了、走到下一格）：战斗时的正常判断不用再算
-                self._queue = [j for j in self._queue if j in jobs or (j[0] in PRE_KINDS and j in self._full and not self._full[j].cancel)
-                               or (j[0] == "pre_mark" and j in self._marks and not self._marks[j].cancel)]
+                obsolete = [j for j in self._queue if not (j in jobs or (j[0] in PRE_KINDS and j in self._full and not self._full[j].cancel)
+                               or (j[0] == "pre_mark" and j in self._marks and not self._marks[j].cancel))]
+                self._remove_locked(obsolete, "replaced", discard=False)
             for j in jobs:
                 if j in self._queue:
                     self._queue.remove(j)
@@ -1322,6 +1848,8 @@ class Judge:
     def _step(self, spec: tuple) -> bool:
         """后台算一小步。返回 True = 这道题不用再算了（这一步一场新的都没算出来）。"""
         what, sit, quests, generic, lost = spec
+        if what in ("ext_cover","ext_opt"):
+            return self._cover_step(spec)
         if what == "pre_mark":
             return self._mark_step(spec)
         if what.startswith("full") or what in PRE_KINDS:
@@ -1330,8 +1858,9 @@ class Judge:
         qs = self._hardest(quests, SCREEN_QUESTS) if generic and len(quests) > SCREEN_QUESTS else quests
         ev = self._ev(sit, qs)
         before = ev.sims
-        ev.halt = lambda: self._urgent.is_set() or self._closed.is_set() or self._nudge.is_set()
+        ev.halt = lambda: self._urgent.is_set() or self._closed.is_set() or self._lap_sealed.is_set() or self._active_cancelled.is_set() or self._nudge.is_set()
         budget = Budget(deadline=time.time() + BACKGROUND_STEP, stop=ev.halt)
+        fast = self._fast_gate(ev,qs,budget,lost)
         try:
             if what == "boss":
                 B.quick_boss(ev, qs[0], sit.roster, budget, self._prior(qs), k=self.boss_teams,
@@ -1339,7 +1868,11 @@ class Judge:
             else:
                 size = min(5, len(sit.roster))
                 quick_one(ev, qs, sit.roster, size, budget, self._prior(qs), openings=self._openings(sit, qs, size),
-                          rng_seed=_stable(tuple(qs), sit.roster, sit.relics), exclude=lost, finals=0)
+                          rng_seed=_stable(tuple(qs), sit.roster, sit.relics), exclude=lost, finals=0,
+                          **({"finish_if":fast.check} if fast is not None else {}))
+                if fast is not None and len(fast.finish([])) >= FAST_REQUIRED:
+                    self._fast_note(fast,"background")
+                    return True
             if ev.halt is not None and ev.halt():
                 return False
         finally:
@@ -1361,12 +1894,12 @@ class Judge:
         what, sit, quests, generic, lost = spec
         halted = threading.Event()
         pre = what in PRE_KINDS
-        slice_seconds = WAIT_SLICE if self.experimental_speed else PRE_SLICE if pre else FULL_MAX_SECONDS
+        slice_seconds = WAIT_SLICE if self.experimental_speed or what == "full_final" else PRE_SLICE if pre else FULL_MAX_SECONDS
         if pre and st.prev is not None:          # 换了局面：先从上一个局面那道里拿好队当起点（它的记账还留着），拿完就放掉
             st.starts, st.prev = tuple(self._pre_best(st.prev)), None
 
         def preempt() -> bool:
-            interrupted = self._urgent.is_set() or self._closed.is_set() or st.cancel or self._nudge.is_set()
+            interrupted = self._urgent.is_set() or self._closed.is_set() or self._lap_sealed.is_set() or self._active_cancelled.is_set() or st.cancel or self._nudge.is_set()
             if interrupted:
                 halted.set()
             return interrupted
@@ -1378,18 +1911,32 @@ class Judge:
         end = t0 + min(slice_seconds, max(0.0, FULL_MAX_SECONDS - st.seconds))
         budget = Budget(deadline=end, stop=preempt)
         st.rounds += 1
+        fast_done = False
         if what in ("full_boss", "full_final", "pre_boss"):
             quest = int(quests[0])
             ev = st.ev = self._final_ev(sit, quest, st.game_id) if what == "full_final" else self._ev(sit, [quest])
             before = ev.sims
             ev.halt = preempt
             try:
-                plan = B.full_boss(ev, quest, sit.roster, self._prior([quest]), k=self.boss_teams,
-                                   rng_seed=_stable("full", quest, sit.roster, sit.relics), budget=budget, exclude=lost,
-                                   starts=list(st.starts) + self._openings(sit, [quest], 5))
+                # 最终首领保险：同局同有效输入，且排除已出战队；满足正式重试的五种子门槛就停止。
+                book = B.BossBook(ev, quest) if what == "full_final" else None
+                confirmed = B.verified_plan(book, None, sit.roster, self.boss_teams, lost) if book is not None else None
+                plan = confirmed
+                if confirmed is None:
+                    plan = B.full_boss(ev, quest, sit.roster, self._prior([quest]), k=self.boss_teams,
+                                       rng_seed=_stable("full", quest, sit.roster, sit.relics), budget=budget, exclude=lost,
+                                       starts=list(st.starts) + self._openings(sit, [quest], 5))
+                    if book is not None:
+                        confirmed = B.verified_plan(book, plan, sit.roster, self.boss_teams, lost)
             finally:
                 ev.halt = None
-            result: Any = plan
+            result: Any = confirmed or plan
+            if book is not None and confirmed is not None and not st.cancel:
+                st.seconds += time.time() - t0
+                st.sims += ev.sims - before
+                st.done, st.result = True, confirmed
+                self._full_event(st, "done")
+                return True
         else:
             qs = self._hardest(list(quests), SCREEN_QUESTS) if generic and len(quests) > SCREEN_QUESTS else list(quests)
             ev = st.ev = self._ev(sit, qs)
@@ -1398,15 +1945,36 @@ class Judge:
             ev.halt = preempt
             try:
                 starts = list(st.starts) + self._openings(sit, qs, size)
-                if what == "pre_extreme":
+                # 战斗中的旧保险仍正常工作；已有两支当次达标队且另有未出战队时，无需再搜保险。
+                all_fast = self._fast_gate(ev,qs,budget) if what == "full_one" else None
+                eligible = self._fast_gate(ev,qs,budget,lost) if all_fast is not None else None
+                if all_fast is not None and len(all_fast.scores()) >= FAST_REQUIRED and eligible.scores():
+                    result, fast_done = eligible.scores(), True
+                    self._fast_note(all_fast,"retry_ready")
+                elif what == "pre_extreme":
                     # 留一部分时间给多种子复核，和现场判断共用同一份模拟记录。
-                    quick_one(ev, qs, sit.roster, size, Budget(deadline=t0 + WAIT_SLICE / 2, stop=preempt), self._prior(qs),
-                              openings=starts, rng_seed=_stable(tuple(qs), sit.roster, sit.relics), finals=0)
+                    half=Budget(deadline=min(end,t0 + WAIT_SLICE / 2), stop=preempt) if self.fast_mode else Budget(deadline=t0 + WAIT_SLICE / 2, stop=preempt)
+                    fast=self._fast_gate(ev,qs,half,lost)
+                    quick_one(ev, qs, sit.roster, size, half, self._prior(qs),
+                              openings=starts, rng_seed=_stable(tuple(qs), sit.roster, sit.relics), finals=0,
+                              **({"finish_if":fast.check} if fast is not None else {}))
+                    if fast is not None and len(fast.finish([])) >= FAST_REQUIRED:
+                        result,fast_done=fast.scores(),True
+                        self._fast_note(fast,"pre_extreme")
+                    else:
+                        result = None if stop() else _Shooter(ev, qs, Budget(deadline=end, stop=preempt)).finals(
+                            3, budget_check=False, within=sit.roster, size=size, exclude=lost)
+                        if fast is not None:
+                            result=fast.finish(result or [])
+                            fast_done=len(fast.scores())>=FAST_REQUIRED
+                            if fast_done:self._fast_note(fast,"pre_extreme")
                 else:
                     full_one(ev, qs, sit.roster, size, rng_seed=_stable("full", tuple(qs), sit.roster, sit.relics), budget=budget,
                              prior=self._prior(qs), exclude=lost, starts=starts, **FULL_ONE)
-                result = None if stop() else _Shooter(ev, qs, Budget(deadline=end, stop=preempt)).finals(
-                    3, budget_check=False, within=sit.roster, size=size, exclude=lost)
+                    result = None if stop() else _Shooter(ev, qs, Budget(deadline=end, stop=preempt)).finals(
+                        3, budget_check=False, within=sit.roster, size=size, exclude=lost)
+                    if eligible is not None:
+                        eligible.harvest()  # 不为了储存候选增加实际失败的重打搜索开销
             finally:
                 ev.halt = None
         st.seconds += time.time() - t0
@@ -1415,7 +1983,7 @@ class Judge:
         if st.cancel:
             self._full_event(st, "cancelled")
             return True
-        if (halted.is_set() or time.time() >= end) and not over:
+        if (halted.is_set() or time.time() >= end) and not over and not (fast_done and not halted.is_set()):
             return False
         st.done, st.result = True, result
         self._full_event(st, "timeout" if over else "done")
@@ -1430,7 +1998,7 @@ class Judge:
         book = B.BossBook(ev, quest)
         if st.prev is not None:
             st.starts, st.prev = tuple(self._pre_best(st.prev)), None
-        ev.halt = lambda: self._urgent.is_set() or st.cancel or self._closed.is_set() or self._nudge.is_set()
+        ev.halt = lambda: self._urgent.is_set() or st.cancel or self._closed.is_set() or self._lap_sealed.is_set() or self._active_cancelled.is_set() or self._nudge.is_set()
         budget = Budget(deadline=end, stop=ev.halt)
         locked = self._final_candidate(st.game_id, quest, sit)
         candidates = []
@@ -1514,9 +2082,17 @@ class Judge:
         """后台：一小步一小步地算队列里的题；有当场要答的题就让开（最多让它等一小步）。"""
         steps: dict[tuple, int] = {}
         while not self._closed.is_set():
-            if self._urgent.is_set() or not self._queue or not self.sim.ready:
+            if self._lap_sealed.is_set() or self._urgent.is_set() or not self.sim.ready:
                 time.sleep(0.2)
                 continue
+            if not self._queue:
+                with self._queue_lock:
+                    optional=self._cover_idle_candidate_locked() if not self._queue else None
+                    if optional is not None:
+                        self._queue.append(optional)
+                if not self._queue:
+                    time.sleep(0.2)
+                    continue
             with self._queue_lock:
                 if not self._queue:
                     continue
@@ -1525,14 +2101,32 @@ class Judge:
                     self._queue.remove(mark)
                     self._queue.insert(0, mark)
                 spec = self._queue[0]
+                if spec[0]=="ext_cover" and self._cover_plan is not None:
+                    _area,_sit,stamp,_qids,_opt=self._cover_plan
+                    def cover_order(j):
+                        q=j[2][0]
+                        m=self._cover_matrix(j[1],q,stamp)
+                        return (q!=self._cover_priority,special_family(m.kind),len(m.selected(q)))
+                    candidates=[j for j in self._queue if j[0]=="ext_cover" and j[1]==_sit]
+                    if candidates:
+                        picked=min(candidates,key=cover_order)
+                        if picked!=spec:
+                            self._queue.remove(picked)
+                            self._queue.insert(0,picked)
+                            spec=picked
                 if spec[0] == "pre_mark" or mark is None:
                     self._nudge.clear()                              # 让开就是为了它：轮到它了（或者它已经不在了），别的不用再让
             with self._work:
                 if self._urgent.is_set():
                     continue
                 with self._queue_lock:
-                    if spec not in self._queue:
+                    if self._lap_sealed.is_set() or spec not in self._queue:
                         continue
+                    self._active_spec = spec
+                    self._active_cancelled = WorkCancellation()
+                context = getattr(self.sim, "work_context", None)
+                if callable(context):
+                    context(spec[0] + "/" + str(self._target_kind(spec) or "mark"), *self._location, cancel=self._active_cancelled)
                 try:
                     cpu_start = time.thread_time()
                     finished = self._step(spec)
@@ -1545,17 +2139,30 @@ class Judge:
                            else "marks" if spec[0] == "pre_mark" else "quests")
                     self.background_cpu += time.thread_time() - cpu_start
                     self.background_steps[cls] = self.background_steps.get(cls, 0) + 1
-            steps[spec] = steps.get(spec, 0) + 1
-            if finished or (steps[spec] >= BACKGROUND_STEPS and not spec[0].startswith("full") and spec[0] not in PRE_KINDS
-                            and spec[0] != "pre_mark"):
-                with self._queue_lock:
-                    if spec in self._queue:
-                        self._queue.remove(spec)
-                steps.pop(spec, None)
-            elif spec[0] in PRE_KINDS or (self.experimental_speed and spec != mark):
-                with self._queue_lock:
-                    if len(self._queue) > 1 and self._queue[0] == spec:
-                        self._queue.append(self._queue.pop(0))
+                    with self._queue_lock:
+                        cancelled = self._active_cancelled.is_set()
+                        # 即使因为前台抢占/本步截止结束，也禁止这一步尚未登记的迟发线程。
+                        # 已登记者正常回包；下一步换新标志，旧队列处理规则不变。
+                        self._active_cancelled.set()
+                        self._active_spec = None
+                        self._active_cancelled = WorkCancellation()
+                        # 不保留已离队的旧局面，也不会删除同一时间重新加入的相同题。
+                        for old in list(steps):
+                            if old not in self._queue:
+                                steps.pop(old, None)
+                        if cancelled:
+                            steps.pop(spec, None)
+                        else:
+                            steps[spec] = steps.get(spec, 0) + 1
+                            if finished or (steps[spec] >= BACKGROUND_STEPS and not spec[0].startswith("full")
+                                            and spec[0] not in PRE_KINDS and spec[0] != "pre_mark"):
+                                if spec in self._queue:
+                                    self._queue.remove(spec)
+                                steps.pop(spec, None)
+                            elif spec[0] in PRE_KINDS or spec[0]=="ext_cover" or (self.experimental_speed and spec != mark):
+                                if len(self._queue) > 1 and self._queue[0] == spec:
+                                    self._queue.append(self._queue.pop(0))
+
 
 
 @dataclasses.dataclass
@@ -1639,6 +2246,12 @@ class _Live:
     def __enter__(self) -> "_Live":
         j = self.judge
         j._urgent.set()
+        if j.fast_mode:
+            with j._queue_lock:
+                j._remove_locked([spec for spec in j._queue if spec[0]=="ext_opt"],"coverage_foreground")
+        context = getattr(j.sim, "work_context", None)
+        if callable(context):
+            context(self.what, *j._location)
         check = getattr(j.sim, "check_live", None)
         start = time.monotonic()
         held = False

@@ -9,7 +9,7 @@ from longniang_pcr.ops.layout import BOX
 from longniang_pcr.ops.runner import Seen
 from longniang_pcr.ops.vision import settlement_loot as loot
 from longniang_pcr.maze.state import INSIDE
-from longniang_pcr.maze.common import BEAT, halt, tap_key
+from longniang_pcr.maze.common import BEAT, StableContent, halt, tap_key
 from longniang_pcr.maze.depart import note_relics
 from longniang_pcr.maze.loop import Ctx, Page
 from longniang_pcr.ui import console
@@ -19,6 +19,9 @@ CHEST_TAPS = 4
 
 def confirm_settlement(ctx: Ctx) -> None:
     s = ctx.state
+    seal = getattr(getattr(ctx, "judge", None), "seal_lap", None)
+    if callable(seal):
+        seal("settlement")
     if not s.cleared:
         checkpoint.restore_settlement(ctx)
         s.cleared = True
@@ -32,9 +35,14 @@ def on_result(ctx: Ctx, seen: Seen) -> None:
     s = ctx.state
     confirm_settlement(ctx)
     btn = ctx.eyes.result_button(seen.img)
+    def read_button(frame):
+        if frame.page == "result" and frame.res.known and not frame.res.wait and not getattr(frame.res, "busy", False):
+            return ctx.eyes.result_button(frame.img)
+        return None
+
     if btn is None:
         ctx.keep_going()
-        ctx.r.wait_leave(seen.page, 3.0)
+        ctx.r.wait_leave(seen.page, 3.0, progress=StableContent("result", read_button))
         return
     if btn == "close":
         ctx.log.shot(seen.img, "result_final", png=True)      # 最后的分数页留一张原图
@@ -50,7 +58,12 @@ def on_result(ctx: Ctx, seen: Seen) -> None:
             ctx.services.setdefault("initial_chest_frame", frame)
 
     kwargs = {"on_arrival": remember_first_chest} if btn == "close" else {}
-    tap_key(ctx, seen, "result.btn", "关闭（结算）" if btn == "close" else "下一步（结算）", **kwargs)
+    progress = (StableContent("result", lambda frame: "close" if read_button(frame) == "close" else None)
+                if btn == "next" else None)
+    tap_key(ctx, seen, "result.btn", "关闭（结算）" if btn == "close" else "下一步（结算）",
+            same_content=lambda frame: read_button(frame) == btn, progress=progress, **kwargs)
+    if progress is not None and progress.confirmed:
+        ctx.keep_going()
 
 
 def on_chest(ctx: Ctx, seen: Seen) -> None:

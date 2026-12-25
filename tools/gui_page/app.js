@@ -57,6 +57,14 @@ function perfNote(){
   const el = $('perfnote'), p = spec('perf');
   if (!el || !p) return;
   const eq = p.equiv || {}, lv = ($('o_perf') || {}).value || p.value, f = eq[lv] || 1;
+  const custom = $('o_custom_cpus'), meta = spec('custom_cpus');
+  if (custom && meta){
+    custom.disabled = lv !== '自定义';
+    if (lv === '自定义'){
+      el.textContent = '可用范围 1–' + meta.hi + ' 个逻辑处理器。不是固定 worker 数，Windows 自行调度。自定义档未实测等效耗时。';
+      return;
+    }
+  }
   const fmt = v => (v >= 10 ? Math.round(v) : Math.round(v * 10) / 10) + ' 秒';
   const line = t => ['低', '中', '高'].map(k => k + '性能 ' + fmt(t / f * (eq[k] || 1))).join(' ≈ ');
   const t = Number(($('o_think') || {}).value) || 5, b = Number(($('o_boss_think') || {}).value) || 30;
@@ -173,6 +181,7 @@ async function runMaze(resume){
   if (o.resume && !await askBox('接着打进行中的一局。\n\n游戏里如果有一局打到一半，工具会从那一局的地图接手往下打；该撤退重开的时候（某一场打了几次都没过、勾了的重开选项不满足）会把那一局撤退掉。' +
     '\n续打会先核对进度记录和当前地图。完整记录可以恢复估分' + (o.spend ? '，缺少开头记录时沿用直接打首领的规则。' : '。') +
       (o.spend ? '' : '\n没勾「使用门票」：走到最终首领跟前会询问是否继续；只有确认继续才用票。') + '\n确定开始吗？')) return;
+  if (!await waitDiagnostics()) return;
   const r = await api('/api/run', {key: 'maze', opts: o, profile: menu.profile});
   if (!r.ok && r.msg) await tellBox(r.msg);
   poll();
@@ -306,6 +315,7 @@ async function runOpening(){
   const replace = opts.opening_replace ? '\n开始前已经存在的一局会被撤退，原进度会丢失。' : '';
   if (!await askBox('将使用 B 服账号「' + menu.opening.selected_account + '」。刷到后，请在模拟器登录同一账号，重新打开黎明界并点击「出发」。' +
       replace + '\n使用排队表第一行「' + opts.queue[0][0] + '」，难度 5，最多尝试 ' + opts.opening_tries + ' 次。开始吗？')) return;
+  if (!await waitDiagnostics()) return;
   const r = await api('/api/run', {key: 'opening', opts, profile: menu.profile});
   if (!r.ok){ await tellBox(r.msg); return; }
   detail(true);
@@ -347,7 +357,66 @@ async function equipChanged(e){
 function btnHtml(it){
   return '<button data-key="' + esc(it.key) + '" title="' + esc(it.desc || '') + '" onclick="run(\'' + esc(it.key) + '\')">' + esc(it.title) + '</button>';
 }
+// 各项只保留最近一次保存结果；其他开关的成功不能掩盖尚未保存的项目。
+const diagnosticWrites = new Map();
+let diagnosticWrite = Promise.resolve(true);
+async function waitDiagnostics(){
+  while (true){
+    const current = diagnosticWrite;
+    const ok = await current;
+    if (current !== diagnosticWrite) continue; // 等待期间又改了设置
+    if (!ok) await tellBox('诊断设置尚未保存，请重试失败的开关后再运行。');
+    return ok;
+  }
+}
+function drawDiagnostics(){
+  const el = $('diagnostics');
+  if (!el) return;
+  const d = menu.diagnostics || {};
+  const item = (name, label, note, checked) => '<label title="' + esc(note) + '"><input type="checkbox" id="d_' + name + '"' +
+    (checked ? ' checked' : '') + ' onchange="setDiagnostic(\'' + name + '\',this)"> ' + esc(label) + '</label>';
+  el.innerHTML = item('notify_end', '结束时弹出通知', '只管运行结束通知，不关闭人工协助提醒。', d.notify_end !== false) +
+    item('full_shots', '完整截图诊断', '默认只在内存缓存最近截图，异常退出时导出；勾选后保存每步截图，供排查未报错的误识别。下次运行生效。', !!d.full_shots);
+}
+function setDiagnostic(name, box){
+  const value = box.checked;
+  box.disabled = true;
+  const previous = diagnosticWrites.get(name);
+  const entry = {error:'', promise:null, pending:true};
+  diagnosticWrites.set(name, entry);
+  const showErrors = () => {
+    const note = $('diagnostics-note');
+    if (note) note.textContent = Array.from(diagnosticWrites.values(), item=>item.error).filter(Boolean).join('；');
+  };
+  const send = async () => {
+    try {
+      const r = await fetch('/api/diagnostics?t=' + encodeURIComponent(T), {method:'POST',
+        headers:{'Content-Type':'application/json'}, body:JSON.stringify({name,value}), keepalive:true});
+      const data = await r.json();
+      if (!data.ok) throw new Error(data.msg || '设置未保存。');
+      menu.diagnostics = menu.diagnostics || {};
+      menu.diagnostics[name] = value; // 同项请求串行，以实际成功的最后值为准
+      return true;
+    } catch (e) {
+      entry.error = e.message || '设置未保存，请重试。';
+      if (diagnosticWrites.get(name) === entry)
+        box.checked = name === 'notify_end' ? menu.diagnostics?.[name] !== false : !!menu.diagnostics?.[name];
+      return false;
+    } finally {
+      entry.pending = false;
+      if (diagnosticWrites.get(name) === entry){
+        box.disabled = false;
+        showErrors();
+      }
+    }
+  };
+  // 其它项目立即发出 keepalive；同项重入才排在前一次之后，防止服务器写反顺序。
+  entry.promise = previous?.pending ? previous.promise.then(send) : send();
+  diagnosticWrite = Promise.all(Array.from(diagnosticWrites.values(), item=>item.promise)).then(values=>values.every(Boolean));
+}
+
 function drawLists(){
+  drawDiagnostics();
   $('grid').innerHTML = '<button type="button" onclick="openAccount()">角色与练度</button>' +
     '<button type="button" onclick="openEnhancements()">账号强化</button>' + menu.other.map(btnHtml).join('');
   $('tests').style.display = menu.test.length ? '' : 'none';
@@ -370,6 +439,7 @@ function find(key){ return menu.other.concat(menu.test).find(it => it.key === ke
 async function run(key){
   const it = find(key);
   if (it && it.confirm && !await askBox(it.confirm)) return;
+  if (!await waitDiagnostics()) return;
   const r = await api('/api/run', {key, profile: menu.profile});
   if (!r.ok && r.msg) await tellBox(r.msg);
   detail(true);
@@ -459,7 +529,7 @@ function drawAsk(s){
   $('inp').style.display = $('asksend').style.display = a.free ? '' : 'none';
   if (a.free) $('inp').focus();
 }
-async function stop(force){ if (force && !await askBox('强制结束会立刻掐掉这一项。如果它正在点游戏，手指可能还按着，回游戏里看一眼。确定吗？')) return; await api('/api/stop', {force: !!force}); }
+async function stop(force){ if (force && !await askBox('强制结束会立刻掐掉这一项，未导出的内存截图也会丢失。如果它正在点游戏，手指可能还按着，回游戏里看一眼。确定吗？')) return; await api('/api/stop', {force: !!force}); }
 
 // ---- 状态下面那排小标签（脚本报上来的进度）----
 function fmt(s){ const h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60); return (h ? h + ' 小时 ' : '') + (m ? m + ' 分 ' : '') + (s % 60) + ' 秒'; }
@@ -630,7 +700,7 @@ async function dismissSimUpgrade(){
 function drawSimLine(b){
   if (!b) return;
   simBrief = b;
-  const cls = b.job ? 'wait' : b.state === '在' ? 'ok' : 'bad';
+  const cls = b.job ? 'wait' : (b.state === '在' || b.idle) ? 'ok' : 'bad';
   $('simline').className = cls + ' act';
   $('simline').title = '配置 PCRCalculator 路径、下载或重启';
   $('simtxt').textContent = b.missing && !b.job ? '模拟：点此选择本地路径或下载安装' : '模拟：' + b.text;

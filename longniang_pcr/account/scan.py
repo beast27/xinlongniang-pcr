@@ -277,7 +277,7 @@ class Scan:
                 if bad <= 4:
                     self.stop.sleep(0.4)
                     continue
-                self._halt(img, "「角色强化」页上左下角的头像没找到，停下（画面已存下来）")
+                self._halt(img, "「角色强化」页上左下角的头像没找到，停下（画面已记录到截图日志缓存）")
             fp = icon["fp"]
             if not base and noname < 3:          # 名字没读出来：多半是换角色的过渡还没完，等一下再读几次
                 noname += 1

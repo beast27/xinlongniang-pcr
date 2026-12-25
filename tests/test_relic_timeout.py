@@ -81,6 +81,8 @@ class RelicTimeoutTests(unittest.TestCase):
 
     def test_reward_page_taps_fallback_and_records_relic(self):
         from longniang_pcr.maze import reward
+        from longniang_pcr.ops.vision.reward import RewardView
+        import numpy as np
         from longniang_pcr.maze.loop import Ctx, Loop, Page
         from longniang_pcr.maze.options import RunOptions
         from longniang_pcr.maze.state import INSIDE, LapResult, RunState
@@ -92,7 +94,10 @@ class RelicTimeoutTests(unittest.TestCase):
         eyes.relic_table = self.judge.relics
         eyes.choose_buttons.return_value = [(x, 610, 60, 25) for x in (250, 620, 990)]
         runner.tap.return_value = "tapped"
-        runner.observe.side_effect = [NS(page="relic_pick", img=Mock(), res=NS(name="relic_pick")),
+        eyes.reward_view.return_value = RewardView("relic_pick",1,"relic",(11,22,33),
+            (np.ones(1),)*3,((280,622),(650,622),(1020,622)))
+        runner.wait_leave.side_effect = lambda _p,_t,**kw: (kw["on_arrival"](NS(page="dlg_items")) or True)
+        runner.observe.side_effect = [NS(page="relic_pick", img=Mock(), res=NS(name="relic_pick",known=True,wait=False,busy=False)),
                                       NS(page="finish", img=None, res=NS(name="finish"))]
         ctx = Ctx(runner, state, RunOptions(spend=False), {"maze": {}}, eyes=eyes, judge=self.judge)
         pages = {**reward.PAGES, "finish": Page(lambda _ctx, _seen: LapResult())}

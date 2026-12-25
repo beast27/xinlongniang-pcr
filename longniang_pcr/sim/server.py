@@ -156,6 +156,15 @@ class Server:
                 self.proc.wait(10)
             except subprocess.TimeoutExpired:
                 self.proc.kill()
+                self.proc.wait(10)
+        if self._job is not None and not self.alive():
+            # 长期开着GUI并多次按需重启时，不能泄漏旧Windows Job句柄。
+            import ctypes
+            from ctypes import wintypes
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.CloseHandle.argtypes = [wintypes.HANDLE]
+            k32.CloseHandle(self._job)
+            self._job = None
 
     def log_tail(self, lines: int = 15) -> str:
         try:
@@ -255,12 +264,17 @@ def _bind_to_us(pid: int):
         info = EXT()
         info.BasicLimitInformation.LimitFlags = 0x2000                # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
         if not k32.SetInformationJobObject(job, 9, ctypes.byref(info), ctypes.sizeof(info)):
+            k32.CloseHandle(job)
             return None
         proc = k32.OpenProcess(0x0100 | 0x0001, False, pid)          # PROCESS_SET_QUOTA | PROCESS_TERMINATE
         if not proc:
+            k32.CloseHandle(job)
             return None
         try:
-            return job if k32.AssignProcessToJobObject(job, proc) else None
+            if k32.AssignProcessToJobObject(job, proc):
+                return job
+            k32.CloseHandle(job)
+            return None
         finally:
             k32.CloseHandle(proc)
     except (OSError, AttributeError, ValueError):

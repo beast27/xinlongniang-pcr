@@ -17,10 +17,12 @@ from longniang_pcr.ops import afk, human
 from longniang_pcr.ops.stop import StopFlag
 from longniang_pcr.ops.runner import Halt
 from longniang_pcr.ops.vision.tiles import Tile
+from longniang_pcr.ops.vision.reward import RewardView
+import numpy as np
 
 
 def frame(page, img=None):
-    return SimpleNamespace(page=page, img=img, res=SimpleNamespace(name=page))
+    return SimpleNamespace(page=page, img=img, res=SimpleNamespace(name=page, known=True, wait=False, busy=False))
 
 
 def tile(x, y, kind=None, glow=False, color=""):
@@ -65,6 +67,11 @@ class ChoiceAndScanTests(unittest.TestCase):
                     getattr(ctx.eyes, read).return_value = data[kind]
                     getattr(ctx.judge, choose).return_value = SimpleNamespace(index=0, by="默认", reason="", sims=0, seconds=0, ranking=[])
                     ctx.eyes.choose_buttons.side_effect = lambda img: img
+                    ctx.eyes.reward_view.return_value = RewardView(page, 1, kind, (1,2,3),
+                        (np.ones(1),)*3, ((280,622),(650,622),(1020,622)))
+                    ctx.r.wait_leave.side_effect = lambda p, t, **kw: (
+                        kw["on_arrival"](frame("dlg_join" if p=="recruit_pick" else "dlg_items")) or True)
+
                     ctx.r.observe.side_effect = [frame(page, btns) for btns in boxes] + [frame("finish")]
                     pages = {**reward.PAGES, "finish": Page(lambda _ctx, _seen: LapResult())}
                     Loop(ctx, pages).run()
@@ -158,6 +165,9 @@ class WalkTests(unittest.TestCase):
         self.show([tile(400, 416, glow=True)])
         self.ctx.eyes.choose_buttons.return_value = [(x, 610, 60, 25) for x in (250, 620, 990)]
         self.ctx.eyes.marks.return_value = ["甲", "乙", "丙"]
+        self.ctx.eyes.reward_view.return_value = RewardView("relic_pick",1,"mark",("甲","乙","丙"),
+            (np.ones(1),)*3,((280,622),(650,622),(1020,622)))
+        self.ctx.r.wait_leave.side_effect = lambda _p,_t=8,**kw: (kw.get("on_arrival",lambda _:None)(frame("dlg_items")) or True)
         self.ctx.judge.pick_mark.return_value = SimpleNamespace(index=0, by="默认", reason="", sims=0, seconds=0, ranking=[])
         self.ctx.r.observe.side_effect = [frame(p) for p in ("relic_pick", "map", "dlg_join")]
         pages = {**walking.PAGES, **reward.PAGES, "dlg_join": Page(lambda _ctx, _seen: LapResult())}

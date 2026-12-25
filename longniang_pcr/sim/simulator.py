@@ -1,6 +1,6 @@
 """模拟接入：判断模块只通过这里问 PCRCalculator。启动和关闭模拟程序、批量发请求、读结果、缓存、读游戏资料。
 
-谁开的谁关：新龙娘pcr 的窗口一打开就在后台开模拟程序（它是「主人」，退出时关掉）；跑迷宫、扫描这些子程序看到它已经开着，
+谁开的谁关：新龙娘pcr 的窗口一打开就在后台开模拟程序（它是「主人」，迷宫整项任务结束后空闲释放，退出时也关闭）；跑迷宫、扫描这些子程序看到它已经开着，
 就直接接上去用（不再另开一个，也不关它）。没有窗口、从命令行直接跑的时候，子程序自己开、自己关。
 开着的那一个写在运行目录的 sim_server.json 里（端口、进程号、模拟程序的身份、这次加载的数据版本）。
 
@@ -22,12 +22,14 @@ import urllib.request
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable
+from uuid import uuid4
 
 from longniang_pcr import paths
 from longniang_pcr.account.store import Account
-from longniang_pcr.sim import install
+from longniang_pcr.sim import install, lifecycle
 from longniang_pcr.sim import request as R
 from longniang_pcr.sim.cache import ResultCache
+from longniang_pcr.sim.resource import ResourceLedger
 from longniang_pcr.sim.gamedata import KIND_CN, MODE_CHANGE, SUMMON, GameData, read_db
 from longniang_pcr.sim.netwatch import QUIET_LIMIT, NetWatch, explain_stall
 from longniang_pcr.sim.server import Server, ServerInfo, find_exe, memory_mb, open_local, port_in_use, read_log
@@ -115,6 +117,7 @@ class SimStatus:
     verification_cache: str = ""                  # 可记录自动模式成功试算的缓存目录（主人发布，子进程核对）
     fallback_from: str = ""                       # 读不了的国服版本（为空 = 没回退）
     warm: str = ""                                # 热身过的账号数据和游戏数据（一样就不用再热身）
+    instance: str = ""                            # 此次实际启动的服务标记，避免旧状态/PID复用
 
 
 @dataclass(frozen=True)
@@ -302,6 +305,7 @@ class Simulator:
         self._server_log = server_log
         self.status = SimStatus()
         self.server: Server | None = None
+        self._client_lease = None
         self.cache = ResultCache(cache_path or paths.runtime_dir() / "sim_cache.sqlite")
         self.gamedata: GameData | None = None
         self._lock = threading.Lock()
@@ -311,6 +315,7 @@ class Simulator:
         self.live_error: str | None = None
         self.cancel_check: Callable[[], None] | None = None
         self._tl = threading.local()
+        self.resources = ResourceLedger()
         self._memo: dict[str, dict[str, Any]] = {}
         self._fp: dict[int, tuple[Account, str]] = {}
         self.sent = 0                                 # 实际发给模拟程序算了多少场（不算缓存里查到的）
@@ -338,16 +343,31 @@ class Simulator:
         return paths.runtime_dir() / "sim_server.json"
 
     def start(self, tick: Callable[[float], None] | None = None, attach_only: bool = False) -> bool:
-        """接上已经开着的模拟程序，没有就自己开一个（attach_only=True 时不自己开）。成功返回 True；
-        不成功时 status 写明原因，游戏资料退回最新的快照。
-        别的进程（新龙娘pcr 的窗口）开的模拟程序还在准备：等它准备好再接上，不另开、不动它。"""
-        st = self._read_state()
-        if st and int(st.get("owner_pid") or 0) not in (0, os.getpid()) and _pid_alive(int(st["owner_pid"])):
-            return self._wait_other(tick)
-        if self._attach():
+        """接上共享服务或启动一份。启动和自动释放互斥，连接者登记使用凭据。"""
+        if self.ready:
             return True
-        if attach_only:
-            return self._off("模拟程序没开着", load_snapshot=True)
+        try:
+            with lifecycle.gate(self.state_file, float(self.cfg.get("ready_timeout") or 900), tick):
+                st = self._read_state() or {}
+                other = int(st.get("owner_pid") or 0) not in (0, os.getpid()) and _pid_alive(int(st["owner_pid"]))
+                if self._attach_locked():
+                    return True
+                if not other:
+                    if attach_only:
+                        return self._off("模拟程序没开着", load_snapshot=True, publish=False)
+                    # 旧记录无法可靠确认所有权时不按 PID 猜、杀进程。
+                    if lifecycle.valid_instance(st.get("instance")) and lifecycle.clients_active(self.state_file, st["instance"]):
+                        return self._off("旧模拟服务仍有其它任务使用，先保留", load_snapshot=True, publish=False)
+                    return self._start_owned(tick)
+                if st.get("state") != PREPARING:
+                    return self._off(str(st.get("reason") or "已有模拟服务接不上"), load_snapshot=True, publish=False)
+            # 老版本的主人未使用门闩，若还在启动，保持原先等待而非另开。
+            return self._wait_other(tick)
+        except OSError as e:
+            self.stop()
+            return self._off(f"模拟服务启动或接入失败：{e}", load_snapshot=True, publish=False)
+
+    def _start_owned(self, tick) -> bool:
         info = find_exe(install.server_dir({"sim": self.cfg}))
         if self.cfg.get("command"):                   # 自测用：拿一个假的模拟程序代替
             cmd = [str(x) for x in self.cfg["command"]]
@@ -413,7 +433,7 @@ class Simulator:
             return f"模拟程序启动不了：{e}", ""
         self.status = SimStatus(PREPARING, "第一次要加载数据", self.server.port, self.server.proc.pid,
                                 program=info.identity, owner=True, owner_pid=os.getpid(),
-                                version=install.version_of(info.folder))
+                                version=install.version_of(info.folder), instance=uuid4().hex)
         self._write_state()
         if self.server.wait_ready(float(self.cfg.get("ready_timeout") or 900), tick):
             return "", ""
@@ -483,15 +503,23 @@ class Simulator:
             if d.get("state") == READY:
                 if self._attach():
                     return True
-                return self._off("新龙娘pcr 的窗口开着的模拟程序接不上", load_snapshot=True)
+                return self._off("新龙娘pcr 的窗口开着的模拟程序接不上", load_snapshot=True, publish=False)
             if d.get("state") != PREPARING or not _pid_alive(int(d.get("owner_pid") or 0)):
-                return self._off(str(d.get("reason") or "新龙娘pcr 的窗口那边的模拟程序没开成"), load_snapshot=True)
+                return self._off(str(d.get("reason") or "新龙娘pcr 的窗口那边的模拟程序没开成"), load_snapshot=True, publish=False)
             if tick:
                 tick(time.time() - t0)
             time.sleep(0.5)
-        return self._off("等新龙娘pcr 的窗口那边的模拟程序准备好，等了太久", load_snapshot=True)
+        return self._off("等新龙娘pcr 的窗口那边的模拟程序准备好，等了太久", load_snapshot=True, publish=False)
 
     def _attach(self) -> bool:
+        try:
+            with lifecycle.gate(self.state_file):
+                return self._attach_locked()
+        except OSError:
+            self.stop()
+            return False
+
+    def _attach_locked(self) -> bool:
         """运行目录里记着一个开着的模拟程序、而且它能回答：接上去用。"""
         self._verified_cn_record = None
         d = self._read_state()
@@ -501,17 +529,28 @@ class Simulator:
         probe.host, probe.port = "127.0.0.1", int(d["port"])
         if not port_in_use(probe.host, probe.port) or not Server.answers(probe):
             return False
-        self.server = probe
+        held = lifecycle.lease(self.state_file, d.get("instance", ""))
+        self._client_lease = held
         probe.proc = None
+        self.server = probe
         self.status = SimStatus(READY, "", int(d["port"]), d.get("pid"), d.get("ready_seconds"), list(d.get("data_versions") or []),
                                 str(d.get("cn_version") or ""), str(d.get("program") or ""), owner=False,
                                 owner_pid=int(d.get("owner_pid") or 0), version=str(d.get("version") or ""), warm=str(d.get("warm") or ""),
                                 fallback_from=str(d.get("fallback_from") or ""),
-                                verification_cache=str(d.get("verification_cache") or ""))
+                                verification_cache=str(d.get("verification_cache") or ""), instance=str(d.get("instance") or ""))
         persistent = str(cache_dir(self.cfg))
-        self.gamedata = self._load_gamedata(self.status.cn_version, persistent, exact=bool(self.status.fallback_from))    # 快照旧了（比如没有 EX 的主属性、词条）就从数据库重读
+        try:
+            self.gamedata = self._load_gamedata(self.status.cn_version, persistent, exact=bool(self.status.fallback_from))
+        except BaseException:
+            self.stop()   # 连接失败必须解除凭据
+            raise
         if self.gamedata is None:
+            if held is not None:
+                held.close()
+            self._client_lease = None
+            self.server = None
             return False
+        self._client_lease = held
         cn = self.status.cn_version
         if (self.status.verification_cache and self.status.program and not self.status.fallback_from
                 and _auto_cn(dict(self.cfg.get("version_data") or DEFAULT_VERSION_DATA))
@@ -526,28 +565,83 @@ class Simulator:
         return True
 
     def _write_state(self) -> None:
+        tmp = None
         try:
             self.state_file.parent.mkdir(parents=True, exist_ok=True)
-            self.state_file.write_text(json.dumps(asdict(self.status), ensure_ascii=False), encoding="utf-8")
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=self.state_file.parent, delete=False) as f:
+                tmp = Path(f.name)
+                json.dump(asdict(self.status), f, ensure_ascii=False)
+            tmp.replace(self.state_file)
         except OSError:
-            pass
+            if tmp is not None:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+    def _same_owned_state(self) -> bool:
+        st, d = self.status, self._read_state() or {}
+        proc = getattr(self.server, "proc", None)
+        return (st.owner and st.owner_pid == os.getpid() and lifecycle.valid_instance(st.instance)
+                and proc is not None and proc.pid == st.pid
+                and d.get("instance") == st.instance and d.get("owner_pid") == st.owner_pid
+                and d.get("pid") == st.pid and d.get("port") == st.port)
+
+    def release_idle(self) -> tuple[bool, str]:
+        """只自动关闭可证明是自己的服务；同目录任何登记的共享使用者都阻止释放。"""
+        if not self.status.owner:
+            return False, "共享模拟服务，不自动关闭"
+        try:
+            with lifecycle.gate(self.state_file):
+                if not self._same_owned_state():
+                    return False, "不能确认模拟实例归属，保留服务"
+                if lifecycle.clients_active(self.state_file, self.status.instance):
+                    return False, "其它任务仍在使用模拟服务，暂不关闭"
+                self.stop()
+                return True, "已释放本程序启动的模拟服务"
+        except OSError as e:
+            return False, f"模拟服务暂未释放：{e}"
 
     def stop(self) -> None:
-        """自己开的：关掉；接上去用的：只是不再用它。"""
-        owner = self.status.owner
-        if self.server is not None and owner:
+        """自己开的：关闭自己的真实进程句柄；接入的：仅解除使用凭据。"""
+        handle = getattr(self, "_client_lease", None)
+        self._client_lease = None
+        if handle is not None:
+            handle.close()
+        if self.server is not None and self.status.owner:
+            # 检查记录再删除，避免把其它实例刚写下的记录删掉。实际关闭只用原 Popen。
+            mine = self._same_owned_state()
             self.server.stop()
-            try:
-                self.state_file.unlink()
-            except OSError:
-                pass
+            if mine and self._same_owned_state():
+                try:
+                    self.state_file.unlink(missing_ok=True)
+                except OSError:
+                    pass
         self.server = None
         if self.status.state != OFF:
             self.status = SimStatus(OFF, "已关闭")
 
     def close(self) -> None:
-        self.stop()
-        self.cache.close()
+        # 正常退出也不要拔掉仍被其它本项目任务共享的服务器。
+        # 未发布 READY 的进程还不能被接入，可以直接清理启动残留。
+        try:
+            if self.status.owner and self.ready:
+                warned = False
+                while True:
+                    released, why = self.release_idle()
+                    if released:
+                        break
+                    if "其它任务" not in why and "正被" not in why:
+                        self._say("关闭时不能可靠释放模拟：" + why)
+                        break
+                    if not warned:
+                        self._say("其它任务仍在使用模拟服务，等待它们结束。")
+                        warned = True
+                    time.sleep(.2)
+            else:
+                self.stop()
+        finally:
+            self.cache.close()
 
     @property
     def ready(self) -> bool:
@@ -558,8 +652,8 @@ class Simulator:
     def memory_mb(self) -> int | None:
         return memory_mb(int(self.status.pid)) if self.ready and self.status.pid else None
 
-    def _off(self, reason: str, load_snapshot: bool) -> bool:
-        mine = self.status.owner or not self._read_state()
+    def _off(self, reason: str, load_snapshot: bool, publish: bool = True) -> bool:
+        mine = publish and (self.status.owner or not self._read_state())
         self.status = SimStatus(OFF, reason, owner_pid=os.getpid())
         if mine:
             self._write_state()                       # 写下原因：接着开的子程序照这个说，不再自己乱开
@@ -633,6 +727,19 @@ class Simulator:
             text += "|skills"
         return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
+    def begin_lap_resources(self):
+        self.resources.begin()
+        self.resources.peak(self.resources.work(), len(self._memo))
+
+    def work_context(self, task, area, col, *, cancel=None):
+        self.resources.scope(task, area, col, cancel)
+
+    def seal_lap_resources(self):
+        self.resources.seal()
+
+    def lap_resource_summary(self):
+        return self.resources.summary()
+
     def run(self, battles: list[R.Battle], account: Account, deadline: float | None = None, chunk: int = 96,
             boss_hp: bool = False, use_cache: bool = True, store: bool = True,
             watch: Callable[[float], None] | None = None, skills: bool = False,
@@ -658,9 +765,12 @@ class Simulator:
         keys = [self.key(b, account, boss_hp, skills) for b in battles]
         out: list[R.Outcome | None] = [None] * len(battles)
         missing = []
+        memory_hits = disk_hits = 0
+        work = self.resources.work()
         for i, k in enumerate(keys):
             got = self._memo.get(k) if use_cache else None
             if got is not None:
+                memory_hits += 1
                 out[i] = R.Outcome.from_dict(got)
             else:
                 missing.append(i)
@@ -668,6 +778,7 @@ class Simulator:
             found = self.cache.get_many([keys[i] for i in missing])
             for i in missing:
                 if keys[i] in found:
+                    disk_hits += 1
                     self._remember(keys[i], found[keys[i]])
                     out[i] = R.Outcome.from_dict(found[keys[i]])
         with self._lock:
@@ -676,6 +787,8 @@ class Simulator:
                     out[i] = R.Outcome(False, STUCK_AGAIN)
         todo = [i for i, o in enumerate(out) if o is None]
         self.hits += len(battles) - len(todo)
+        self.resources.cache(work, memory_hits, disk_hits, len(battles) - len(todo) - memory_hits - disk_hits,
+                             len(battles), len(self._memo))
         self._timing("cache", time.perf_counter() - batch_started, hits=len(battles) - len(todo))
         self._tl.sent = 0                              # 这一次（这个线程）真发给模拟程序算了几场：判断模块按它量每秒算几场
         for start in range(0, len(todo), chunk):
@@ -758,8 +871,10 @@ class Simulator:
                     self._tl.recovery_seconds = time.monotonic() - self._tl.recovery_at
                     if result == "completed":
                         self._tl.decision_issue = ""
+                self.resources.observed(work, result, len(part))
                 if self.log is not None and timed:
                     self.log.event("sim_batch", background=background, outcome=result, battles=len(part),
+                                   task=work[1], area=work[2], col=work[3],
                                    seconds=round(time.perf_counter() - post_started, 3),
                                    issue=self.decision_issue() if result == "foreground_expired" else "")
                 self._timing("reply", time.perf_counter() - post_started)
@@ -791,6 +906,7 @@ class Simulator:
                 self._record_verified_cn()
             if fresh:
                 self.cache.put_many(fresh)
+                self.resources.peak(work, len(self._memo))
             if skipped:
                 self._say(f"（模拟程序在约 60 秒后弃算 {skipped} 场。已核对日志中的请求，本次运行将跳过这些相同请求。）")
         return out
@@ -1085,6 +1201,7 @@ class Simulator:
 
     def _remember(self, key: str, d: dict[str, Any]) -> None:
         if len(self._memo) >= MEMO_MAX:
+            self.resources.memo_clear(len(self._memo))
             self._memo.clear()
         self._memo[key] = d
 
@@ -1092,6 +1209,7 @@ class Simulator:
               watch: Callable[[float], None] | None = None, net: NetWatch | None = None,
               budget_watch: Callable[[float], None] | None = None, *, background: bool = False,
               deadline: float | None = None) -> list[dict[str, Any]]:
+        work = self.resources.work()
         pending = list(range(len(body)))
         answers: list[dict[str, Any]] = [{} for _ in body]
         sent = 0
@@ -1118,6 +1236,15 @@ class Simulator:
                                          headers={"Content-Type": "application/json"})
             try:
                 sent += len(pending)
+                size = len(pending)
+                options = {}
+                if work[0] is not None or work[4] is not None:
+                    def dispatch(size=size):
+                        if not self.resources.dispatch(work, size):
+                            raise _BatchAbandoned("task_cancelled" if work[4] is not None and work[4].is_set() else "lap_sealed")
+                    def returned(ok, size=size):
+                        self.resources.returned(work, size, ok)
+                    options = {"dispatch": dispatch, "returned": returned}
                 if budget_watch is not None:
                     # 现场放弃等待由预算控制。后台连接得留出真实计算时间，避免活跃请求被反复重发。
                     socket_timeout = (max(1.0, deadline - time.time() + 1.0) if deadline is not None
@@ -1125,9 +1252,20 @@ class Simulator:
                     slot = self._background_reply_slot if background else self._reply_slot
                     got = _send_watched(req, watch or budget_watch, budget_watch=budget_watch,
                                         timeout=socket_timeout, slot=slot,
-                                        queued=lambda seconds: self._timing("reply_queue", seconds))
+                                        queued=lambda seconds: self._timing("reply_queue", seconds), **options)
                 else:
-                    got = _send(req, timeout) if watch is None else _send_watched(req, watch)
+                    if watch is None:
+                        if options:
+                            dispatch()
+                        ok = False
+                        try:
+                            got = _send(req, timeout)
+                            ok = True
+                        finally:
+                            if options:
+                                returned(ok)
+                    else:
+                        got = _send_watched(req, watch, **options)
                 if not isinstance(got, list) or len(got) != len(pending):
                     raise SimDown("模拟程序回答的条数和请求对不上")
                 for j, answer in zip(pending, got):
@@ -1185,18 +1323,26 @@ def _send(req: urllib.request.Request, timeout: float) -> Any:
 
 def _send_watched(req: urllib.request.Request, watch: Callable[[float], None], *,
                   budget_watch: Callable[[float], None] | None = None, timeout: float = WATCHED_TIMEOUT,
-                  slot: Any = None, queued: Callable[[float], None] | None = None) -> Any:
+                  slot: Any = None, queued: Callable[[float], None] | None = None,
+                  dispatch: Callable[[], None] | None = None,
+                  returned: Callable[[bool], None] | None = None) -> Any:
     """发一批，边等边看：请求放在后台线程里等，这边每秒调用一次 watch(已经等了几秒)，它抛异常就不等了
     （那一批模拟程序还在算，算完的回答没人要，不碍事）。"""
     box: dict[str, Any] = {}
     done = threading.Event()
 
     def go() -> None:
+        registered = False
         try:
+            if dispatch is not None:
+                dispatch()         # 在发送线程实际开始时登记；封局后尚未派发的一批被拒绝
+            registered = True
             box["answers"] = _send(req, timeout)
         except BaseException as e:  # noqa: BLE001 —— 原样交给等的那一边
             box["error"] = e
         finally:
+            if registered and returned is not None:
+                returned("error" not in box)
             if slot is not None:
                 slot.release()
             done.set()
@@ -1314,26 +1460,14 @@ def _pid_alive(pid: int) -> bool:
         return False
 
 
-def _kill_leftover(state_file: Path, windows: bool | None = None, run: Callable[..., Any] = subprocess.run) -> None:
-    """上一次没关干净留下的模拟程序（只认 PCRCalculatorServer）：关掉，免得占着内存和端口。
-    tasklist 的提示（比如「没有运行的任务匹配……」）是按系统语言写的：只按字节找程序名，不当文字解码
-    （2026-12-03 按文字解码失败、读回来是空的，启动在这里出错，记录一直删不掉，每次打开都停在「模拟正在准备」）。
-    查进程出了任何问题都只是不关它；留下的记录总是删掉。"""
+def _discard_stale_state(state_file: Path) -> None:
+    """没获取真实进程句柄，不能可靠确认旧 PID 归属；只清理失效记录，端口仍占用就另选端口。"""
     try:
-        d = json.loads(state_file.read_text(encoding="utf-8"))
-        pid = int(d.get("pid") or 0) if isinstance(d, dict) else 0
-    except (OSError, ValueError, TypeError):
-        pid = 0
-    try:
-        if pid > 0 and (os.name == "nt" if windows is None else windows):
-            out = run(["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"], capture_output=True,
-                      timeout=10, creationflags=0x08000000).stdout
-            if isinstance(out, bytes) and b"PCRCalculatorServer" in out:
-                run(["taskkill", "/PID", str(pid), "/F"], capture_output=True, timeout=10, creationflags=0x08000000)
-    except Exception:  # noqa: BLE001 —— 关不掉旧的也照样开新的（端口被占会换一个）
+        state_file.unlink(missing_ok=True)
+    except OSError:
         pass
-    finally:
-        try:
-            state_file.unlink(missing_ok=True)
-        except OSError:
-            pass
+
+
+# 兼容既有测试/内部名称；不再根据 PID 和进程名关程序。
+def _kill_leftover(state_file: Path, windows: bool | None = None, run: Callable[..., Any] = subprocess.run) -> None:
+    _discard_stale_state(state_file)

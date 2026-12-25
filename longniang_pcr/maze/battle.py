@@ -77,8 +77,7 @@ def on_ready(ctx: Ctx, seen: Seen) -> None:
     if not s.relics_trusted():                   # 走到这里遗物清单还拿不准（正常情况下地图上已经重读过了）：不带着它问判断模块
         halt(ctx, seen, "relics_unsure", f"要开打了，但遗物清单拿不准（地图上写着 {s.hud.relics} 件，我记的是 {len(s.relics)} 件"
              + ("，接手以后还没核对过" if s.took_over and not s.relics_seen else "") + "），停下")
-    if f.kind == "extreme" and f.quest and not f.attempt:
-        team.pre_route(ctx, enemy_quest=f.quest)
+    team.pre_route(ctx, enemy_quest=f.quest if f.kind == "extreme" and f.quest and not f.attempt else None)
     reopening = "team_reopen" in ctx.services
     team.reset(ctx, preserve_reopens=reopening or bool(ctx.services.get("team_reopens")))
     tap_key(ctx, seen, "ready.fight", "挑战（重新编队）" if reopening else "挑战")
@@ -168,7 +167,7 @@ def _read_enemy(ctx: Ctx, seen: Seen, f: Fight) -> bool:
     else:
         ctx.log.shot(seen.img, "enemy_unknown", png=True)
         read = f"读到的字是「{got['text']}」" if got.get("text") else "名字没读出来"
-        ctx.log.say(f"      这一场（{BATTLE_CN[f.kind]}）认不出是哪个敌人（{read}）：问这一层的通用队。画面已存下来。")
+        ctx.log.say(f"      这一场（{BATTLE_CN[f.kind]}）认不出是哪个敌人（{read}）：问这一层的通用队。画面已记录到截图日志缓存。")
     ctx.log.event("enemy", battle=f.kind, name=name, quest=f.quest, how=got.get("how"), text=got.get("text"), bar=got.get("bar"),
                   source="snapshot" if snapshot else "visual")
     return True
@@ -228,7 +227,7 @@ def _press_buttons(ctx: Ctx, seen: Seen, b: Buttons) -> None:
         if b.taps[key] >= limit:
             b.gave_up.add(key)
             ctx.log.shot(seen.img, f"battle_{key}_stuck", png=True)
-            ctx.log.say(f"      「{label}」点了 {limit} 次还是没亮，不再点了，接着等结果。画面已存下来。")
+            ctx.log.say(f"      「{label}」点了 {limit} 次还是没亮，不再点了，接着等结果。画面已记录到截图日志缓存。")
             ctx.log.event("battle_button", key=key, result="gave_up", scores=state.get("scores"))
             continue
         if b.taps[key] == 0:
@@ -398,6 +397,11 @@ def _training_hint(ctx: Ctx, f: Fight) -> None:
 def _finish(ctx: Ctx, f: Fight, won: bool, real: float, game: int | None, waived: bool = False) -> None:
     """一次战斗出结果了：记账，写战斗记录。输了的队记到这一场上，下一次问判断模块时排除。"""
     s = ctx.state
+    final_win = won and f.kind == "boss" and s.area == 5
+    if final_win:
+        seal = getattr(ctx.judge, "seal_lap", None)
+        if callable(seal):
+            seal("final_win")
     took = f"现实 {real:.0f} 秒" + (f"、游戏里约 {game} 秒" if game is not None else "")
     ctx.log.say(f"      …{'打赢了' if won else '打输了'}{'（页面上只有「下一步」：这次败北被遗物免除了）' if waived else ''}，用时{took}")
     if not won and f.hp is not None and f.hp_top:
@@ -418,10 +422,19 @@ def _finish(ctx: Ctx, f: Fight, won: bool, real: float, game: int | None, waived
                 s.defeated_bosses[s.area] = enemy
         if f.score_tile and f.kind in s.score_wins:
             s.score_wins[f.kind] += 1
-        if f.kind != "normal" and ctx.judge is not None:         # 打赢了：后台不用再为这一场算了，换回平时提前算的那几关
+        if final_win:
+            pass  # 已在识别胜利时封局，不重新派发
+        elif f.kind != "normal" and ctx.judge is not None:
+            ctx.judge.drop_retry()
+            sync = getattr(ctx.judge, "sync_route", None)
+            if callable(sync):
+                sync(s, single=ctx.opts.boss3)
             ctx.judge.precompute(s, single=ctx.opts.boss3)
         elif ctx.judge is not None:                               # 普通战斗打赢了：战斗时跑的正常判断不用再算了
             ctx.judge.drop_retry()
+            sync = getattr(ctx.judge, "sync_route", None)
+            if callable(sync):
+                sync(s, single=ctx.opts.boss3)
     else:
         s.losses += 1
         if f.kept:
@@ -475,6 +488,10 @@ def _late_result(ctx: Ctx, won: bool, waived: bool = False) -> None:
         _finish(ctx, f, won, time.time() - f.started if f.started else 0.0, None, waived=waived)
     elif f.result is None:
         f.result = won
+        if won and f.kind == "boss" and ctx.state.area == 5:
+            seal = getattr(ctx.judge, "seal_lap", None)
+            if callable(seal):
+                seal("final_win")
 
 
 # ---------------------------------------------------------------- 打输了

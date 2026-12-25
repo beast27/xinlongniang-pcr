@@ -410,6 +410,14 @@ class Eyes:
         found = sorted(self.book.find_all(img, "btn_choose"), key=lambda f: f[1][0])
         return [(x - 30.0, y - 6.0, w + 60.0, h + 12.0) for _score, (x, y, w, h) in found]
 
+    def reward_view(self, img: np.ndarray, page: str, *, count=None):
+        from longniang_pcr.ops.vision import reward as RV
+        return RV.view(self.book, img, page, count=count)
+
+    def reward_remaining(self, img: np.ndarray) -> int | None:
+        from longniang_pcr.ops.vision import reward as RV
+        return RV.remaining(img)
+
     def recruits(self, img: np.ndarray) -> list[Seat]:
         """招募三选一的三张卡各是谁：先读卡片下面的名字，读不出来再认头像；名字读出来了就把头像记进头像库。"""
         out = []
@@ -605,10 +613,9 @@ class Eyes:
 
     def result_button(self, img: np.ndarray) -> str | None:
         """RESULT 页下面现在是哪个按钮：next「下一步」/ close「关闭」/ None 还没出来。"""
-        for key, name in (("result_next", "next"), ("result_close", "close")):
-            if key in self.book.marks and self.book.has_mark(img, key):
-                return name
-        return None
+        found = [name for key, name in (("result_next", "next"), ("result_close", "close"))
+                 if key in self.book.marks and self.book.has_mark(img, key)]
+        return found[0] if len(found) == 1 else None
 
     def chest_open(self, img: np.ndarray) -> bool:
         """「宝箱开封结果」翻开了没有（翻开以后才有「确认」）。"""

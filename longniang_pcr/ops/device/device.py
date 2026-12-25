@@ -13,7 +13,7 @@ from typing import Any, Protocol
 import numpy as np
 
 from longniang_pcr.ops.device import discover
-from longniang_pcr.ops.device.nemu_ipc import NemuError
+from longniang_pcr.ops.device.nemu_ipc import NemuError, NemuIpc
 
 
 UP_TRIES = 2                 # 抬手最多发几次（第一次没成功就补发）
@@ -97,6 +97,13 @@ class Device:
                 "touch": "MuMu 接口" if self.can_touch else "无", "game": self.target.game}
 
     # ---- 截图 ----
+    def owns_snapshot(self, img: np.ndarray) -> bool:
+        """仅实际 MuMu 独立且只读的完整图；ADB、替代设备、复用缓冲和 ROI 都不承诺。"""
+        fn = getattr(self.grabber, "_fn", None)
+        return (self.grabber.name == "MuMu 接口" and getattr(fn, "__func__", None) is NemuIpc.capture
+                and isinstance(img, np.ndarray) and img.base is None and img.flags.owndata
+                and img.flags.c_contiguous and not img.flags.writeable)
+
     def screenshot(self) -> np.ndarray:
         """截一张图。MuMu 接口连着三次截不到（超过 5 秒没返回、截出来是空的）：当场换成 ADB 截图接着走；
         退到 ADB 以后每过一分钟试一次 MuMu 接口，好了就换回来。ADB 也截不到才抛 DeviceError（运行器还会等一会儿再试）。"""
@@ -124,6 +131,12 @@ class Device:
                 else:
                     img = self.grabber.grab()
                 if isinstance(img, np.ndarray) and img.ndim == 3 and img.shape[0] > 100:
+                    # NemuIpc.capture 已做颜色转换和翻转，返回独立 BGR。
+                    # 所有识图只读；绘制标注前照旧复制，不许写原图。
+                    if (self.grabber.name == "MuMu 接口"
+                            and getattr(getattr(self.grabber, "_fn", None), "__func__", None) is NemuIpc.capture
+                            and img.base is None and img.flags.owndata and img.flags.c_contiguous):
+                        img.setflags(write=False)
                     self._fail = 0
                     return img, None
                 last = DeviceError("截图是空的")

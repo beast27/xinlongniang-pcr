@@ -14,7 +14,7 @@ from longniang_pcr.ops import rules
 from longniang_pcr.ops.layout import BOX
 from longniang_pcr.ops.runner import Halt, Seen
 from longniang_pcr.maze.state import CONFIRMED, DEPARTED, INSIDE, LapResult
-from longniang_pcr.maze.common import BEAT, halt, names, tap_key, tap_wait
+from longniang_pcr.maze.common import BEAT, halt, names, tap_key, tap_wait, took
 from longniang_pcr.maze.loop import Ctx, Page
 
 GUILD_ONE_WAY = 10          # 公会选择页上朝一个方向最多拖这么多次（十个公会、一屏三个，五六次就到头了）
@@ -277,10 +277,60 @@ def on_join(ctx: Ctx, seen: Seen) -> None:
             ctx.r.pause(0.4)
             ctx.keep_going()
             return
+        batch = ctx.services.get("recruit_commits", [])
+        known_rows = [row.unit for row in rows if row.unit is not None]
+        chosen = {unit for unit, _added in batch if unit is not None}
+        complete = bool(batch) and len(rows) == len(batch)
+        mismatch = complete and len(known_rows) == len(rows) and not chosen <= set(known_rows)
+        if mismatch:
+            # 只在同一完整聚合对话、连续两次读到相同明细时校准错误的临时条目；
+            # 一次 OCR 抖动或仅看见最后一人的对话不足以认定前面角色并没有加入。
+            observed = tuple(known_rows)
+            stable = (ctx.services.get("join_recheck") == observed and len(set(known_rows)) == len(rows))
+            if not stable and t.join_tries < 4:
+                ctx.services["join_recheck"] = observed
+                t.join_tries += 1
+                ctx.r.pause(.4)
+                ctx.keep_going()
+                return
+            if stable:
+                removed = []
+                for unit, added in batch:
+                    if added and unit not in known_rows and unit in s.roster:
+                        s.roster.remove(unit)
+                        if unit in s.borrowed:
+                            s.borrowed.remove(unit)
+                        removed.append(unit)
+                ctx.log.event("join_reconciled", removed=removed, granted=known_rows)
+            else:
+                ctx.log.event("join_reconcile_uncertain", grants=len(batch), rows=len(rows))
+            s.roster_hands = -1       # 下次编队重新读名单；不把局部猜测当成已核实。
         borrowed_of = ctx.services.get("expected_borrowed")
-        for row in rows:
-            borrowed = bool(borrowed_of(row.unit)) if borrowed_of is not None and row.unit is not None else False
-            s.join(row.unit, borrowed=borrowed)
+        for unit in known_rows:
+            borrowed = bool(borrowed_of(unit)) if borrowed_of is not None else False
+            s.join(unit, borrowed=borrowed)
+        unknown = len(rows) - len(known_rows)
+        partial_receipt = bool(batch) and len(rows) < len(batch)
+        if partial_receipt:
+            # 可能只看见最后一行，确认过的领取仍真实存在。部分未知行不是额外的人。
+            unknown = 0
+            s.roster_hands = -1
+            s.synced = False
+            ctx.log.event("join_reconcile_uncertain", grants=len(batch), rows=len(rows))
+        elif batch:
+            # 回执完整（或实际出现更多行）时，以已确认身份与回执身份的并集去重。
+            # 超过已确认数量且无身份的行才是新增未知；已知额外身份仍按实际回执加入。
+            known = chosen | set(known_rows)
+            if unknown and len(known) > len(rows):
+                s.roster_hands = -1
+                ctx.log.event("join_reconcile_uncertain", grants=len(batch), rows=len(rows))
+            unknown = min(unknown, max(0, len(rows) - len(known)))
+        pending = ctx.services.get("reward_unverified", [])
+        ctx.services["reward_unverified"] = [(kind, page) for kind, page in pending if kind != "选人"]
+        for _ in range(unknown):
+            s.join(None)
+        ctx.services.pop("recruit_commits", None)
+        ctx.services.pop("join_recheck", None)
         t.join_done = True
         got = [row.unit for row in rows if row.unit is not None]
         if got:
@@ -288,12 +338,13 @@ def on_join(ctx: Ctx, seen: Seen) -> None:
         if len(got) < len(rows):
             guess = [row.guess for row in rows if row.unit is None and row.guess]
             ctx.log.shot(seen.img, "join_unknown", png=True)
-            ctx.log.say(f"      「角色加入」里有 {len(rows) - len(got)} 行没认出来" + (f"（读到的是 {'、'.join(guess)}）" if guess else "") + "，这几个人不会上场。")
+            ctx.log.say(f"      「角色加入」里有 {len(rows) - len(got)} 行没认出来" + (f"（读到的是 {'、'.join(guess)}）" if guess else "") + f"，结合已确认的招募，本次新增 {unknown} 个未知角色。")
         ctx.log.event("joined", units=[row.unit for row in rows], guesses=[row.guess for row in rows],
-                      borrowed=[u for u in got if u in s.borrowed])
+                      borrowed=[u for u in got if u in s.borrowed],
+                      confirmed_picks=[unit for unit, _added in batch], unresolved=unknown, partial_receipt=partial_receipt)
         if ctx.judge is not None:
             ctx.judge.precompute(s, single=ctx.opts.boss3)
-    if tap_key(ctx, seen, "dialog.outside", f"点对话框外面关掉「{seen.res.name}」") != "changed":
+    if took(tap_key(ctx, seen, "dialog.outside", f"点对话框外面关掉「{seen.res.name}」")):
         t.join_done, t.join_tries = False, 0
 
 
@@ -303,7 +354,11 @@ def on_items(ctx: Ctx, seen: Seen) -> None:
     if s.stage >= INSIDE and not t.items_read:
         t.items_read = True
         note_relics(ctx, ctx.eyes.relic_names_in(seen.img) or [])
-    if tap_key(ctx, seen, "dialog.outside", f"点对话框外面关掉「{seen.res.name}」") != "changed":
+        pending = ctx.services.get("reward_unverified", [])
+        if any(kind == "印记" for kind, _ in pending):
+            t.mark_wait_until = time.monotonic() + 4.0
+        ctx.services["reward_unverified"] = [(kind, page) for kind, page in pending if kind not in ("选遗物", "印记")]
+    if took(tap_key(ctx, seen, "dialog.outside", f"点对话框外面关掉「{seen.res.name}」")):
         t.items_read = False
 
 
@@ -332,6 +387,8 @@ def on_daychange(ctx: Ctx, seen: Seen) -> None:
         halt(ctx, seen, "daychange", "游戏换日了，但这台电脑上读字的组件不可用，看不出标题画面和公告上写的是什么，不敢往回走，停下")
     rec.begin("游戏换日了（每天 5 点）")
     s.rejoin, s.pass_unsure = True, True         # 这一局还没真的开始的，回到迷宫首页时从头出发（见 on_lab_home）
+    if getattr(getattr(ctx, "opts", None), "fast_mode", False):
+        s.invalidate_fast_inputs()
     tap_key(ctx, seen, "daychange.ok", "确认（日期变更：游戏会回到标题画面）")
     ctx.keep_going()
 

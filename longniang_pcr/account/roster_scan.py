@@ -268,10 +268,10 @@ class RosterScan(Scan):
                 self.log.say(f"  [{n:3d}] 持有：{seen.text}", detail=True)
             else:
                 seen = Seen(None, f"名单第 {n} 张（第 {match.column} 列）", "头像匹配重复" if duplicate else "头像未确认")
-                shot = self.log.shot(match.image, f"roster_review_{n:03d}", png=True)
+                shot = self.log.manual_review_shot(match.image, f"roster_review_{n:03d}") if hasattr(self.log, "manual_review_shot") else self.log.shot(match.image, f"roster_review_{n:03d}", png=True)
                 candidate = self.units[match.candidate].name if match.candidate is not None else ""
                 hint = f"，候选「{candidate}」（相似度 {match.score:.0%}）" if candidate else "，无可靠候选"
-                self.log.say(f"  待确认：{seen.text}，{seen.how}{hint}。头像见 shots/{shot}。")
+                self.log.say(f"  待确认：{seen.text}，{seen.how}{hint}。" + (f"头像见 shots/{shot}。" if shot else "头像截图未能保存。"))
                 self.log.event("scan_review", n=n, column=match.column, reason=seen.how, shot=shot,
                                candidate=match.candidate, score=round(match.score, 3))
             self.out.seen.append(seen)

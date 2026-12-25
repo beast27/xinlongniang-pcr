@@ -8,7 +8,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
-from longniang_pcr.maze import events, score, shopplan, shoprules
+from longniang_pcr.maze import events, score, shopplan, shoprules, team
 from longniang_pcr.ops import rules
 from longniang_pcr.ops.layout import BOX
 from longniang_pcr.ops.runner import Seen
@@ -58,12 +58,17 @@ class Visit:
     coin_waits: int = 0
     planner: shopplan.Planner | None = None
     plan_said: bool = False
+    start_chars: int | None = None
+    start_relics: int | None = None
+    start_hands: int | None = None
+    final_balance_confirmed: bool = False
 
 
 def _visit(ctx: Ctx) -> Visit:
     v = ctx.services.get("shop")
     if v is None:
-        v = ctx.services["shop"] = Visit()
+        v = ctx.services["shop"] = Visit(start_chars=ctx.state.hud.chars, start_relics=ctx.state.hud.relics,
+                                         start_hands=team._hands(ctx) if ctx.state.area == 3 else None)
     return v
 
 
@@ -75,6 +80,30 @@ def _note(v: Visit) -> str:
         + f"，一共花了 {v.spent:,} 金币" + (f"，还剩 {v.coins:,}" if v.coins is not None else "")
 
 
+def _precompute_before_exit(ctx: Ctx, v: Visit) -> None:
+    """只在三层稳定购物结束时提前刷新既有首领任务；不改变求解、采信和编队规则。"""
+    s = ctx.state
+    if (s.area != 3 or s.ended or s.retreat or s.wins.get("boss", 0)
+            or getattr(ctx, "judge", None) is None or not s.roster
+            or not (s.opening_bosses.get(3) or s.bosses[0])):
+        return
+    new_chars = sum(item[0] != "relic" for item in v.bought)
+    new_relics = len(v.bought) - new_chars
+    # 角色实际落账，遗物已读出精确 ID，双方货架读数一致，最后一笔购买无待核对回执。
+    if (not v.final_balance_confirmed or v.coins is None or v.coins != s.hud.coins
+            or v.pending is not None or v.late_receipt is not None or v.interrupted_buy
+            or v.start_hands != team._hands(ctx) or s.roster_hands != v.start_hands or s.unknown_joins
+            or (s.took_over and not s.relics_seen)
+            or v.start_chars is None or len(s.roster) != v.start_chars + new_chars
+            or v.start_relics is None or len(s.relics) != v.start_relics + new_relics
+            or not set(s.borrowed) <= set(s.roster) or any(not isinstance(r, int) for r in s.relics)):
+        return
+    ctx.log.event("shop_boss_precompute_requested", area=3, roster=len(s.roster), relics=len(s.relics),
+                  coins=v.coins, purchased_characters=new_chars)
+    # Judge.pre_boss 按准确局面去重；若地图读数变化则旧局面仅提供候选起点。
+    team.pre_boss(ctx)
+
+
 def _close(ctx: Ctx, seen: Seen, why: str) -> None:
     v = _visit(ctx)
     if not v.closing:
@@ -82,6 +111,7 @@ def _close(ctx: Ctx, seen: Seen, why: str) -> None:
         ctx.log.say(f"      这家商店：{_note(v)}。（{why}）")
         ctx.log.event("shop_done", area=ctx.state.area, bought=v.bought, refreshes=v.refreshes, spent=v.spent, coins=v.coins,
                       skipped=[list(k) for k in v.skip], why=why)
+        _precompute_before_exit(ctx, v)
     tap_key(ctx, seen, "shop.close", "关闭（商店逛完了）")
 
 
@@ -282,6 +312,7 @@ def on_shop(ctx: Ctx, seen: Seen) -> None:
     view = ctx.eyes.shop(seen.img)
     if _wait_purchase(ctx, seen, v, view):
         return
+    v.final_balance_confirmed = False
     if v.interrupted_buy:
         _close(ctx, seen, "断线前有待核对的购买，结束本次购物")
         return
@@ -304,6 +335,7 @@ def on_shop(ctx: Ctx, seen: Seen) -> None:
     if view.coins is not None:
         v.coins = view.coins
         s.hud.coins = view.coins
+        v.final_balance_confirmed = view.coins == again.coins
     # 商品是一排一排的，一眼最多看全两排的价格：从最上面往下扫，这一眼里有要买的就买，没有就往下拖一截；拖到底还没有才考虑更新 / 离开
     if v.need_top:
         if (len(view.rows) == 1 and abs(view.rows[0] - SH.ROW_TOP) <= 4) or v.top_tries >= 3:

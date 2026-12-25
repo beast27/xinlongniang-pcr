@@ -389,7 +389,7 @@ def unit_model_fit(rows: list[tuple[tuple, float]], prior: dict[int, float], peo
 
 def quick_one(ev: Evaluator, quests: Sequence[int], roster: Sequence[int], size: int, budget: Budget, prior: dict[int, float], *,
               openings: Iterable[tuple] = (), rng_seed: int = 0, batch: int = BATCH, exclude: Iterable[tuple] = (),
-              finals: int = 3, settle: bool = True) -> tuple[Shooter, list[Score]]:
+              finals: int = 3, settle: bool = True, finish_if=None) -> tuple[Shooter, list[Score]]:
     """快速判断的一队搜索（single_team_hybrid）。第一批：先验最好的 5 人和几个变体（把第 5 或第 4 名换成第 6～9 名）+ 多种开局；
     之后每轮先拟合在线单人模型，爬山（打过的最好 3 支队的单人替换，按模型排）拿大部分名额，高斯过程平时拿 2 个（预测最好 + 乐观最好），
     连续两轮没进步时给 5 个、再加 2 支「每人当核心」。最后前 3 名补齐 5 个种子。返回（记账的 Shooter, 前几名的成绩）。"""
@@ -400,6 +400,11 @@ def quick_one(ev: Evaluator, quests: Sequence[int], roster: Sequence[int], size:
     sh = Shooter(ev, quests, budget)
     if not roster:
         return sh, []
+    if finish_if is not None:
+        if (ready := finish_if()) is not None:
+            return sh, ready
+        if budget.done():
+            return sh, sh.finals(finals, within=roster, size=size, exclude=bad)
     order = sorted(roster, key=lambda u: (-prior.get(u, -1.0), u))
     first: list[tuple] = []
     top = order[:size]
@@ -412,7 +417,19 @@ def quick_one(ev: Evaluator, quests: Sequence[int], roster: Sequence[int], size:
     first = [t for t in dict.fromkeys(first) if t not in bad]
     if len(first) < batch:
         first += [t for t in balanced(roster, size, batch - len(first), rng) if t not in bad]
-    sh.shoot(first[:batch])
+    if finish_if is None:
+        sh.shoot(first[:batch])
+    else:
+        # 先量原起点列表前12支：强局面常已能凑齐两队，不一口气发完原有大批。
+        # 若未达标，仍按原列表补打余下起点，再进入完整原搜索，且不延长预算。
+        head=min(12,batch)
+        sh.shoot(first[:head])
+        if (ready := finish_if()) is not None:
+            return sh,ready
+        if not budget.done() and len(first)>head:
+            sh.shoot(first[head:batch])
+            if (ready := finish_if()) is not None:
+                return sh,ready
     if budget.stop is not None and budget.stop():
         return sh, []
     total = math.comb(len(roster), size)
@@ -503,4 +520,6 @@ def quick_one(ev: Evaluator, quests: Sequence[int], roster: Sequence[int], size:
                 break
         n = sh.budget.room()
         sh.shoot(picks[: batch if n is None else max(1, min(batch, n))])
+        if finish_if is not None and (ready := finish_if()) is not None:
+            return sh, ready
     return sh, sh.finals(finals, within=roster, size=size, exclude=bad)

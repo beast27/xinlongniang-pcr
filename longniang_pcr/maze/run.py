@@ -266,7 +266,11 @@ def main(argv: list[str] | None = None, soak: int = 0) -> int:
     console.setup()
     opts, rest = RunOptions.from_args(list(sys.argv[1:] if argv is None else argv))
     cfg = config.load()
-    log = RunLog.configured("maze", cfg)
+    with RunLog.configured("maze", cfg) as log:
+        return _main(opts, rest, soak, cfg, log)
+
+
+def _main(opts, rest, soak, cfg, log) -> int:
     log.brief = not bool(cfg.get("detail_output", False))
     if rest:
         log.say(f"  ! 这几个参数不认识，没有用上：{' '.join(rest)}")
@@ -369,15 +373,18 @@ def main(argv: list[str] | None = None, soak: int = 0) -> int:
     if sim is not None:
         cfg.setdefault("judge", {})["seconds"] = {**(cfg["judge"].get("seconds") or {}), **opts.judge_seconds()}
         cfg["judge"]["experimental_speed"] = opts.experimental_speed
+        cfg["judge"]["fast_mode"] = opts.fast_mode
         level = PF.level_of(opts.perf)
-        ok, note = PF.apply(sim.status.pid, level)
+        ok, note = PF.apply(sim.status.pid, level, custom=opts.custom_cpus)
         if level != PF.DEFAULT or not ok:
             log.say(f"  性能档位：{note if ok else '没设上（' + note + '），照原来的样子跑'}。")
-        if ok and level != PF.DEFAULT:
+        if ok and level not in (PF.DEFAULT, "自定义"):
             log.say(f"    这一档同样的时间里算得少：想算得和高性能下一样细，判断时间要放到约 {PF.equivalent(opts.think, level):.0f} 秒、"
                     f"首领判断时间约 {PF.equivalent(opts.boss_think, level):.0f} 秒（现在是 {opts.think} / {opts.boss_think} 秒）。"
                     "每道选择题最少要算两百来场，时间给得太短会超时一些。")
-        log.event("perf", level=level, ok=ok, note=note, pid=sim.status.pid, judge_seconds=opts.judge_seconds())
+        log.event("perf", level=level, ok=ok, note=note, pid=sim.status.pid,
+                  custom_cpus=opts.custom_cpus if level == "自定义" else None,
+                  affinity=PF.read(sim.status.pid), judge_seconds=opts.judge_seconds(), fast_mode=opts.fast_mode)
         judge = Judge(sim, account, cfg, log)
     out, code, started = Outcome(), 0, time.time()
     judge_times: list[dict[str, Any]] = []
@@ -409,11 +416,14 @@ def main(argv: list[str] | None = None, soak: int = 0) -> int:
         out.stopped, out.ending = True, f"已停止，{out.stop_phase}"
         log.say(f"\n  已停止：{e}。{out.stop_phase}。")
         log.event("stopped", why=str(e), phase=out.stop_phase)
+        if runner.awaiting_help:
+            log.dump_recent("unresolved_manual_help")
     except (JudgeDown, SimNet) as e:
         out.ending, code = f"停下了：{e}", 1
         log.say(f"\n  停下了：{e}")
         log.say(f"  {out.stop_phase}。")
         log.event("halt", why=str(e))
+        log.dump_recent("judge_error")
     except Halt as e:
         out.ending, code = f"停下了：{e}", 1
         log.say(f"\n  停下了：{e}")
@@ -423,9 +433,12 @@ def main(argv: list[str] | None = None, soak: int = 0) -> int:
     except KeyboardInterrupt:
         out.stopped, out.ending = True, f"已停止，{out.stop_phase}"
         log.say(f"\n  已停止（Ctrl+C）。{out.stop_phase}。")
+        if runner.awaiting_help:
+            log.dump_recent("unresolved_manual_help")
     except DeviceError as e:
         out.ending, code = f"设备出错：{e}", 1
         log.say(f"\n  × 设备出错：{e}")
+        log.dump_recent("device_error")
     except Exception as e:  # noqa: BLE001 —— 程序自己的错：写进记录再停，别让它只在黑窗口里闪一下
         out.ending, code = f"工具自己出错了：{type(e).__name__}", 1
         log.crash(e)
@@ -447,7 +460,7 @@ def main(argv: list[str] | None = None, soak: int = 0) -> int:
                     log.say("  " + line)
         except OSError:
             pass
-        if out.ending and not out.stopped and bool(cfg.get("notify", True)):
+        if out.ending and not out.stopped and config.completion_notify(cfg):
             NT.toast(TITLE, out.ending)
         if awake:
             AFK.keep_awake(False)

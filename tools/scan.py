@@ -59,7 +59,11 @@ def main() -> int:
     cfg = config.load()
     ex_only = "--ex5" in sys.argv[1:]
     enhancements = "--enhancements" in sys.argv[1:]
-    log = RunLog.configured("scan_ex5" if ex_only else "scan_enhancements" if enhancements else "scan", cfg)
+    with RunLog.configured("scan_ex5" if ex_only else "scan_enhancements" if enhancements else "scan", cfg) as log:
+        return _main(cfg, ex_only, enhancements, log)
+
+
+def _main(cfg, ex_only, enhancements, log) -> int:
     log.brief = not bool(cfg.get("detail_output", False))
     log.say("")
     limit = next((int(a) for a in sys.argv[1:] if a.isdigit()), scan.MAX_CHARS)
@@ -115,6 +119,7 @@ def main() -> int:
                 log.say("  " + line)
             if not ok:
                 log.say("  ! 没有读到可写入的账号强化，保留原数据。")
+                log.dump_recent("scan_incomplete")
                 return 1
             acc.updated = ""
             acc.save(ACCOUNT)
@@ -125,10 +130,12 @@ def main() -> int:
             if res.ex5 is None or res.ex5.get("why"):
                 why = (res.ex5 or {}).get("why") or "没有读到特别装备列表"
                 log.say(f"  ! 特别装备扫描未完成：{why}。保留原有装备数据。")
+                log.dump_recent("scan_incomplete")
                 return 1
             read = res.ex5["items"]
             if any(x.id is None for x in read):
                 log.say("  ! 有装备没认出来，保留原有装备数据。")
+                log.dump_recent("scan_incomplete")
                 return 1
             items = [x.to_dict() for x in read]
             summary = convert.ex5_summary(gd, items)
@@ -148,6 +155,7 @@ def main() -> int:
             al = res.alpha
             if al is None or al.nodes is None:
                 log.say(f"  阿尔法强化没读出来：{'' if al is None else al.why}。账号数据没动。")
+                log.dump_recent("scan_incomplete")
                 return 1
             prev = previous_account()
             if prev is None:
@@ -166,16 +174,21 @@ def main() -> int:
             for line in fit.notes:
                 log.say("  " + line)
             log.say(f"  点了 {res.taps} 下，用时 {res.seconds:.0f} 秒。这一次没有写账号数据。")
+            if fit.pages is None:
+                log.dump_recent("scan_incomplete")
             return 0 if fit.pages is not None else 1
         res = sc.run()
         log.say("")
         log.say(f"  一共看了 {len(res.seen)} 个角色，确认 {len(res.seen) - len(res.unknown)} 个，用时 {res.seconds:.0f} 秒。")
         if res.unknown:
-            log.say(f"  有 {len(res.unknown)} 张头像待确认，详见上方的候选和头像截图。请在「角色与练度」筛选「未持有」核对并补登记。")
+            log.say(f"  有 {len(res.unknown)} 张头像待确认，详见上方候选和已保存的头像截图。请在「角色与练度」筛选「未持有」核对并补登记。")
+            log.dump_recent("scan_review")
         if not res.done:
             log.say("  名单未扫完，本次只补登记已确认的角色。")
+            log.dump_recent("scan_incomplete")
         if len(res.seen) == len(res.unknown):
             log.say("  ! 没有确认任何持有角色，保留原名单。")
+            log.dump_recent("scan_incomplete")
             return 1
         try:
             acc = Account.load(ACCOUNT)
@@ -202,6 +215,7 @@ def main() -> int:
         code = 1
     except (Halt, DeviceError) as e:
         log.say(f"\n  停下了：{e}")
+        log.dump_recent("scan_halt")
         code = 1
     except Exception as e:  # noqa: BLE001 —— 程序自己的错：写进记录再停
         log.crash(e)

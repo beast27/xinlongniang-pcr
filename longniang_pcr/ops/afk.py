@@ -421,7 +421,7 @@ class Recovery:
                 self.r.log.shot(seen.img, "afk_net", png=True)
                 raise Halt(f"{NET_WINDOW / 60:.0f} 分钟里已原地重试 {len(self.retry_times)} 次，连接仍不稳定，停下")
             shot = self.r.log.shot(seen.img, "net_retry", png=True)
-            self.r.log.say(f"      游戏连接出错，点「重试」原地继续。截图：{shot}")
+            self.r.log.say("      游戏连接出错，点「重试」原地继续。" + (f"截图：{shot}" if shot else ""))
         if act.kind == "neterr":
             self.net_times = [t for t in self.net_times if now - t < NET_WINDOW] + [now]
             if len(self.net_times) >= NET_MAX:
@@ -438,7 +438,7 @@ class Recovery:
         if act.kind in ("close", "skip", "info") and not self.recovering:
             self.generic += 1
             shot = self.r.log.shot(seen.img, "unknown_dialog", png=True)      # 留一张原图：以后照着它把这个弹窗正式认下来
-            self.r.log.say(f"      出来一个不认识的对话框（读到的字：{'、'.join(texts[:8])}）：{act.label}。截图存了（{shot}），这是这次运行里的第 {self.generic} 个。")
+            self.r.log.say(f"      出来一个不认识的对话框（读到的字：{'、'.join(texts[:8])}）：{act.label}。这是这次运行里的第 {self.generic} 个。" + (f"截图：{shot}" if shot else ""))
         self.r.log.event("afk", what=act.kind, label=act.label, dialog=dialog, texts=texts, waited=round(waited, 1))
         res = self.r.tap(seen, act.box, act.label)
         self.last_act = time.time()

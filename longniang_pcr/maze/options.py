@@ -40,6 +40,9 @@ class RunOptions:
     equip: bool = _opt(False, "编完队自动装备特别装备", "bool")
     keep_team: bool = _opt(False, "普通战斗不换队（提速）", "bool",
                            note="普通战斗首次挑战时，沿用已确认的五人队伍。可能影响得分，败北后照常换队重打，极难和首领战照常编队")
+    fast_mode: bool = _opt(False, "快速模式（达标即停）", "bool",
+                           note="普通战剩余80秒、极难70秒（好朋友X/蜂后60秒、美空50秒）；同阵容两支五种子达标队即停止搜索。"
+                                "仍在当前关复验，普通不换队也不跳过验证。打得更快可多获金币；不继续追求极限最快可能降低金币和最终分数，首领及失败重打保留。")
     recover: bool = _opt(False, "换日 / 掉线后自己走回迷宫", "bool")
     shop_expected: bool = _opt(False, "商店按期望分数购买（V1.05）", "bool",
                                note="先扫完整批货，再比较购买、刷新和留钱的预期得分。关闭时沿用原有购买规则")
@@ -49,9 +52,11 @@ class RunOptions:
     high_star: bool = _opt(False, "选遗物奖励只选高星", "bool", group=PICK,
                            note="遗物三选一只在星数最高的几件里挑（挑哪件还是判断模块定）：高星的拿走了，商店更新出来的低星遗物更多，买起来更划算")
     perf: str = _opt(PF.DEFAULT, "性能档位", "choice", choices=PF.LEVELS, group=PERF, extra={"equiv": dict(PF.EQUIV)},
-                     note="模拟程序能用多少 CPU：高 = 全部线程（原来的样子）；中 = 一半线程、优先级调低；低 = 八分之一线程、优先级调低，开着基本不影响用电脑。"
+                     note="高 = 全部可用逻辑处理器；中 = 一半；低 = 八分之一；自定义 = 指定可用个数。部分 CPU 档优先级低于正常。"
                           "档位低了同样的判断时间算得少，想算得一样细就把判断时间放长（见下面那一行）；"
                           "另外每道选择题最少要算两百来场，低档只给 5 秒的话算不完，会用到 10 秒上下。跑完不改回，选了哪档就一直是哪档")
+    custom_cpus: int = _opt(PF.cpu_count(), "自定义逻辑处理器", "int", lo=1, hi=PF.cpu_count(), group=PERF,
+                              note="仅自定义档位生效，限制 PCRCalculator 进程可在哪些逻辑处理器运行；不设置固定 worker 数。")
     think: int = _opt(5, "判断时间（秒）", "int", lo=2, hi=120, group=PERF,
                       note="普通战斗、极难战斗、开局三人、选遗物 / 选人 / 印记 / 事件：每次最多想这么久（按九成收手）")
     boss_think: int = _opt(30, "首领判断时间（秒）", "int", lo=5, hi=600, group=PERF,
@@ -84,7 +89,11 @@ class RunOptions:
     def specs(cls) -> list[dict[str, Any]]:
         """每个选项一条 {key, label, kind, default, remember, lo, hi, note}：界面的表单照它画。"""
         blank = cls()
-        return [dict(f.metadata, key=f.name, default=getattr(blank, f.name)) for f in fields(cls)]
+        specs = [dict(f.metadata, key=f.name, default=getattr(blank, f.name)) for f in fields(cls)]
+        for spec in specs:
+            if spec["key"] == "custom_cpus":
+                spec.update(hi=PF.cpu_count(), default=PF.cpu_count())
+        return specs
 
     def any_reroll(self) -> bool:
         return any(getattr(self, k) for k in REROLL_KEYS)
@@ -109,6 +118,7 @@ class RunOptions:
     def from_dict(cls, data: dict[str, Any] | None) -> "RunOptions":
         """从界面或存下来的选择读。不认识的键不要；值不对的用默认值。"""
         out = cls()
+        out.custom_cpus = PF.cpu_count()
         for f in fields(cls):
             if f.name in (data or {}):
                 setattr(out, f.name, _clean(f, data[f.name], getattr(out, f.name)))
@@ -195,6 +205,8 @@ def _clean(f: Any, value: Any, default: Any) -> Any:
     if kind == "bool":
         return value if isinstance(value, bool) else str(value).strip().lower() in ("1", "true", "yes", "on")
     if kind == "int":
+        if f.name == "custom_cpus":
+            return PF.custom_count(value)
         try:
             return min(max(int(value), meta["lo"]), meta["hi"])
         except (TypeError, ValueError):

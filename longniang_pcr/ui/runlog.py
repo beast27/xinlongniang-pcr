@@ -4,7 +4,7 @@ logs/
   laps/<时间>_<第几局>_<名字>/
     log.txt        人能直接读的流水账
     events.jsonl   每一步一行（看到了什么页面、打算做什么、实际点了哪里）
-    shots/         每一步操作前的截图（JPG）；出错时最后几帧另存为 PNG
+    shots/         默认仅留内存，异常停止导出最近原图；完整诊断可保存逐步 JPG/PNG
   battles.jsonl    每场战斗一条固定结构的记录（见 events.py）。单独按大小轮转
   runs/<开始时间>_<功能>.json   界面「统计 → 运行记录」的一条（每跑一次「黎明界迷宫」「扫描角色和练度」记一条：怎么结束的 + 小结）。
                    单独按数量保留
@@ -36,6 +36,14 @@ LAPS = "laps"
 RUNS = "runs"
 RUNS_SHOWN = 200
 MIB = 1024 * 1024
+RING_FRAMES = 16
+RING_BYTES = 96 * MIB
+RING_SAMPLE_S = 0.5
+# 某些故障会先尝试恢复或撤退，终止时已不在出错画面。保留最近一个此类现场，
+# 与普通缓存共用容量，若最终恢复成功亦不写盘。
+INCIDENT_TAGS = {"defeat", "defeat_next", "team_identity_conflict", "team_retry", "join_unknown",
+                 "enemy_unknown", "relic_unread", "shop_unreadable", "buy_mismatch",
+                 "refresh_mismatch", "battle_too_long", "afk_block", "afk_net", "scan_stop"}
 
 
 def laps_root(root: Path | None = None) -> Path:
@@ -52,12 +60,19 @@ def project_laps(project: Path) -> Path:
 
 class RunLog:
     def __init__(self, name: str, echo: bool = True, root: Path | None = None, keep: int = 0,
-                 lap_bytes: int = 0, battle_bytes: int = 0):
+                 lap_bytes: int = 0, battle_bytes: int = 0, full_shots: bool = False):
         self.root, self.name, self.keep_laps = laps_root(root), name, keep
         self.lap_bytes, self.battle_bytes = lap_bytes, battle_bytes
         self.echo = echo
         self.brief = False                           # 窗口里只写干了什么（用户要的：不用写到点击坐标这么细）；log.txt 和 events.jsonl 照旧写全
-        self._ring: collections.deque[tuple[float, np.ndarray]] = collections.deque(maxlen=6)
+        self.full_shots = bool(full_shots)
+        self._shot_lock = threading.RLock()
+        self._ring: collections.deque[tuple[float, str, np.ndarray]] = collections.deque()
+        self._ring_bytes = 0
+        self._last_raw = float("-inf")
+        self._latest_raw: tuple[float, str, np.ndarray] | None = None
+        self._incident: tuple[float, str, np.ndarray] | None = None
+        self._accept_frames = False
         self.lap = 0
         self._log = self._ev = None
         self._active: Path | None = None
@@ -66,15 +81,33 @@ class RunLog:
         self.timing: dict[str, Any] | None = None
         self.new_lap()
 
+    def __enter__(self) -> RunLog:
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        # 入口的准备、收尾阶段也可能抛出未捕获的异常；正常停止不留图。
+        from longniang_pcr.ops.stop import Stopped
+        try:
+            if isinstance(exc, Exception) and not isinstance(exc, Stopped) and self._accept_frames:
+                self.crash(exc)
+        finally:
+            if self._accept_frames:
+                self.close()
+
     @classmethod
     def configured(cls, name: str, cfg: dict[str, Any]) -> RunLog:
         logs = cfg.get("logs") or {}
         return cls(name, keep=int(logs.get("keep_laps", 3) or 0),
                    lap_bytes=int(logs.get("lap_mib", 768) or 0) * MIB,
-                   battle_bytes=int(logs.get("battle_mib", 8) or 0) * MIB)
+                   battle_bytes=int(logs.get("battle_mib", 8) or 0) * MIB,
+                   full_shots=logs.get("full_shots") is True)
 
     def new_lap(self) -> Path:
         """开新的一局：先把更早的记录删到只剩 keep − 1 局，再换一个新文件夹接着写。"""
+        with self._shot_lock:
+            self._accept_frames = False
+            self._clear_ring()
+            # 不允许旧一局的缓存跟着新一局的目录走。
         self._close_files()
         gone = prune_laps(self.keep_laps - 1 if self.keep_laps > 0 else 0, self.root,
                           force=self.keep_laps == 1, name=self.name)
@@ -92,8 +125,11 @@ class RunLog:
         self.t0 = time.time()
         self._log = open(self.dir / "log.txt", "a", encoding="utf-8")
         self._ev = open(self.dir / "events.jsonl", "a", encoding="utf-8")
-        self._n = 0
-        self.event("lap_start", lap=self.lap, at=time.strftime("%Y-%m-%dT%H:%M:%S"), source_id=self.source_id)
+        with self._shot_lock:
+            self._n = 0
+            self._accept_frames = True
+        self.event("lap_start", lap=self.lap, at=time.strftime("%Y-%m-%dT%H:%M:%S"), source_id=self.source_id,
+                   screenshot_mode="full" if self.full_shots else "failure_only")
         if gone:
             self.event("log_pruned", reason="count", folders=gone)
         self._prune_size()
@@ -132,26 +168,111 @@ class RunLog:
             self._ev.write(json.dumps(rec, ensure_ascii=False, default=str) + "\n")
             self._ev.flush()
 
-    def keep(self, img: np.ndarray) -> None:
-        """记住最近几帧（只放内存），出错时一起存下来。"""
-        self._ring.append((time.time() - self.t0, img))
+    def _clear_ring(self) -> None:
+        self._ring.clear()
+        self._latest_raw = None
+        self._incident = None
+        self._ring_bytes = 0
+        self._last_raw = float("-inf")
+
+    def _enforce_limits(self) -> None:
+        def over() -> bool:
+            extra = [f for f in (self._latest_raw, self._incident) if f is not None]
+            return (len(self._ring) + len(extra) > RING_FRAMES or
+                    self._ring_bytes + sum(f[2].nbytes for f in extra) > RING_BYTES)
+        while self._ring and over():
+            self._ring_bytes -= self._ring.popleft()[2].nbytes
+        if over():                   # 极大画面或很小的自定义测试上限，先舍弃较旧的故障现场
+            self._incident = None
+
+    def _append_frame(self, frame: tuple[float, str, np.ndarray]) -> None:
+        self._ring.append(frame)
+        self._ring_bytes += frame[2].nbytes
+        self._enforce_limits()
+
+    def _frame(self, img: np.ndarray, tag: str, *, owned: bool = False) -> tuple[float, str, np.ndarray] | None:
+        # 屏幕接口可以重复使用缓冲区；独立连续副本不持有原图的整块底层内存。
+        if img.nbytes > RING_BYTES:
+            return None
+        try:
+            independent = (owned and img.base is None and img.flags.owndata and img.flags.c_contiguous
+                           and not img.flags.writeable)
+            return (time.time() - self.t0, tag, img if independent else img.copy(order="C"))
+        except MemoryError:
+            return None
+
+    def keep(self, img: np.ndarray, *, owned: bool = False) -> None:
+        """不改变识别采样。保留最后一眼、每半秒一份历史原图及操作证据，统一受帧数/字节数限制。"""
+        with self._shot_lock:
+            if not self._accept_frames:
+                return
+            now = time.monotonic()
+            sampled = now - self._last_raw >= RING_SAMPLE_S
+            # 先决定历史还是最新；真实独占只读图直接持有引用。
+            # 未知/可写/ROI 的最新一眼也必须复制，否则异常导出可能变成下一帧。
+            frame = self._frame(img, "screen", owned=owned)
+            if frame is None:
+                return
+            self._latest_raw = None
+            if sampled:
+                self._append_frame(frame)
+                self._last_raw = now
+            else:
+                self._latest_raw = frame
+                # 最新帧无论多密集都至少留着；超限时淘汰最旧历史。
+                self._enforce_limits()
 
     def shot(self, img: np.ndarray, tag: str, png: bool = False) -> str:
+        """通常留在环形缓存；仅完整诊断写盘。未保存时返回空串，不制造不存在的文件链接。"""
+        with self._shot_lock:
+            if not self._accept_frames:
+                return ""
+            # 已缓存的同一张 MuMu 只读原图可以复用；标注、可写图、ROI 等仍复制。
+            raw = self._latest_raw or (self._ring[-1] if self._ring else None)
+            frame = self._frame(img, tag, owned=raw is not None and raw[2] is img)
+            if frame is not None:
+                if tag in INCIDENT_TAGS:
+                    self._incident = frame
+                    self._enforce_limits()
+                else:
+                    self._append_frame(frame)
+            if not self.full_shots:
+                return ""
+            return self._write_shot(img, tag, png)
+
+    def manual_review_shot(self, img: np.ndarray, tag: str) -> str:
+        """扫描结束时明确无法自动辨认、必须由用户查看的头像；非正常流程截图。"""
+        with self._shot_lock:
+            return self._write_shot(img, tag, True) if self._accept_frames else ""
+
+    def _write_shot(self, img: np.ndarray, tag: str, png: bool) -> str:
         self._n += 1
         name = f"{self._n:04d}_{tag}" + (".png" if png else ".jpg")
         path = self.dir / "shots" / name
         params = imgio.PNG_FAST if png else imgio.JPG_90
-        timing = self.timing
-        if timing is None:
-            imgio.imwrite(path, img, params)
-        else:
-            start = time.perf_counter()
-            data = imgio.encode(img, path.suffix, params)
-            encoded = time.perf_counter()
-            path.write_bytes(data)
-            timing["shot_encode_s"] += encoded - start
-            timing["shot_write_s"] += time.perf_counter() - encoded
-            timing["shots"] += 1
+        try:
+            timing = self.timing
+            if timing is None:
+                imgio.imwrite(path, img, params)
+            else:
+                start = time.perf_counter()
+                data = imgio.encode(img, path.suffix, params)
+                encoded = time.perf_counter()
+                path.write_bytes(data)
+                timing["shot_encode_s"] += encoded - start
+                timing["shot_write_s"] += time.perf_counter() - encoded
+                timing["shots"] += 1
+        except Exception as error:
+            # 证据写入失败不能盖掉原始错误或导致正常游戏中断。
+            try:
+                path.unlink(missing_ok=True)  # 不留下写到一半的坏图
+            except OSError:
+                pass
+            try:
+                self.event("screenshot_write_error", name=name, error=str(error))
+            except (OSError, ValueError):
+                pass
+            return ""
         return name
 
     def begin_timing(self) -> None:
@@ -199,11 +320,28 @@ class RunLog:
             self.say(f"      未能保存单局阶段计时：{error}", detail=True)
 
     def dump_recent(self, tag: str = "last") -> list[str]:
-        out = []
-        for t, img in list(self._ring):
-            out.append(self.shot(img, f"{tag}_{t:07.2f}s", png=True))
-        self._ring.clear()
-        return out
+        with self._shot_lock:
+            if not self._accept_frames:
+                return []
+            frames = list(self._ring)
+            if self._latest_raw is not None:
+                frames.append(self._latest_raw)
+            if self._incident is not None:
+                frames.append(self._incident)
+            frames.sort(key=lambda frame: frame[0])
+            out = []
+            for t, label, img in frames:
+                name = self._write_shot(img, f"{tag}_{t:07.2f}s_{label}", png=True)
+                if name:
+                    out.append(name)
+            self._clear_ring()
+            if frames:
+                try:
+                    self.event("failure_screenshots", reason=tag, shots=out, cached=len(frames))
+                    self.say(f"      已导出异常现场 {len(out)}/{len(frames)} 张截图（{tag}）。")
+                except (OSError, ValueError):
+                    pass
+            return out
 
     def crash(self, exc: BaseException, **extra) -> None:
         """工具自己出错了（不是游戏画面的问题）：把出错的位置原样写进记录，再把最近几帧画面存下来。
@@ -237,6 +375,9 @@ class RunLog:
             self._active = None
 
     def close(self) -> None:
+        with self._shot_lock:
+            self._accept_frames = False
+            self._clear_ring()
         self._prune_size()
         self._close_files()
 

@@ -777,6 +777,14 @@ def _target_scan(ctx: Ctx, ts: TeamScreen, ed: Edit, *, formation: bool = False)
     talents = {u: getattr(units.get(u), "talent", 0) for u in s.roster}
     if any(not 1 <= talent <= len(ATTR_TABS) for talent in talents.values()):
         return
+    # 全部名单就在当前一屏且身份已逐张核对，决定前升级本次完整证据；
+    # handoff_visible（仅见一部分）仍不升级，也不让快速判断拿旧证据提前停。
+    if source == "complete_frame" and getattr(getattr(ctx, "opts", None), "fast_mode", False):
+        s.roster_hands = _hands(ctx)
+        s.fast_pending_chars = 0
+        ctx.services["verified_roster_asks"] = len(getattr(ctx.r, "hand_asks", None) or [])
+        if s.hud.chars == len(s.roster) and s.hud.relics == len(s.relics):
+            s.check_counts()
     if not f.teams and not decide(ctx, screen=ts):
         if f.kind == "boss" and s.area == 5:
             raise Halt(f.reason or "最终首领队数未经复核，保留当前局")
@@ -925,7 +933,7 @@ def _hands(ctx: Ctx) -> int:
 
 def _check_keep(ctx: Ctx, ts: TeamScreen, ed: Edit) -> bool:
     f = ctx.state.fight
-    if (not ctx.opts.keep_team or ts.boss_tab or f.kind != "normal" or f.attempt or f.lost or f.teams
+    if (not ctx.opts.keep_team or getattr(ctx.opts,"fast_mode",False) or ts.boss_tab or f.kind != "normal" or f.attempt or f.lost or f.teams
             or ctx.services.get("team_reopens")):
         ed.keep_checked = True
         return True
@@ -989,11 +997,27 @@ def _plan(ctx: Ctx, seen: Seen, ts: TeamScreen, ed: Edit) -> None:
             corrected |= any(changed.intersection(t) for t in f.teams)
         if f.teams and ed.boss_tab == 1 and s.area == 5 and f.plan_roster is not None:
             corrected |= set(f.plan_roster) != units.keys()
+        fast_mode = getattr(getattr(ctx, "opts", None), "fast_mode", False)
+        keep_receipts = (fast_mode and not unknown and not ed.full_tabs and
+                         set(s.roster) == units.keys() and set(s.borrowed) == set(borrowed) and
+                         s.fast_inputs_trusted(_hands(ctx)))
         s.roster, s.unknown_joins = sorted(units), unknown
         s.borrowed = borrowed
         s.roster_hands = _hands(ctx) if not unknown and not ed.full_tabs else -1
+        if fast_mode:
+            # 若完整扫描恰好确认了仍待 HUD 刷新的领取，保留其证据；其他变化重新对账。
+            if not keep_receipts:
+                s.fast_pending_chars = 0
+            if s.roster_hands >= 0 and s.hud.chars == len(s.roster) and s.hud.relics == len(s.relics):
+                s.check_counts()
         if s.roster_hands >= 0:
             ctx.services["verified_roster_asks"] = len(getattr(ctx.r, "hand_asks", None) or [])
+        if (fast_mode and getattr(f, "fast_plan", False) and f.kind in ("normal", "extreme")
+                and not s.fast_inputs_trusted(_hands(ctx))):
+            # 定向定位失败会回到完整扫描，原 f.teams 可能还在。新证据已不可靠时，
+            # 不能跳过 decide 继续拿之前快速选出的队；这里重新走旧有谨慎判断。
+            corrected = True
+            f.fast_plan = False
         if corrected or any(u not in units for lineup in f.teams for u in lineup):
             f.teams = []
             if not (f.kind == "boss" and s.area == 5 and f.attempt):
@@ -1127,15 +1151,28 @@ def pre_route(ctx: Ctx, next_kind: str | None = None, enemy_quest: int | None = 
     if (direction in ("front", "back") and not s.ended and not s.retreat and s.roster
             and not s.unknown_joins and s.hud.chars == len(s.roster) and s.roster_hands == _hands(ctx)):
         _formation_index(ctx, direction)
-    if not ctx.opts.experimental_speed or ctx.judge is None or s.ended or s.retreat:
+    if ctx.judge is None or s.ended or s.retreat or getattr(s, "cleared", False):
+        return
+    sync = getattr(ctx.judge, "sync_route", None)
+    if callable(sync):
+        sync(s, next_kind, single=ctx.opts.boss3)
+    if not ctx.opts.experimental_speed:
         return
     ahead = [kind for (col, _), kind in zip(s.route.path, s.route.kinds) if col > s.col] if s.route else []
     next_kind = next_kind or (ahead[0] if ahead else None)
+    f = s.fight
+    current_boss = f is not None and f.kind == "boss" and f.result is not True
+    if current_boss or next_kind == "boss":
+        return
     if next_kind == "mark" or "mark" in ahead:
         pre_marks(ctx, urgent=next_kind == "mark")
     elif s.route:
         ctx.judge.drop_pre_marks()
-    ctx.judge.pre_extremes(s, upcoming=next_kind == "extreme" or "extreme" in ahead, priority=enemy_quest)
+    current_extreme = f is not None and f.kind == "extreme" and f.result is not True and not f.teams
+    priority = enemy_quest
+    # 敌人已确认、路线后面再无极难时，不必为所有其它敌人重新排题。
+    ctx.judge.pre_extremes(s, upcoming=next_kind == "extreme" or "extreme" in ahead or (current_extreme and not priority),
+                          priority=priority)
 
 
 def is_single(ctx: Ctx) -> bool:
@@ -1157,6 +1194,7 @@ def decide(ctx: Ctx, full_tabs: set[str] | None = None, *, screen: TeamScreen | 
     """问判断模块这一场（这一次打）派谁，记到这一场上。返回 False = 判断模块给不出队（输过的都排除以后凑不出别的了）。"""
     s, f = ctx.state, ctx.state.fight
     f.verified_hint_key = None
+    f.fast_plan = False
     forced = _forced_teams(ctx)
     if forced:
         # 只在开发时：tools/dev/force_teams.json 里写了队伍（校准引擎时要拿指定的队去打，好和模拟逐项对），这一次就上它，不问判断模块
@@ -1165,8 +1203,11 @@ def decide(ctx: Ctx, full_tabs: set[str] | None = None, *, screen: TeamScreen | 
                     + "；".join(f"第 {i + 1} 队 {names(ctx, t)}" for i, t in enumerate(forced)))
         ctx.log.event("team_plan", battle=f.kind, enemy=f.enemy, quest=f.quest, attempt=f.attempt, teams=f.teams, predicted={}, forced=True)
         return True
-    current = _current_team(s, screen) if f.kind == "normal" else None
+    fast_on = bool(getattr(getattr(ctx,"opts",None),"fast_mode",False))
+    current = _current_team(s, screen) if f.kind == "normal" or (fast_on and f.kind=="extreme" and f.quest) else None
     kwargs = {"current": current} if current else {}
+    fast_plan = bool(getattr(getattr(ctx, "opts", None), "fast_mode", False)
+                     and f.kind in ("normal", "extreme") and s.fast_inputs_trusted(_hands(ctx)))
     ans = ctx.judge.team(s, single=is_single(ctx), **kwargs)
     if not ans.teams:
         f.reason = ans.reason
@@ -1175,6 +1216,7 @@ def decide(ctx: Ctx, full_tabs: set[str] | None = None, *, screen: TeamScreen | 
         return False
     f.teams, f.predicted, f.sims, f.reason = [list(t) for t in ans.teams], dict(ans.predicted), ans.sims, ans.reason
     f.plan_roster, f.plan_borrowed = tuple(s.roster), tuple(s.borrowed)
+    f.fast_plan = fast_plan
     if f.quest and not ans.generic and len(f.teams) == 1:
         f.verified_hint_key = (f.quest, f.attempt, tuple(f.teams[0]))
     deferred = (ctx.opts.experimental_speed and f.kind == "boss" and f.attempt == 0 and not is_single(ctx)
@@ -1202,6 +1244,9 @@ def decide(ctx: Ctx, full_tabs: set[str] | None = None, *, screen: TeamScreen | 
         ctx.log.say(f"      最后 {spare} 队是保险队：判断模块的方案没用到它们，万一真打起来前面没打死，它们接着上。")
     if full_tabs:
         ctx.log.say(f"      注意：「{'、'.join(TAB_CN[t] for t in sorted(full_tabs))}」页签翻了 {MAX_LIST_SCROLL} 屏还没到底，后面可能还有没看到的角色。")
+    sync = getattr(ctx.judge, "sync_route", None)
+    if callable(sync):
+        sync(s, single=ctx.opts.boss3)
     ctx.log.event("team_plan", battle=f.kind, enemy=f.enemy, quest=f.quest, attempt=f.attempt, teams=f.teams, predicted=f.predicted,
                   sims=ans.sims, generic=ans.generic, roster=len(s.roster), borrowed=lent, unknown=unknown, lost=f.lost, seconds=ans.seconds, spare=spare,
                   method=ans.method, limit=limit, over=over, deferred_third=deferred, reserve=f.reserve)
@@ -1290,7 +1335,7 @@ def _identity_issue(ctx: Ctx, seen: Seen, ts: TeamScreen, ed: Edit, act: str, ci
                                                      selected=card.selected, busy=card.busy, ambiguous=card.identity_ambiguous,
                                                      team_number=card.team_number, team_unresolved=card.team_unresolved),
             members=[dict(box=box, unit=u) for box, u in zip(ts.members, ts.member_units)],
-            shot=f"shots/{shot}", previous_action_shot=f"shots/{previous}" if isinstance(previous, str) else None)
+            shot=f"shots/{shot}" if shot else None, previous_action_shot=f"shots/{previous}" if isinstance(previous, str) and previous else None)
     if exhausted:
         raise EditStuck("成员栏或名单的角色身份无法核对")
     if seek_tab:
@@ -1466,6 +1511,14 @@ def _finish(ctx: Ctx, seen: Seen, ts: TeamScreen, ed: Edit, fill: bool) -> None:
         verified = {u for u in ts.member_units if u is not None}
         if members != len(expected) or not verified.issubset(expected):
             raise EditStuck("成员栏与目标阵容不一致")
+        kept=ctx.services.get("cover_keep_logged")
+        if (f.kind=="extreme" and getattr(f,"fast_plan",False) and not ed.changed and verified==expected
+                and "五种子均达时间线" in f.reason
+                and (kept is None or kept[0] is not f or kept[1]!=f.attempt)):
+            # 不把计划的「想沿用」冒充实机未换队：完成页逐个身份已读齐、无任何换人动作才记一次。
+            ctx.services["cover_keep_logged"]=(f,f.attempt)
+            ctx.log.event("fast_extreme_team_kept",area=ctx.state.area,quest=f.quest,attempt=f.attempt,
+                          team=sorted(expected),member_taps=0)
     back = ed.boss_tab > 0 and ctx.opts.equip and (_teams_wanted(ctx) or 0) > 1   # 几队接力：编队 1→2→3，EX 倒着装 3→2→1（后装的会拿走前面队伍身上的 EX，队伍 1 最后装、装备最好）
     if fill and ed.changed and not ed.equipped and ctx.opts.equip and not back:
         why = "首领编队用过特别装备" if f.kept else "队伍换过人"

@@ -41,7 +41,7 @@ def _unsure(ctx: Ctx, seen: Seen, btns: list, what: str) -> None:
     """拿不准选哪个：存下画面。设置里 unknown_event = "first" 就先选第 1 项往下走，否则停下。"""
     ctx.log.shot(seen.img, "event_unsure", png=True)
     if ctx.cfg["maze"].get("unknown_event") == "first" and btns:
-        ctx.log.say(f"      {what}。先选第 1 项往下走；画面已存下来。")
+        ctx.log.say(f"      {what}。先选第 1 项往下走；画面已记录到截图日志缓存。")
         ctx.log.event("choice", **events.choice(种类="事件", 层=ctx.state.area, 候选=[what], 选=0, 谁定的="默认", 模拟=None,
                                                 理由="拿不准，选第 1 项", 耗时=0.0))
         tap_wait(ctx, seen, btns[0], f"选择（{what}，先选第 1 项）", think=True)

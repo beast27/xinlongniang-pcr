@@ -85,6 +85,7 @@ def _apply(ctx: Ctx, found: list[int]) -> None:
     s.relics = list(found)
     s.tmp.fresh_relics.clear()
     s.relics_seen = True
+    s.fast_pending_relics = 0
     s.check_counts()
     name = lambda r: str((table.get(r) or {}).get("名字") or r)   # noqa: E731
     ctx.log.say(f"      照「现在的状况」核对了遗物，这一局手里有 {len(found)} 件：" + "、".join(name(r) for r in found) + "。")

@@ -9,7 +9,7 @@ assert(boot > 0);
 
 async function main(){
   const listeners = {}, elements = {}, timers = new Map(), requests = [], beacons = [];
-  let timerCount = 0, notice = '';
+  let timerCount = 0, notice = '', saveDiagnostics = false;
   const context = vm.createContext({
     URLSearchParams, location: {search: '?t=mock'}, encodeURIComponent, setInterval: () => {},
     Date, Math, Promise, JSON, Array, setTimeout: fn => (timers.set(++timerCount, fn), timerCount),
@@ -21,7 +21,7 @@ async function main(){
     navigator: {sendBeacon: (url, body) => (beacons.push([url, JSON.parse(body)]), true)},
     fetch: async (url, request) => {
       requests.push([url, JSON.parse(request.body)]);
-      return {json: async () => ({ok: false, msg: 'disk full'})};
+      return {json: async () => ({ok: url.includes('/api/diagnostics') && saveDiagnostics, msg: 'disk full'})};
     },
   });
   vm.runInContext(app.slice(0, boot), context);
@@ -40,5 +40,38 @@ async function main(){
   await vm.runInContext('savePrefsNow()', context);
   assert.equal(notice, 'disk full');
   assert.equal(vm.runInContext('prefsPending.opts.think', context), 11);
+  vm.runInContext("menu.diagnostics = {notify_end:true, full_shots:false}; drawDiagnostics();", context);
+  assert.match(elements.diagnostics.innerHTML, /id="d_notify_end" checked/);
+  assert.match(elements.diagnostics.innerHTML, /id="d_full_shots" onchange/);
+  saveDiagnostics = true;
+  vm.runInContext("var nbox={checked:false}, sbox={checked:true}; setDiagnostic('notify_end', nbox); setDiagnostic('full_shots', sbox);", context);
+  assert.deepEqual(requests.slice(-2).map(r=>r[1]), [{name:'notify_end',value:false},{name:'full_shots',value:true}]);
+  listeners.pagehide();
+  await vm.runInContext('diagnosticWrite', context);
+  assert.equal(vm.runInContext('menu.diagnostics.notify_end', context), false);
+  assert.equal(vm.runInContext('menu.diagnostics.full_shots', context), true);
+  saveDiagnostics = false;
+  vm.runInContext("sbox.checked=false; setDiagnostic('full_shots', sbox);", context);
+  assert.equal(await vm.runInContext('diagnosticWrite', context), false);
+  assert.equal(vm.runInContext('sbox.checked', context), true);
+  assert.equal(notice, 'disk full');
+  // A different successful key must not heal this key's failed write.
+  saveDiagnostics = true;
+  vm.runInContext("nbox.checked=true; setDiagnostic('notify_end', nbox);", context);
+  assert.equal(await vm.runInContext('diagnosticWrite', context), false);
+  assert.equal(notice, 'disk full');
+  // Retry the same key; the first run must now succeed, not swallow the click.
+  vm.runInContext("sbox.checked=false; setDiagnostic('full_shots', sbox);", context);
+  assert.equal(await vm.runInContext('diagnosticWrite', context), true);
+  assert.equal(notice, '');
+  vm.runInContext("var starts=0; menu.other=[];menu.test=[];api=async()=>{starts++;return {ok:true}};detail=()=>{};poll=()=>{};dlgOpen=async()=>{};", context);
+  await vm.runInContext("run('noop')", context);
+  assert.equal(vm.runInContext('starts',context),1);
+  // Failure still gives an explanation, and no run request slips through.
+  saveDiagnostics = false;
+  vm.runInContext("nbox.checked=false;setDiagnostic('notify_end',nbox);var warned=0;dlgOpen=async()=>{warned++}",context);
+  await vm.runInContext("run('noop')", context);
+  assert.equal(vm.runInContext('starts',context),1);
+  assert.equal(vm.runInContext('warned',context),1);
 }
 main().catch(e => { console.error(e); process.exitCode = 1; });

@@ -1,5 +1,5 @@
 """界面后台里管模拟程序的那一块：窗口一打开就在后台把 PCRCalculator 的模拟程序开起来（第一次要加载数据），
-准备好了先热身；窗口关掉时关掉它。跑迷宫、扫描这些功能的子程序直接接上这一个用（见 longniang_pcr/sim/simulator.py）。
+准备好了先热身；迷宫整项任务结束后按所有权释放空闲服务，下一项再准备；窗口关掉时结束。跑迷宫、扫描这些功能的子程序直接接上这一个用（见 longniang_pcr/sim/simulator.py）。
 
 「PCRCalculator 设置」可以填写已有安装路径，也可以从官方发布页下载安装。手动指定路径时由用户管理版本。
 """
@@ -22,6 +22,11 @@ from longniang_pcr.sim.server import find_exe
 from longniang_pcr.sim.simulator import OFF, PREPARING, READY, SimDown, Simulator, cache_dir, cn_time_text
 
 ACCOUNT = "data/account.json"
+IDLE = "已释放"
+
+
+class _PrepareCancelled(Exception):
+    pass
 
 
 def _known_cn_version(value: Any) -> str:
@@ -58,6 +63,11 @@ class SimKeeper:
         self.last_error = ""
         self._stop_warm = threading.Event()
         self._closing = threading.Event()
+        self._idle_requested = threading.Event()
+        self._idle_thread = None
+        self._idle_wait_reason = ""
+        self._idle_status = None
+        self._idle_catalog = None
         self._upgrade_file = self.root / "runtime" / "sim_upgrade_notice.json"
         try:
             saved = json.loads(self._upgrade_file.read_text(encoding="utf-8"))
@@ -119,8 +129,8 @@ class SimKeeper:
 
     def _upgrade_notice(self, sim: Simulator | None) -> dict[str, Any] | None:
         with self.lock:
-            st = sim.status if sim is not None else None
-            if not self._upgrade_from or st is None or self.state != READY:
+            st = sim.status if sim is not None else self._idle_status
+            if not self._upgrade_from or st is None or self.state not in (READY, IDLE):
                 return None
             try:
                 path, profile = self._upgrade_profile()
@@ -129,7 +139,7 @@ class SimKeeper:
             if profile in self._upgrade_dismissed:
                 return None
             progress = None
-            gd = sim.gamedata
+            gd = sim.gamedata if sim is not None else self._idle_catalog
             if not st.fallback_from and gd is not None and st.cn_version == gd.version == self._upgrade_seen:
                 try:
                     stamp = path.stat()
@@ -180,18 +190,40 @@ class SimKeeper:
             pass
 
     # ---------------------------------------------------------------- 启动、热身、关闭
-    def start_async(self) -> None:
+    def claim(self) -> bool:
+        """在Launcher启动任务前撤销上一项的空闲释放请求。与释放同锁。返回是否需按需启动。"""
         with self.lock:
-            if self.job:
-                return
+            if not self.job:
+                self._idle_requested.clear()
+                self._idle_wait_reason = ""
+            return self.state == IDLE
+
+    def catalog(self):
+        with self.lock:
+            return self.sim.gamedata if self.sim is not None else self._idle_catalog
+
+    def start_async(self, check_update: bool = True) -> bool:
+        with self.lock:
+            if self.job or self._closing.is_set():
+                return False
+            self._idle_requested.clear()
+            self._stop_warm.clear()
             self.job = "start"
-            self.update = {}
-            self.auto = "pending"
+            if check_update:
+                self.update = {}
+                self.auto = "pending"
             threading.Thread(target=self._start, name="sim-start", daemon=True).start()
-            threading.Thread(target=self._check_update, name="sim-update", daemon=True).start()
+            if check_update:
+                threading.Thread(target=self._check_update, name="sim-update", daemon=True).start()
+            return True
 
     def _start(self) -> None:
+        sim = None
+        ok = False
+        cancelled = False
         try:
+            if self._closing.is_set() or self._idle_requested.is_set():
+                raise _PrepareCancelled()
             cfg = self.cfg_loader()
             where = install.server_dir(cfg)
             if not where or find_exe(where) is None:
@@ -206,10 +238,14 @@ class SimKeeper:
 
             def tick(w: float) -> None:
                 self.waited = w
+                if self._closing.is_set() or self._idle_requested.is_set():
+                    raise _PrepareCancelled()
             ok = sim.start(tick=tick)
             self.waited = time.time() - t0
             with self.lock:
                 self.sim = sim
+                if self._closing.is_set() or self._idle_requested.is_set():
+                    raise _PrepareCancelled()
             if not ok:
                 self.state, self.phase, self.reason = OFF, "没接模拟", sim.status.reason
                 self.note(f"  没接模拟：{sim.status.reason}")
@@ -223,7 +259,11 @@ class SimKeeper:
                 cn += "（角色资料版本未核实）"
             self.note(f"  模拟程序准备好了：PCRCalculator {sim.status.version or '（版本认不出）'}，国服数据 {cn}，"
                       f"加载用了 {sim.status.ready_seconds} 秒。")
-        except Exception as e:  # noqa: BLE001 —— 启动出错：写明原因（界面上能看到），不要一直停在「正在准备」
+        except _PrepareCancelled:
+            cancelled = True
+            self.note("  已取消本次模拟准备。")
+        except Exception as e:  # noqa: BLE001
+            ok = False
             self.state, self.phase = OFF, "没接模拟"
             self.reason = self.last_error = f"模拟程序启动出错：{type(e).__name__}: {e}"
             self.note("  ! " + self.reason)
@@ -231,12 +271,115 @@ class SimKeeper:
                 (paths.logs_dir() / "模拟启动出错.log").write_text(time.strftime("%Y-%m-%d %H:%M:%S\n") + traceback.format_exc(), encoding="utf-8")
             except OSError:
                 pass
-            return
         finally:
             with self.lock:
+                if cancelled or not ok:
+                    if sim is not None:
+                        if cancelled:
+                            if sim.ready and sim.status.owner:
+                                # READY之后其它进程可能已接入，不能借取消准备强关它。
+                                self.sim = sim
+                                self.state, self.phase = READY, "在"
+                            else:
+                                sim.close()
+                                if self.sim is sim:
+                                    self.sim = None
+                        elif self.sim is not sim:
+                            sim.close()
+                    if cancelled and self.sim is None:
+                        self.state, self.phase = IDLE, "已释放，下一次任务会自动准备"
                 if self.job == "start":
                     self.job = ""
-        self.warm_async()
+                if ok and not cancelled and not self._closing.is_set() and not self._idle_requested.is_set():
+                    # start→warm 的切换同锁，等候的任务不会见到短暂的 READY 空档。
+                    self._idle_status, self._idle_catalog = None, None
+                    self.warm_async()
+                    self.release_borrowed_when_idle()
+
+    def release_borrowed_when_idle(self) -> None:
+        # 借来的服务不是本窗口的常驻资产；没有任何本地工作时不能替其它主人永久占住租约。
+        # 不对自己启动的服务改变原先「最后一项迷宫后释放」策略。
+        with self.lock:
+            if (self.sim is not None and getattr(self.sim.status, "owner", None) is False and self.sim.ready
+                    and not self.job and not self.busy() and not self._closing.is_set()):
+                self.request_idle()
+
+    def request_idle(self, cancel_prepare=False) -> None:
+        """整项迷宫任务结束（而非每局），或窗口空闲且借用了外部服务；新任务可撤销。"""
+        with self.lock:
+            self._idle_requested.set()
+            if cancel_prepare:
+                self._stop_warm.set()
+            if self._idle_thread is None or not self._idle_thread.is_alive():
+                self._idle_thread = threading.Thread(target=self._idle_loop, name="sim-idle-release", daemon=True)
+                self._idle_thread.start()
+
+    def _idle_loop(self) -> None:
+        try:
+            self._try_idle()
+        finally:
+            with self.lock:
+                self._idle_thread = None
+                if self._idle_requested.is_set() and not self._closing.is_set():
+                    # 上一个线程退出的同时收到新释放请求，也能继续处理。
+                    self.request_idle()
+
+    def _try_idle(self) -> None:
+        while not self._closing.is_set():
+            with self.lock:
+                if not self._idle_requested.is_set():
+                    return
+                if self.busy() or self.job:
+                    pass  # 不能结算某一局时关闭仍被整项任务占用的服务。
+                elif self.sim is None or (not self.sim.status.owner and not self.sim.ready):
+                    # 没有实际外部连接的启动失败不是「已断开」，保留错误和原恢复入口。
+                    self._idle_requested.clear()
+                    return
+                else:
+                    sim = self.sim
+                    st, gd = sim.status, sim.gamedata
+                    try:
+                        if st.owner:
+                            released, why = sim.release_idle()
+                        else:
+                            # 外部服务仍归其主人。只解除自身连接/租约，否则CLI主人正常退出会一直等空闲GUI。
+                            sim.stop()
+                            released, why = True, "已解除本窗口对外部模拟服务的占用"
+                    except Exception as exc:
+                        released, why = False, f"模拟服务暂未释放：{exc}"
+                    if released:
+                        self.sim = None
+                        self._idle_status, self._idle_catalog = st, gd
+                        self._warm_seen = ()
+                        self._idle_requested.clear()
+                        self._idle_wait_reason = ""
+                        self.state, self.reason = IDLE, ""
+                        self.phase = ("已释放，下一次任务会自动准备" if st.owner
+                                      else "已断开共享服务，下一次任务会自动接入或准备")
+                        try:
+                            sim.close()
+                        except Exception as exc:
+                            self.log(f"  本窗口已停止使用模拟服务，关闭本机缓存有误：{exc}")
+                        self.note("  本项迷宫任务已结束，已释放本程序启动的 PCRCalculator；下一次开始时自动准备。"
+                                  if st.owner else "  本窗口没有模拟任务，已解除外部模拟服务的使用凭据；下一次开始时自动接入或准备。")
+                        return
+                    self._idle_wait_reason = why
+                    if "其它任务" not in why and "正被" not in why:
+                        self._idle_requested.clear()
+                        self.note("  " + why)
+                        return
+            # 共享客户可能尚在使用；按低频重试，期间新任务可以取消释放。
+            if self._closing.wait(2.0):
+                return
+
+    def task_prepared(self) -> tuple[bool, str]:
+        """在同一锁内判断按需准备是否结束；False/空文表示还在忙。"""
+        with self.lock:
+            if self.job:
+                return False, ""
+            if self.state == READY and self.sim is not None and self.sim.ready:
+                return True, ""
+            return False, self.reason or self.last_error or "模拟程序没有准备好"
 
     def account(self) -> Account | None:
         try:
@@ -248,14 +391,14 @@ class SimKeeper:
         """有账号数据才热身（热身要用账号里的角色）。"""
         with self.lock:
             sim = self.sim
-            if sim is None or not sim.ready or self.job:
+            if sim is None or not sim.ready or self.job or self._closing.is_set() or self._idle_requested.is_set():
                 return
             acc = self.account()
             if acc is None or not acc.units:
                 return
+            self._stop_warm.clear()
             self.job = "warm"
-        self._stop_warm.clear()
-        threading.Thread(target=self._warm, args=(sim, acc), name="sim-warm", daemon=True).start()
+            threading.Thread(target=self._warm, args=(sim, acc), name="sim-warm", daemon=True).start()
 
     def _warm(self, sim: Simulator, acc: Account) -> None:
         self.warm_error, self.warm_net = "", ""
@@ -292,14 +435,41 @@ class SimKeeper:
             with self.lock:
                 if self.job == "warm":
                     self.job = ""
+                self.release_borrowed_when_idle()
 
     def stop(self) -> None:
+        """关闭窗口：停止本次准备；若自有服务仍有其它登记客户，等待其完成再退出。"""
         self._closing.set()
         self._stop_warm.set()
-        with self.lock:
-            sim, self.sim = self.sim, None
-        if sim is not None:
-            sim.close()
+        warned = False
+        while True:
+            with self.lock:
+                sim = self.sim
+                if self.job:
+                    pass
+                elif sim is None:
+                    break
+                elif sim.status.owner and sim.ready:
+                    released, why = sim.release_idle()
+                    if released:
+                        self.sim = None
+                        sim.close()
+                        break
+                    if "其它任务" in why or "正被" in why:
+                        if not warned:
+                            self.log("  窗口已关闭；其它任务仍在使用本模拟服务，等待它们结束。")
+                            warned = True
+                    else:
+                        # 显式关闭窗口仍由 Windows Job 对象管理进程退出。
+                        # 无法证明当前状态时，不额外猜测/主动杀进程。
+                        self.log("  关闭时不能可靠释放模拟： " + why)
+                        self.sim = None
+                        break
+                else:
+                    self.sim = None
+                    sim.close()  # 外部挂接只解除凭据
+                    break
+            time.sleep(0.20)
         self.state, self.phase = OFF, "已关闭"
 
     def restart(self) -> tuple[bool, str]:
@@ -307,9 +477,15 @@ class SimKeeper:
             why = self.change_blocked()
             if why:
                 return False, why
-            sim, self.sim = self.sim, None
+            self._idle_requested.clear()
+            sim = self.sim
             if sim is not None:
+                if sim.status.owner and sim.ready:
+                    released, reason = sim.release_idle()
+                    if not released:
+                        return False, reason
                 sim.close()
+                self.sim = None
             self._closing.clear()
             self.last_error = self.warm_error = ""
             self.start_async()
@@ -334,10 +510,17 @@ class SimKeeper:
                 if folder and info is None:
                     return False, "找不到 PCRCalculatorServer.exe。请填写安装目录、server 子目录或 exe 的完整路径。"
                 local = install.import_server(info).folder.relative_to(paths.PROJECT_ROOT) if info else ""
+                previous = (self.cfg_loader().get("sim") or {}).get("server_dir", "")
                 config.save_patch({"sim": {"server_dir": str(local)}})
             except (OSError, ValueError, RuntimeError) as e:
                 return False, f"保存模拟程序路径失败：{e}"
-            return self.restart()
+            ok, reason = self.restart()
+            if not ok:
+                try:
+                    config.save_patch({"sim": {"server_dir": previous}})
+                except OSError as exc:
+                    reason += f"；原路径恢复失败：{exc}"
+            return ok, reason
 
     def release(self) -> dict[str, Any]:
         """下载前给界面看的：最新版的版本、大小、来源、许可证（原文从 GitHub 取，取不到就只给链接）。"""
@@ -353,8 +536,13 @@ class SimKeeper:
         if self.busy():
             return False, "有功能在运行，先等它结束"
         with self.lock:
+            if self._closing.is_set():
+                return False, "界面正在关闭"
+            if self.busy():
+                return False, "有功能在运行，先等它结束"
             if self.job:
                 return False, "模拟程序正在准备、下载或热身，请等它结束。"
+            self._idle_requested.clear()
             if (self.cfg_loader().get("sim") or {}).get("server_dir"):
                 return False, "正在使用指定的 PCRCalculator。要改用自动安装，请先清除本地路径。"
             self.job = "sync" if sync else "download"
@@ -362,8 +550,11 @@ class SimKeeper:
         return True, ""
 
     def _install(self) -> None:
+        was_idle = self.state == IDLE
         old_dir = install.server_dir(self.cfg_loader())
         try:
+            if self._closing.is_set():
+                return
             rel = install.latest_release()
             self.phase = f"正在下载 PCRCalculator {rel.version}"
             self.note(f"  下载 PCRCalculator {rel.version}：{rel.asset_url}（{rel.size / 1e6:.0f} MB）")
@@ -391,21 +582,40 @@ class SimKeeper:
             self.phase = "正在体检新版"
             self._stop_warm.set()
             with self.lock:
-                sim, self.sim = self.sim, None
-            if sim is not None:
-                sim.close()                          # 同一时间只开一个模拟程序（各要好几 GB 内存）
+                if self._closing.is_set():
+                    return
+                sim = self.sim
+                if sim is not None:
+                    if sim.ready:
+                        if sim.status.owner:
+                            released, why = sim.release_idle()
+                            if not released:
+                                raise OSError(why)
+                        else:
+                            raise OSError("仍接在外部共享模拟程序，不自动换版")
+                    sim.close()
+                    self.sim = None
             cfg = self.cfg_loader()
             cfg["sim"] = dict(cfg.get("sim") or {}, server_dir=str(folder))
             test = Simulator(cfg, None)
             t0 = time.time()
             self.log("  新版启动（第一次要自己下载游戏数据，会久一点）……")
-            if not test.start():
-                raise OSError(f"新版起不来：{test.status.reason}")
-            self.log(f"  新版起来了：{time.time() - t0:.0f} 秒，数据版本 {'、'.join(test.status.data_versions) or '（没认出来）'}")
+            def tick(_waited):
+                if self._closing.is_set():
+                    raise _PrepareCancelled()
             try:
+                tick(0)
+                if not test.start(tick=tick):
+                    raise OSError(f"新版起不来：{test.status.reason}")
+                if not test.status.owner:
+                    raise OSError("其它任务先启动了模拟服务，不把共享服务当成本次新版体检")
+                tick(0)
+                self.log(f"  新版起来了：{time.time() - t0:.0f} 秒，数据版本 {'、'.join(test.status.data_versions) or '（没认出来）'}")
                 result = install.health_check(test, rel.tag)
             finally:
                 test.close()
+            if self._closing.is_set():
+                return
             if not result["ok"]:
                 raise OSError(f"新版体检没通过：{result['message']}")
             install.set_current(rel.tag, folder)
@@ -420,8 +630,13 @@ class SimKeeper:
             with self.lock:
                 self.job = ""
                 self.download = {"done": 0, "total": 0}
-            self._closing.clear()
-            self.start_async()
+            if not self._closing.is_set() and (self.sim is None or not self.sim.ready):
+                if was_idle:
+                    # 自动同步的体检程序已关闭；没有新任务，别重新常驻热身。
+                    self.state, self.phase = IDLE, "已释放，下一次任务会自动准备"
+                    self.reason = ""
+                else:
+                    self.start_async()
 
     def auto_sync(self, wait: float = 90.0, idle_every: float = 5.0) -> str:
         """PCRCalculator 有新版本就自动同步（界面打开时，确定新龙娘pcr 自己不用更新以后调）。返回 on / ask / ""（没有新版）。
@@ -498,7 +713,7 @@ class SimKeeper:
             return "模拟程序正在准备，准备好、热完身才能用"
         if self.job == "warm":
             return "模拟程序正在热身，热完才能用"
-        if self.state != READY:
+        if self.state not in (READY, IDLE):
             return "模拟程序没接上，重新启动它才能用"
         return ""
 
@@ -506,7 +721,7 @@ class SimKeeper:
     def brief(self) -> dict[str, Any]:
         """每次刷新都带上的那几样：状态、一句话、国服数据时间。"""
         sim = self.sim
-        st = sim.status if sim is not None else None
+        st = sim.status if sim is not None else self._idle_status
         text = self.phase
         if self.job == "start" or self.state == PREPARING:
             text = f"模拟正在准备（{self.waited:.0f} 秒）"
@@ -517,12 +732,14 @@ class SimKeeper:
             text = self.phase + (f"（{d['done'] / 1e6:.0f}/{d['total'] / 1e6:.0f} MB）" if d["total"] else "")
         elif self.state == READY and st is not None:
             text = f"在：PCRCalculator {st.version or '？'}，" + self.warm_text(sim)
+            if self._idle_requested.is_set() and self._idle_wait_reason:
+                text += "（" + self._idle_wait_reason + "）"
         reason = self.reason
         if st is not None and st.fallback_from and self.state == READY:
             text += f" · 兼容模式：国服数据 {cn_time_text(st.cn_version)}"
             reason = f"国服数据 {cn_time_text(st.fallback_from)} 无法解析，改用本机已试算通过的旧数据；新角色或专武可能不可用。"
         return {"state": self.state, "text": text, "reason": reason, "upgrade_notice": self._upgrade_notice(sim), "job": self.job, "missing": self.missing, "auto": self.auto,
-                "blocked": self.blocked(), "waited": round(self.waited), "warm": list(self.warm),
+                "blocked": self.blocked(), "idle": self.state == IDLE, "waited": round(self.waited), "warm": list(self.warm),
                 "checked": bool(self.update), "have": self.update.get("have", ""),
                 "cn": cn_time_text(st.cn_version) if st is not None and st.cn_version else "",
                 "newer": bool(self.update.get("newer")), "latest": self.update.get("latest", "")}

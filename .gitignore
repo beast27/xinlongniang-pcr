@@ -16,3 +16,10 @@ __pycache__/
 *.old
 *.part
 *.log
+
+# 本机开发文档（当前副本位于 runtime/local-development/docs/）
+/docs/HANDOFF.md
+/docs/AGENT-NOTES.md
+/docs/WORKLOG.md
+/docs/history/HANDOFF-2026-12-25.md
+/docs/history/AGENT-NOTES-2026-12-25.md

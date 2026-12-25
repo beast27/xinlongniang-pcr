@@ -68,6 +68,8 @@ def mark_rejoin(ctx: Ctx) -> None:
     if rec is None or not getattr(rec, "recovering", False) or s.rejoin or s.ended or s.stage < DEPARTED:
         return
     s.rejoin, s.pass_unsure = True, True
+    if getattr(getattr(ctx, "opts", None), "fast_mode", False):
+        s.invalidate_fast_inputs()
     for key in ("opening_map", "opening_map_shadow", "opening_quest_shadow"):
         ctx.services.pop(key, None)
     if ctx.judge is not None and hasattr(ctx.judge, "invalidate_boss"):
@@ -83,6 +85,9 @@ def mark_rejoin(ctx: Ctx) -> None:
         s.opening_bosses.clear()
     if s.map_source == "server":
         s.area_map, s.route, s.mid_area, s.map_source = None, None, True, ""
+    sync = getattr(ctx.judge, "sync_route", None)
+    if callable(sync):
+        sync(s, single=ctx.opts.boss3)
     if "shop" in ctx.services:
         from longniang_pcr.maze.shop import interrupt_purchase
         interrupt_purchase(ctx)
@@ -95,6 +100,9 @@ def take_over(ctx: Ctx, seen: Seen, why: str) -> None:
     s = ctx.state
     s.stage, s.took_over, s.pass_unsure, s.mid_area = INSIDE, True, True, True
     s.history_unseen = True
+    if getattr(getattr(ctx, "opts", None), "fast_mode", False):
+        s.invalidate_fast_inputs()
+        s.relics_seen = False
     ctx.services.pop("pass_block", None)
     ctx.log.shot(seen.img, "takeover", png=True)
     ctx.log.say(f"      {why}")
@@ -120,6 +128,7 @@ class Loop:
 
     def _run(self, opening: ExitStack) -> LapResult:
         from longniang_pcr.maze.map import observe_move
+        from longniang_pcr.maze.reward import observe_reward_flow
 
         ctx, r = self.ctx, self.ctx.r
         check_sim = ctx.services.get("check_sim")
@@ -146,6 +155,11 @@ class Loop:
                 r.log.event("halt", why="unexpected", page=seen.page, stage=ctx.state.stage)
                 raise Halt(f"这一步没想到会出现「{seen.res.name}」，停下")
             ctx.came_from, prev = prev, seen.page
+            observe_reward_flow(ctx, seen)
+            if seen.page != "dlg_join":
+                ctx.state.tmp.join_done, ctx.state.tmp.join_tries = False, 0
+            if seen.page != "dlg_items":
+                ctx.state.tmp.items_read = False
             if seen.page in ("result", "dlg_chest_result"):
                 from longniang_pcr.maze.finish import confirm_settlement
                 confirm_settlement(ctx)

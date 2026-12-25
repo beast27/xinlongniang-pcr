@@ -15,6 +15,7 @@ from typing import Any, Callable
 
 import numpy as np
 
+from longniang_pcr.ops.device.device import Device
 from longniang_pcr.ops.human import LATE_MS, Human, TapRecord
 from longniang_pcr.ui.runlog import RunLog
 from longniang_pcr.ops.stop import StopFlag, Stopped
@@ -84,6 +85,7 @@ class Runner:
         self.hands_poll = 0.5
         self._post_tap_watch: tuple[str, float] | None = None
         self.settled: str | None = None              # 流程刚自己等过这个页面稳定（见 observe）：下一次看到它不用再多看一眼
+        self.awaiting_help = False
         self.hand_asks: list[float] = []             # 认不出画面、请你手动点过去的那几次：每次等了多少秒（流程靠它知道“画面被你动过”）
         self.press_held: list[float] = []            # 每一下实际按了多久（毫秒）：运行结束时报「抬手晚了」几次（查点击被当成长按用）
         self.press_pinned = 0                        # 其中按下到抬手整段拿着 GIL 点的几下（ops/pinned.py）
@@ -140,7 +142,10 @@ class Runner:
     # ---- 看 ----
     def look(self) -> Seen:
         img = self._screenshot()
-        self.log.keep(img)
+        if isinstance(self.dev, Device) and self.dev.owns_snapshot(img):
+            self.log.keep(img, owned=True)
+        else:
+            self.log.keep(img)
         return Seen(img, self.book.recognize(img))
 
     def _screenshot(self) -> np.ndarray:
@@ -230,17 +235,18 @@ class Runner:
                     if self.helper is not None and self.helper.try_help(s):      # 只在开发用的电脑上：先让帮手看一眼（见 tools/dev）
                         unknown_since, prev, start = None, None, time.time()
                         continue
-                    files = self.log.dump_recent("unknown")
                     if self.limits.unknown_wait <= 0:
+                        files = self.log.dump_recent("unknown")
                         self.log.event("halt", why="unknown", note=s.res.note, shots=files)
                         raise Halt(f"这个画面我认不出来（{s.res.name}{'，' + s.res.note if s.res.note else ''}），"
                                    f"等了 {unknown_timeout:.0f} 秒还是不认识")
                     ask_since = ask_tick = ask_said = now
+                    self.awaiting_help = True
                     what = f"{s.res.name}{'，' + s.res.note if s.res.note else ''}"
                     self.log.say(f"  ※ 这个画面我认不出来（{what}），已经等了 {unknown_timeout:.0f} 秒。")      # 不用“!”开头：界面把那种行当成“怎么结束的”
                     self.log.say(f"    请你在模拟器里手动点过去——我不碰这个画面，认出下一个画面以后自己接着跑。"
-                                 f"（最多等 {self.limits.unknown_wait / 60:.0f} 分钟；停止键照常能用；这几张截图已经存下来了）")
-                    self.log.event("ask_hand", what="wait", name=s.res.name, note=s.res.note, shots=files)
+                                 f"（最多等 {self.limits.unknown_wait / 60:.0f} 分钟；停止键照常能用；若最终无法继续，将导出最近截图）")
+                    self.log.event("ask_hand", what="wait", name=s.res.name, note=s.res.note)
                     if self.on_ask is not None:
                         try:
                             self.on_ask("有个画面我认不出来，请你在模拟器里手动点过去，我会接着跑。")
@@ -270,6 +276,7 @@ class Runner:
                         self.hand_asks.append(round(waited, 1))
                         self.log.say(f"      认出来了（现在是「{s.res.name}」），等了你 {waited:.0f} 秒，接着跑。")
                         self.log.event("ask_hand", what="resume", page=s.page, waited=round(waited, 1))
+                    self.awaiting_help = False
                     return s
                 prev = s
             if ask_since is not None:                # 等你的时候不算“卡死”（不然会去关游戏重开）
@@ -333,13 +340,14 @@ class Runner:
         return fast
 
     def wait_leave(self, page: str, timeout: float = 8.0, *, fast: bool = False,
-                   opening_navigation: bool = False, on_arrival=None) -> bool:
+                   opening_navigation: bool = False, on_arrival=None, progress=None) -> bool:
         """等认识的、不是过渡帧的新页面；快速档只缩短前一秒的截屏间隔。"""
         started = time.monotonic()
         end = started + timeout
         until = started + POST_TAP_WINDOW if fast else 0.0
         fast_reads, reads = 0, 0
         next_page = None
+        content_changed = False
         dialog_since: float | None = None
         while time.monotonic() < end:
             self._check_limits()
@@ -360,13 +368,17 @@ class Runner:
                 if on_arrival is not None:
                     on_arrival(s)
                 break
+            if progress is not None and progress(s):
+                next_page = s.page
+                content_changed = True
+                break
             interval = self._post_tap_delay(until) if fast else self.limits.poll
             fast_reads += interval < self.limits.poll
             left = end - time.monotonic()
             if left > 0:
                 self.stop.sleep(min(interval, left))
-        if fast:
-            self.log.event("post_tap_confirm", action="page_leave", page=page, next_page=next_page,
+        if fast or progress is not None:
+            self.log.event("post_tap_confirm", action="content_advance" if content_changed else "page_leave", page=page, next_page=next_page,
                            elapsed_ms=round((time.monotonic() - started) * 1000),
                            reads=reads, fast_intervals=fast_reads, confirmed=next_page is not None)
         return next_page is not None
@@ -429,7 +441,7 @@ class Runner:
         spent = max(0.0, time.time() - getattr(seen, "t", time.time()))
         return max(min(want, REACT_FLOOR), want - spent)
 
-    def tap(self, seen: Seen, box: NBox, label: str, think: bool = False, card: bool = False) -> str:
+    def tap(self, seen: Seen, box: NBox, label: str, think: bool = False, card: bool = False, *, same_content=None) -> str:
         """在 seen 这个页面上点 box。返回 "tapped" / "manual"（你选择自己点）/ "changed"（画面已经变了，没点）。
         card：点的是名单里的卡（编队名单、成员栏）：按得更短，按久了游戏会当成长按。"""
         self._check_limits()
@@ -464,6 +476,9 @@ class Runner:
         if again.page != seen.page:
             self.log.say(f"      画面已经变成「{again.res.name}」了，这一下不点，重新看。")
             self.log.event("skip_changed", page=seen.page, now=again.page, label=label)
+            return "changed"
+        if same_content is not None and not same_content(again):
+            self.log.event("skip_changed", page=seen.page, now=again.page, label=label, why="content")
             return "changed"
         self._press(seen, dbox, label, card, shot)
         if not self.step_mode:

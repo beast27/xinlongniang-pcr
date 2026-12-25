@@ -6,20 +6,23 @@
 from __future__ import annotations
 
 import json
+import threading
 from typing import Any
 
 from longniang_pcr import paths, profiles
 
 PROFILE_KEYS = {"maze", "judge", "account", "limits", "human", "detail_output"}
+_PATCH_LOCK = threading.RLock()
 
 DEFAULTS: dict[str, Any] = {
     "stop_key": "F12",                 # 紧急停止键：F1～F12、PAUSE、END、HOME
     "keep_awake": True,                # 运行期间不让电脑自己睡眠
-    "notify": True,                    # 跑完了、停下了，在右下角弹一条通知
+    "notify": True,                    # 等待人工协助的右下角通知（兼容旧设置）
+    "notify_end": None,                # 结束通知：None 兼容已有 notify；界面修改后独立保存布尔值
     "detail_output": False,            # 窗口里写多细：False 只写干了什么；True 连点在哪个坐标都写（log.txt 里永远是全的）
     # 自动跑的时候玩家自己动手点了模拟器：先停手，等停够 quiet 秒再接着来。match = 模拟器窗口的程序名或标题里带的字
     "hands": {"on": True, "quiet": 12, "match": ["mumu", "nemu"]},
-    "logs": {"keep_laps": 3, "lap_mib": 768, "battle_mib": 8, "keep_runs": 200},  # 0 关闭对应限制
+    "logs": {"keep_laps": 3, "lap_mib": 768, "battle_mib": 8, "keep_runs": 200, "full_shots": False},  # 0 关闭对应限制
     # unknown_timeout：认不出的画面先等多少秒；unknown_wait：请玩家手动点过去以后最多再等多少秒（0 = 不等，直接停）
     "limits": {"max_taps": 60, "max_seconds": 600, "unknown_timeout": 20, "wait_timeout": 90, "unknown_wait": 1800},
     "maze": {
@@ -88,16 +91,30 @@ def load(profile: profiles.Profile | None = None) -> dict[str, Any]:
     return _merge(_merge(DEFAULTS, common), {name: value for name, value in local.items() if name in PROFILE_KEYS})
 
 
-def save_patch(patch: dict[str, Any]) -> None:
+def completion_notify(cfg: dict[str, Any]) -> bool:
+    chosen = cfg.get("notify_end")
+    return chosen if isinstance(chosen, bool) else bool(cfg.get("notify", True))
+
+
+def diagnostic_settings(cfg: dict[str, Any]) -> dict[str, bool]:
+    return {"notify_end": completion_notify(cfg), "full_shots": (cfg.get("logs") or {}).get("full_shots") is True}
+
+
+def save_patch(patch: dict[str, Any], root=None, *, strict: bool = False) -> None:
     """把几项设置改掉（界面上换模拟程序的文件夹时用）：只改给的那几项，文件里别的不动。"""
-    f = paths.PROJECT_ROOT / "config" / "settings.json"
-    try:
-        cur = json.loads(f.read_text(encoding="utf-8-sig")) if f.exists() else {}
-    except (OSError, ValueError):
-        cur = {}
-    if not isinstance(cur, dict):
-        cur = {}
-    f.parent.mkdir(parents=True, exist_ok=True)
-    tmp = f.with_name(f.name + ".tmp")
-    tmp.write_text(json.dumps(_merge(cur, patch), ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    tmp.replace(f)
+    with _PATCH_LOCK:
+        f = (paths.PROJECT_ROOT if root is None else root) / "config" / "settings.json"
+        try:
+            cur = json.loads(f.read_text(encoding="utf-8-sig")) if f.exists() else {}
+        except (OSError, ValueError):
+            if strict:
+                raise
+            cur = {}
+        if not isinstance(cur, dict):
+            if strict:
+                raise ValueError("现有 settings.json 不是对象，保留原文件。")
+            cur = {}
+        f.parent.mkdir(parents=True, exist_ok=True)
+        tmp = f.with_name(f.name + ".tmp")
+        tmp.write_text(json.dumps(_merge(cur, patch), ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        tmp.replace(f)

@@ -58,7 +58,8 @@ def on_map(ctx: Ctx, seen: Seen) -> LapResult | None:
     r.log.event("tiles", area=view.area, reachable=[[x.x, x.ly, x.label] for x in rc], total=len(view.tiles))
     if (t.arriving or t.pending_ly is not None) and _await_move(ctx, seen, view):
         return None
-    if view.area and view.area != s.area and rc:
+    area_changed = bool(view.area and view.area != s.area and rc)
+    if area_changed:
         if s.map_source == "server" and s.area_map is not None:
             dest = s.area_map.exits.get((s.col, s.cur_ly))
             ctx.log.event("opening_map_exit", area=s.area, next_area=view.area, target=dest)
@@ -80,6 +81,10 @@ def on_map(ctx: Ctx, seen: Seen) -> LapResult | None:
             key = checkpoint.map_key(view, hud)
             checkpoint.restore(ctx, key)
         _read_hud(ctx, hud)
+        if area_changed:
+            sync = getattr(ctx.judge, "sync_route", None)
+            if callable(sync):
+                sync(s, single=ctx.opts.boss3)
         if key is not None and not (s.took_over and not ctx.services.get("resume_checked")):
             checkpoint.save(ctx, key)
         t.fresh_relics.clear()
@@ -136,9 +141,8 @@ def on_map(ctx: Ctx, seen: Seen) -> LapResult | None:
         return None
     ctx.services["resume_checked"] = True        # 已经接手路线，战斗准备时无需再回地图
     next_kind = _next_kind(ctx, tile)
-    if ctx.opts.experimental_speed:
-        team.pre_route(ctx, next_kind)
-    elif next_kind == "mark":
+    team.pre_route(ctx, next_kind)
+    if not ctx.opts.experimental_speed and next_kind == "mark":
         team.pre_marks(ctx)
     r.log.say(f"      能走的格子有 {len(rc)} 个（{'、'.join(x.row_name + ':' + KIND_NAMES.get(x.label, '？') for x in rc)}）"
               + (f"；按路线走{tile.row_name}边，后面是 {s.route.text()}" if s.route and s.route.path else ""))
@@ -271,6 +275,23 @@ def _read_hud(ctx: Ctx, read: dict[str, int | None]) -> None:
         if v is None or (k != "coins" and new[k] is not None and v < new[k]):
             continue
         new[k] = v
+    if getattr(getattr(ctx, "opts", None), "fast_mode", False):
+        # 已到可走格子的稳定地图；这一轮实际读到的数字替代旧回执差额。
+        # 没认出/比历史更小的数字不当作新核对，也不凭旧 HUD 为人工操作后的输入背书。
+        fresh = {k for k in ("chars", "relics", "coins") if read.get(k) is not None
+                 and (k == "coins" or old[k] is None or read[k] >= old[k])}
+        if "chars" in fresh:
+            s.fast_pending_chars = 0
+        if "relics" in fresh:
+            s.fast_pending_relics = 0
+        if fresh == {"chars", "relics", "coins"}:
+            s.fast_hud_hands = team._hands(ctx)
+            if new == old:
+                s.check_counts()
+        else:
+            # 地图已经走完这一格，但本次必要字段未认全或读到失效值。
+            # 原判断仍可使用保留的旧数字；它不再是当前局面的快速达标证明。
+            s.fast_hud_hands = -1
     if new == old:
         return
     s.hud.chars, s.hud.relics, s.hud.chests, s.hud.coins = new["chars"], new["relics"], new["chests"], new["coins"]
@@ -331,7 +352,7 @@ def on_monster(ctx: Ctx, seen: Seen) -> None:
             ctx.log.say(f"      这一局的{which}：{got['name']}。")
         else:
             ctx.log.shot(seen.img, "boss_unknown", png=True)
-            ctx.log.say(f"      这一局的{which}没认出来（读到的字：{got.get('text') or '没读出来'}），画面已存下来。")
+            ctx.log.say(f"      这一局的{which}没认出来（读到的字：{got.get('text') or '没读出来'}），画面已记录到截图日志缓存。")
         ctx.log.event("scout", which=t.scout_step, name=got["name"], text=got.get("text", ""))
         t.scout_wait, t.scout_miss = False, 0
         t.scout_step += 1
@@ -391,6 +412,7 @@ def _route_lost(ctx: Ctx, why: str) -> None:
     if s.resurveys < 1:
         s.resurveys += 1
         s.area_map, s.mid_area, s.route = None, bool(s.col or s.mid_area), None
+        team.pre_route(ctx)
         ctx.log.say(f"      区域 {s.area}：{why}。从人物当前位置重新看全图。")
         ctx.log.event("route_lost", area=s.area, col=s.col, then="resurvey", why=why)
         ctx.keep_going()
@@ -402,6 +424,7 @@ def _go_blind(ctx: Ctx, why: str) -> None:
     s = ctx.state
     s.area_map, s.mid_area, s.route, s.blind = AreaMap(area=s.area), False, None, True
     s.map_source = _map_stats(ctx)["source"] = "visible"
+    team.pre_route(ctx)
     ctx.log.say(f"      区域 {s.area} 全图规划不可用（{why}），本区域按眼前可达格的分值继续，下一区域恢复全图规划。")
     ctx.log.event("survey_failed", area=s.area, col=s.col, why=why)
 
@@ -434,6 +457,7 @@ def _map_fallback(ctx: Ctx, why: str) -> None:
     ctx.services.pop("opening_map_shadow", None)
     ctx.services.pop("opening_map_dynamic", None)
     s.area_map, s.route, s.map_source = None, None, ""
+    team.pre_route(ctx)
 
 
 def _snapshot_reason(ctx: Ctx, snapshot: dict | None) -> str:
@@ -660,6 +684,7 @@ def _check_position(ctx: Ctx, seen: Seen, view) -> bool:
         s.area_moves.extend(skipped)
         s.moves.extend(skipped)
     s.col, s.cur_ly, s.route = got.col, got.ly, None
+    team.pre_route(ctx)
     t.position_doubt = None
     ctx.log.say(f"      核对两帧地图后，修正人物位置：区域 {s.area} 第 {old} 列 → 第 {s.col} 列。")
     ctx.log.event("position_fix", area=s.area, was=old, now=s.col, ly=s.cur_ly, hits=got.hits, misses=got.misses, moves=len(s.moves))
@@ -875,6 +900,9 @@ def _commit_move(ctx: Ctx, kind: str) -> None:
     if s.area_map is not None and ly is not None:
         s.area_map.set_tile(s.col, ly, kind if kind != "unknown" else None, True)
     ctx.log.event("move_committed", area=s.area, col=s.col, tile=kind, ly=ly)
+    sync = getattr(ctx.judge, "sync_route", None)
+    if callable(sync):
+        sync(s, single=ctx.opts.boss3)
 
 
 def observe_move(ctx: Ctx, seen: Seen) -> None:
@@ -921,9 +949,8 @@ def on_move(ctx: Ctx, seen: Seen) -> LapResult | None:
         if not ctx.opts.spend:
             ctx.keep_going()
             return None  # 同样不使用询问前的移动确认截图。
-    if ctx.opts.experimental_speed:
-        team.pre_route(ctx, kind)
-    elif kind == "mark":                         # 地图上没认准、到了确认框才知道是印记格
+    team.pre_route(ctx, kind)
+    if not ctx.opts.experimental_speed and kind == "mark":                         # 地图上没认准、到了确认框才知道是印记格
         team.pre_marks(ctx)
     result = ctx.r.tap(seen, BOX["move.ok"], f"确认（移动到{MOVE_NAMES[kind]}）")
     if result == "changed":

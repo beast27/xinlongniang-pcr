@@ -72,18 +72,19 @@ class Situation:
     coins: int
     difficulty: int
     borrowed: tuple[int, ...] = ()                  # 名单上只有借来的那一张的角色（按 NPC 版的练度算）
+    fast_trusted: bool = field(default=True,repr=False)  # 只有快速模式用；关闭时保留原有局面与随机种子表示
 
     @classmethod
     def of(cls, roster: Iterable[int], relics: Iterable[int], coins: int, difficulty: int,
-           borrowed: Iterable[int] = ()) -> "Situation":
+           borrowed: Iterable[int] = (), *, fast_trusted: bool = True) -> "Situation":
         return cls(tuple(sorted(set(int(u) for u in roster))), tuple(sorted(int(r) for r in relics)), int(coins), int(difficulty),
-                   tuple(sorted(set(int(u) for u in borrowed))))
+                   tuple(sorted(set(int(u) for u in borrowed))), bool(fast_trusted))
 
     def plus_units(self, units: Iterable[int]) -> "Situation":
-        return Situation.of(set(self.roster) | set(units), self.relics, self.coins, self.difficulty, self.borrowed)
+        return Situation.of(set(self.roster) | set(units), self.relics, self.coins, self.difficulty, self.borrowed, fast_trusted=self.fast_trusted)
 
     def plus_relic(self, relic: int) -> "Situation":
-        return Situation.of(self.roster, self.relics + (int(relic),), self.coins, self.difficulty, self.borrowed)
+        return Situation.of(self.roster, self.relics + (int(relic),), self.coins, self.difficulty, self.borrowed, fast_trusted=self.fast_trusted)
 
     def battle(self, quest: int, team: Team, seed: int, owned: tuple[int, ...] | None = None) -> Battle:
         return Battle(int(quest), self.difficulty, tuple(team), self.roster if owned is None else owned, self.relics, self.coins, int(seed),

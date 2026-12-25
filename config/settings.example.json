@@ -2,6 +2,7 @@
   "stop_key": "F12",
   "keep_awake": true,
   "notify": true,
+  "notify_end": null,
   "detail_output": false,
   "hands": {
     "on": true,
@@ -15,7 +16,8 @@
     "keep_laps": 3,
     "lap_mib": 768,
     "battle_mib": 8,
-    "keep_runs": 200
+    "keep_runs": 200,
+    "full_shots": false
   },
   "limits": {
     "max_taps": 60,

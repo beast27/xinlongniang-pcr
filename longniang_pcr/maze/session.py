@@ -129,6 +129,7 @@ class Session:
         self.trips += 1
         if self.trips > 1:
             self.log.new_lap()
+            self.r.last_action_shot = None  # 上一局的截图引用不能进入这一局
             self._reset_limits()
         state = RunState(lap=self.trips, guild=guild)
         self.out.stop_phase = stop_phase(state)
@@ -139,7 +140,23 @@ class Session:
         bg_steps = dict(getattr(self.judge, "background_steps", {}))
         if hasattr(self.log, "begin_timing"):
             self.log.begin_timing()
+        meter = None
+        process_resources = {}
         try:
+            from longniang_pcr.sim.process_meter import LapProcessMeter
+            from longniang_pcr.sim.simulator import Simulator
+            sim = getattr(self.judge, "sim", None)
+            if isinstance(sim, Simulator):
+                try:
+                    meter = LapProcessMeter(sim, lambda: (getattr(self.log, "timing", None) or {}).get("phase"))
+                    meter.start()
+                except Exception:  # 性能采样失败不影响游戏
+                    meter = None
+            begin = getattr(self.judge, "begin_lap", None)
+            if callable(begin):
+                begin()
+            if getattr(self.judge, "fast_mode", False):
+                self.judge.fast_hand_count = lambda: team._hands(ctx)
             self._prepare_opening(ctx)
             if opts.brush_before and not opts.resume and hasattr(self.log, "game_phase"):
                 self.log.game_phase("entry", "")
@@ -158,12 +175,21 @@ class Session:
         finally:
             if self.judge is not None:
                 self.judge.stop_precompute()     # 这一局结束了：没算完的预算作废
+                if getattr(self.judge, "fast_mode", False):
+                    self.judge.fast_hand_count = None
+            if meter is not None:
+                try:
+                    process_resources = meter.finish()
+                except Exception:
+                    process_resources = {"error": "资源采样汇总失败"}
             if hasattr(self.log, "end_timing"):
                 self.log.end_timing(game_id=state.game_id, guild=state.guild, cleared=state.cleared,
                                     actual_score=state.actual_score, threshold=opts.settle,
                                     background_cpu_s=getattr(self.judge, "background_cpu", 0.0) - bg_cpu,
                                     background_steps={k: n - bg_steps.get(k, 0)
-                                                      for k, n in getattr(self.judge, "background_steps", {}).items()})
+                                                      for k, n in getattr(self.judge, "background_steps", {}).items()},
+                                    resource_work=(self.judge.resource_summary() if callable(getattr(self.judge, "resource_summary", None))
+                                       else {}), process_resources=process_resources)
             if state.game_started and (opts.brush_before or ctx.services.get("opening_map_areas")):
                 quests = ctx.services.get("opening_shadow_counts", {})
                 self.log.event("opening_map_summary", game_id=state.game_id,
@@ -272,6 +298,8 @@ class Session:
             resume = False
             s = res.state or {}
             if not res.ok:
+                if hasattr(self.log, "dump_recent"):
+                    self.log.dump_recent("ticket_mismatch")
                 out.code, out.ending = 1, "停下了：门票对不上" + (f"（{res.pass_note}）" if res.pass_note else "")
                 return out
             if s.get("settled") == "soak":
@@ -291,10 +319,14 @@ class Session:
                 continue
             self.log.say(f"  这一趟撤退了：{res.why or '没写原因'}。")
             if not res.restart:
+                if hasattr(self.log, "dump_recent"):
+                    self.log.dump_recent("soak_failed")
                 out.ending = f"连跑测试停下了：{res.why or '撤退了'}"
                 return out
             restarts += 1
             if restarts > cap:
+                if hasattr(self.log, "dump_recent"):
+                    self.log.dump_recent("soak_retry_limit")
                 out.ending = f"连跑测试：「{guild}」重开了 {cap} 次还没走到最终首领跟前，停下了"
                 return out
         out.ending = f"连跑测试完成：十个公会都走到过最终首领跟前，最后连着 {streak} 次没出问题"
@@ -325,10 +357,14 @@ class Session:
                 self.no_answer = self.no_answer + 1 if s.get("no_answer") else 0
                 if self.no_answer >= NO_ANSWER_LIMIT:
                     self.log.say(f"  ! 连续 {self.no_answer} 局判断模块都拿不出能上场的队，先停下：看一下模拟程序是否正常、账号数据是否需要更新。")
+                    if hasattr(self.log, "dump_recent"):
+                        self.log.dump_recent("no_answer_limit")
                     out.ending = f"连续 {self.no_answer} 局判断模块没有给出能上场的队，停下了"
                     return out
                 if not res.ok:
                     self.log.say("  ! 回到迷宫首页以后门票（通行证）对不上" + (f"：{res.pass_note}" if res.pass_note else "") + "。请看一眼游戏里的门票数量。")
+                    if hasattr(self.log, "dump_recent"):
+                        self.log.dump_recent("ticket_mismatch")
                     out.code, out.ending = 1, "停下了：门票对不上"
                     return out
                 if res.cleared:
@@ -361,11 +397,15 @@ class Session:
                     continue
                 self.log.say(f"  这一趟撤退了：{res.why or '没写原因'}" + (f"；门票：{res.pass_note}" if res.pass_note else "") + "。")
                 if not res.restart:
+                    if hasattr(self.log, "dump_recent"):
+                        self.log.dump_recent("retreat_failed")
                     out.ending = f"撤退了（{res.why or '没写原因'}），停下了"
                     return out
                 restarts += 1
                 if restarts > max_restarts:
                     self.log.say(f"  已经重开 {max_restarts} 次，到上限了，先停在这里。")
+                    if hasattr(self.log, "dump_recent"):
+                        self.log.dump_recent("retry_limit")
                     out.ending = f"重开了 {max_restarts} 次还没打成，停下了"
                     return out
         out.ending = (f"{total} 局都打完了" if total > 1 else "打完了，已经结算") if out.cleared else out.ending

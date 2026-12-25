@@ -51,6 +51,7 @@ class Fight:
     score_tile: bool = False                     # 普通/极难战斗格，活动中的战斗不计入结算分
     plan_roster: tuple[int, ...] | None = None
     plan_borrowed: tuple[int, ...] | None = None
+    fast_plan: bool = False  # 这次计划是在已核实输入下按快速模式产生的
     verified_hint_key: tuple[int, int, tuple[int, ...]] | None = None  # 关卡 / 尝试序号 / 单队，避免拿旧模拟提醒
 
 
@@ -70,7 +71,6 @@ class Scratch:
     join_tries: int = 0                          # 「角色加入」上名字还没显示全，等了几次
     join_done: bool = False                      # 这一个「角色加入」已经记过了
     choice_tries: int = 0                        # 三选一页面上的字还没显示全，等了几次
-    stuck_pick: tuple[str, str, int] | None = None   # 三选一点了「选择」页面一直没走：(哪种题, 候选, 选的第几个)，再见到照它再点
     settle_tries: int = 0                        # 等三张卡片对齐的次数
     position_doubt: tuple[int, int | None] | None = None
     mark_wait_until: float = 0.0
@@ -114,6 +114,11 @@ class RunState:
     hud: Hud = field(default_factory=Hud)
     synced: bool = True                          # 两张清单和地图上的数对得上
     relics_seen: bool = False                    # 这一局的遗物清单照「现在的状况」核对过（接手的一局一定要核对过才许问判断模块）
+    # 快速模式：本局真实回执可领先于下一次稳定地图 HUD。只对确实记账的新条目累计差额，
+    # 不能把任意名单长度差或上次 synced=True 当成这次输入已核实。
+    fast_pending_chars: int = 0
+    fast_pending_relics: int = 0
+    fast_hud_hands: int = 0                      # 最近一次完整 HUD 核对时的人工接手次数
     # ---- 地图和路线 ----
     area_map: AreaMap | None = None
     map_source: str = ""
@@ -168,10 +173,17 @@ class RunState:
         elif unit in self.borrowed:
             self.roster_hands = -1                            # 新加入的同名角色可能是自有版本
         if unit not in self.roster:
+            if (self.synced and self.roster_hands >= 0 and not self.unknown_joins
+                    and self.hud.chars is not None
+                    and self.hud.chars + self.fast_pending_chars == len(self.roster)):
+                self.fast_pending_chars += 1
             self.roster.append(unit)
 
     def gain_relic(self, relic: Any) -> None:
         """得到一件遗物：编号，或者名字没读出来时的 {"系列": …, "标记": …}。"""
+        if (self.synced and self.hud.relics is not None
+                and self.hud.relics + self.fast_pending_relics == len(self.relics)):
+            self.fast_pending_relics += 1
         self.relics.append(relic)
         if isinstance(relic, dict):
             self.tmp.fresh_relics.append(relic)
@@ -186,8 +198,23 @@ class RunState:
                 self.tmp.fresh_relics.remove(d)
                 self.relics[next(i for i, r in enumerate(self.relics) if r is d)] = relic
                 return True
-        self.relics.append(relic)
+        self.gain_relic(relic)
         return True
+
+    def fast_inputs_trusted(self, hands: int) -> bool:
+        """仅确认过的当前输入可在普通/极难停止搜索。领取差额只在下一次对应 HUD 读数前有效。"""
+        return (not self.rejoin and self.synced and self.roster_hands >= 0
+                and self.roster_hands == hands == self.fast_hud_hands
+                and bool(self.roster) and not self.unknown_joins
+                and len(set(self.roster)) == len(self.roster) and set(self.borrowed) <= set(self.roster)
+                and self.hud.chars is not None and self.hud.chars + self.fast_pending_chars == len(self.roster)
+                and self.hud.relics is not None and self.hud.relics + self.fast_pending_relics == len(self.relics)
+                and self.hud.coins is not None and all(isinstance(r, int) for r in self.relics)
+                and (not self.took_over or self.relics_seen))
+
+    def invalidate_fast_inputs(self) -> None:
+        self.roster_hands = self.fast_hud_hands = -1
+        self.fast_pending_chars = self.fast_pending_relics = 0
 
     def relics_trusted(self) -> bool:
         """遗物清单能不能拿去问判断模块：每一件都有编号、件数和地图上的数一样；接手的一局还得照「现在的状况」核对过。"""
