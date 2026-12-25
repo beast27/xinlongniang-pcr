@@ -42,7 +42,7 @@ RECRUIT_CARD = (271, 322, 370, 1.26)     # 第 0 张大头像的中心 x、y，�
 RECRUIT_NAME = (112, 440, 318, 72)       # 第 0 张下面那两行名字的范围（每张再加 370×i）
 JOIN_ROW = (383, 263, 94, 0.48)          # 「角色加入」：第 0 行小头像的中心 x、y，行距，放大倍数
 JOIN_NAME = (418, 244, 500, 38)          # 第 0 行名字的范围（每行再加 94×行号）
-JOIN_ROWS = 3
+JOIN_VIEWPORT = (214, 525)                # 实机列表边界；第四行可能只露出顶边，须向下翻。
 MARK_ATTR = (308, 356, 370, 1.55)
 RELIC_BADGE = (192, 329, 370)
 RELIC_STARS = (192, 222, 108, 32)        # 星星那一条：x、y、宽、高（每个选项再加 370×i）
@@ -371,15 +371,35 @@ def join_rows(img: np.ndarray) -> list[dict]:
     """
     norm = to_norm(img)
     gray = cv2.cvtColor(norm, cv2.COLOR_BGR2GRAY)
-    cx, cy0, dy, sc = JOIN_ROW
+    cx, cy0, _, sc = JOIN_ROW
     nx, ny, nw, nh = JOIN_NAME
+    top, bottom = JOIN_VIEWPORT
+    # 用卡片右侧空白区的上下边线定位，不猜滚动后的第一个角色在什么 y。
+    dark = gray[top:bottom, 730:870].mean(axis=1) < 226
+    band = np.flatnonzero(np.diff(np.r_[False, dark, False]))
+    edges = [(int(l) + int(r) - 1) // 2 + top for l, r in zip(band[::2], band[1::2]) if r-l <= 7]
     out = []
-    for r in range(JOIN_ROWS):
-        cy = cy0 + dy * r
-        if float(gray[cy - 24:cy + 24, cx - 24:cx + 24].std()) < 14.0:        # 这一行没有头像
+    for a, b in zip(edges, edges[1:]):
+        if not 80 <= b - a <= 89:
             continue
-        out.append({"row": r, "fp": fingerprint(norm, cx, cy, sc), "name_box": (nx, ny + dy * r, nw, nh)})
+        cy = (a + b + 1) // 2
+        if gray[cy - 24:cy + 24, cx - 24:cx + 24].std() < 14:
+            continue
+        fp = fingerprint(norm, cx, cy, sc)
+        if fp is not None:
+            out.append({"row": len(out), "fp": fp, "name_box": (nx, cy + ny - cy0, nw, nh)})
     return out
+
+
+def join_scroll_bounds(img: np.ndarray) -> tuple[bool, bool]:
+    """蓝色滑块两端的灰轨道：(可向下翻，可回顶)。无滚动条时都为假。"""
+    col = to_norm(img)[226:513, 937:941].mean(axis=1)
+    blue = np.flatnonzero((col[:, 0] - col[:, 2] > 54) & (col[:, 0] > 158))
+    if len(blue) < 18:
+        return False, False
+    def track(part):
+        return int(((part[:, 0] < 213) & (part[:, 0] > 112) & (part[:, 2] < 190)).sum()) >= 6
+    return track(col[int(blue[-1])+3:]), track(col[:max(0,int(blue[0])-2)])
 
 
 def mark_attrs(book: PageBook, img: np.ndarray) -> list[str | None]:

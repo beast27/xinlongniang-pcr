@@ -89,6 +89,7 @@ class GuiPreferenceTest(unittest.TestCase):
         def mode(launcher):
             spec=next(v for v in launcher.menu()["maze"]["specs"] if v["key"]=="fast_mode")
             self.assertIn("分数",spec["note"])
+            self.assertEqual(spec["label"], "高效模式")
             return spec["value"]
         self.assertFalse(mode(self.launcher))
         self.assertTrue(self.api("prefs",self.snap(1,fast_mode=True))["ok"])

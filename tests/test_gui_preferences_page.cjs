@@ -25,6 +25,7 @@ async function main(){
     },
   });
   vm.runInContext(app.slice(0, boot), context);
+  assert.equal(vm.runInContext("displayLog('快速模式（达标队） 按期望分数购买（V1.05）')",context), '高效模式（达标队） 按预期得分购买');
   vm.runInContext("spec = () => ({lo: 1, hi: 100, choices: []}); drawOpeningStatus = () => {}; menu = {opening: {ready: true, bosses: {}, settings: {opening_replace: false}}}; drawOpening();", context);
   assert.match(elements['opening-controls'].innerHTML, /id="opening_replace" type="checkbox"\s*>/);
   vm.runInContext("menu.opening.settings.opening_replace = true; drawOpening();", context);

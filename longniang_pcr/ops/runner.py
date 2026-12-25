@@ -340,8 +340,8 @@ class Runner:
         return fast
 
     def wait_leave(self, page: str, timeout: float = 8.0, *, fast: bool = False,
-                   opening_navigation: bool = False, on_arrival=None, progress=None) -> bool:
-        """等认识的、不是过渡帧的新页面；快速档只缩短前一秒的截屏间隔。"""
+                   opening_navigation: bool = False, on_arrival=None, progress=None, arrival_ok=None) -> bool:
+        """等认识的、不是过渡帧的新页面；可要求新页面还满足调用者的内容条件。"""
         started = time.monotonic()
         end = started + timeout
         until = started + POST_TAP_WINDOW if fast else 0.0
@@ -363,7 +363,8 @@ class Runner:
                     return True                 # 已交还恢复流程，不再补抬手；不是确认已进迷宫
             else:
                 dialog_since = None
-            if s.page != page and s.res.known and not s.res.wait:
+            if (s.page != page and s.res.known and not s.res.wait
+                    and (arrival_ok is None or arrival_ok(s))):
                 next_page = s.page
                 if on_arrival is not None:
                     on_arrival(s)
@@ -385,7 +386,7 @@ class Runner:
 
     # ---- 点 ----
     def swipe(self, seen: Seen, start: tuple[float, float], end: tuple[float, float], label: str,
-              duration: float | None = None, on_tick: Any = None, hold_end: float | None = None) -> str:
+              duration: float | None = None, on_tick: Any = None, hold_end: float | None = None, *, same_content=None) -> str:
         """在 seen 这个页面上从 start 拖到 end（1280×720 坐标）。返回值和 tap 一样。"""
         self._check_limits()
         self.step_no += 1
@@ -419,6 +420,9 @@ class Runner:
         if again.page != seen.page:
             self.log.say(f"      画面已经变成「{again.res.name}」了，这一下不拖，重新看。")
             self.log.event("skip_changed", page=seen.page, now=again.page, label=label)
+            return "changed"
+        if same_content is not None and not same_content(again):
+            self.log.event("skip_changed", page=seen.page, now=again.page, label=label, why="content")
             return "changed"
         t0 = time.time()
         self._own_touch(True)

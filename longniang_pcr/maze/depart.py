@@ -9,7 +9,7 @@ import time
 
 import numpy as np
 
-from longniang_pcr.maze import checkpoint, events
+from longniang_pcr.maze import checkpoint, events, joinreceipt
 from longniang_pcr.ops import rules
 from longniang_pcr.ops.layout import BOX
 from longniang_pcr.ops.runner import Halt, Seen
@@ -270,6 +270,18 @@ def on_join_splash(ctx: Ctx, seen: Seen) -> None:
 def on_join(ctx: Ctx, seen: Seen) -> None:
     """「角色加入」：每一行是谁，当场记进名单；然后点对话框外面关掉。"""
     s, t = ctx.state, ctx.state.tmp
+    read_view = getattr(ctx.eyes, "join_view", None)
+    receipt = view = None
+    if read_view is not None:
+        receipt = ctx.services.get("join_receipt")
+        if receipt is None:
+            receipt = ctx.services["join_receipt"] = joinreceipt.Receipt(read_view)
+        view = receipt.stable(ctx, seen)
+        if view is None:
+            return
+        if t.join_done and not joinreceipt.same_view(receipt.handled, view):
+            # 同一个标题，实际已经换成下一份名单。不能拿上一框的「已记账」继续关。
+            t.join_done, t.join_tries = False, 0
     if not t.join_done:
         rows = ctx.eyes.joined(seen.img)
         if (not rows or any(row.unit is None for row in rows)) and t.join_tries < 2:   # 对话框还在弹出来，字没显示全
@@ -277,6 +289,10 @@ def on_join(ctx: Ctx, seen: Seen) -> None:
             ctx.r.pause(0.4)
             ctx.keep_going()
             return
+        if receipt is not None:
+            rows = receipt.collect(ctx, seen, view, rows)
+            if rows is None:
+                return
         batch = ctx.services.get("recruit_commits", [])
         known_rows = [row.unit for row in rows if row.unit is not None]
         chosen = {unit for unit, _added in batch if unit is not None}
@@ -310,7 +326,7 @@ def on_join(ctx: Ctx, seen: Seen) -> None:
             borrowed = bool(borrowed_of(unit)) if borrowed_of is not None else False
             s.join(unit, borrowed=borrowed)
         unknown = len(rows) - len(known_rows)
-        partial_receipt = bool(batch) and len(rows) < len(batch)
+        partial_receipt = bool(batch) and len(rows) < len(batch) or bool(receipt and receipt.partial)
         if partial_receipt:
             # 可能只看见最后一行，确认过的领取仍真实存在。部分未知行不是额外的人。
             unknown = 0
@@ -332,6 +348,11 @@ def on_join(ctx: Ctx, seen: Seen) -> None:
         ctx.services.pop("recruit_commits", None)
         ctx.services.pop("join_recheck", None)
         t.join_done = True
+        if receipt is not None:
+            receipt.committed(view)
+        if unknown or not rows:
+            s.roster_hands = -1
+            s.synced = False
         got = [row.unit for row in rows if row.unit is not None]
         if got:
             ctx.log.say(f"      加入的角色：{names(ctx, got)}。")
@@ -344,8 +365,15 @@ def on_join(ctx: Ctx, seen: Seen) -> None:
                       confirmed_picks=[unit for unit, _added in batch], unresolved=unknown, partial_receipt=partial_receipt)
         if ctx.judge is not None:
             ctx.judge.precompute(s, single=ctx.opts.boss3)
-    if took(tap_key(ctx, seen, "dialog.outside", f"点对话框外面关掉「{seen.res.name}」")):
-        t.join_done, t.join_tries = False, 0
+    if receipt is None:
+        return  # 只有名单、没有可核验的当前画面时，可以记账但不代点。
+    progress = receipt.changed(view)
+    result = tap_key(ctx, seen, "dialog.outside", f"点对话框外面关掉「{seen.res.name}」",
+                     same_content=receipt.current(view), progress=progress)
+    if took(result) and progress.confirmed is not None:
+        ctx.log.event("join_receipt_changed", previous_rows=len(view[0]), next_rows=len(progress.confirmed[0]))
+        ctx.keep_going()
+    # 即使反馈 tapped，也保留已入账的签名；换框须由下一张稳定画面证明。
 
 
 def on_items(ctx: Ctx, seen: Seen) -> None:

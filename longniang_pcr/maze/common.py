@@ -42,7 +42,8 @@ class StableContent:
 def tap_wait(ctx: Ctx, seen: Seen, box: NBox, label: str, think: bool = False, timeout: float = 6.0, release: bool = True, *, fast: bool = False, opening_navigation: bool = False,
              on_arrival: Callable[[Seen], None] | None = None,
              progress: Callable[[Seen], bool] | None = None,
-             same_content: Callable[[Seen], bool] | None = None) -> str:
+             same_content: Callable[[Seen], bool] | None = None,
+             arrival_ok: Callable[[Seen], bool] | None = None) -> str:
     """点一下，然后等页面消失，或调用方提供的同类别稳定进度（点击生效的标志）。画面已经变了没点成返回 "changed"。
     等够了页面还在：多半是抬手没送进游戏、游戏还当按着。补发一次抬手（还按着就松开、等于点完；没按着什么也不做），再等一会儿；
     还是没走返回 "stuck"——调用的地方别当点成了记账。release=False：点了本来就还是这一页（比如换页签），不补。"""
@@ -57,6 +58,8 @@ def tap_wait(ctx: Ctx, seen: Seen, box: NBox, label: str, think: bool = False, t
         flags["on_arrival"] = on_arrival
     if progress is not None:
         flags["progress"] = progress
+    if arrival_ok is not None:
+        flags["arrival_ok"] = arrival_ok
 
     def wait(seconds):
         return ctx.r.wait_leave(seen.page, seconds, **flags)

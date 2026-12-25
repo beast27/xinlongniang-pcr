@@ -21,7 +21,7 @@ from longniang_pcr.ops.layout import BOX
 from longniang_pcr.ops.runner import Halt, Seen
 from longniang_pcr.maze.state import INSIDE, Fight
 from longniang_pcr.ops.vision.battle import LIMIT
-from longniang_pcr.maze import openingmap, team
+from longniang_pcr.maze import openingmap, team, extreme_id
 from longniang_pcr.maze.common import halt, names, tap_key, tap_wait
 from longniang_pcr.maze.loop import Ctx, Page
 
@@ -43,7 +43,7 @@ HP_DROP = 0.25              # 两次读数之间掉了总血量的这么多以�
 HP_UP = 0.02
 HP_NEAR = 0.10              # 「差不多」= 相差不到总血量的这么多
 ENEMY_TRIES = 2
-WIN_WAITS = 3
+WIN_BUTTON_TIMEOUT = 15.0   # 只限制等待上限；看到按钮即返回，不给点击额外加延迟。
 
 
 # ---------------------------------------------------------------- 战斗准备
@@ -114,13 +114,19 @@ def _read_enemy(ctx: Ctx, seen: Seen, f: Fight) -> bool:
         return False
     f.enemy_read = True
     name = got.get("name")
+    may_act = True
+    if f.kind == "extreme" and got.get("bar") is False:
+        # 认出重复出现的装置不等于确认关卡，即使旧别名表只选到一个主敌。
+        visual, feature, may_act = extreme_id.identify(ctx, seen, s.area, name)
+        name = feature or name
+    else:
+        visual = ctx.judge.quest_of(f.kind, s.area, name) if name and f.kind != "normal" else None
     shadow = ctx.services.pop("opening_quest_shadow", None)
     if shadow is not None and shadow[0] is f:
         from longniang_pcr.maze.openingmap import quest_for
         judge = ctx.judge
         quest = (quest_for(judge.gd, shadow[1], f.kind, s.area, judge.difficulty)
                  if shadow[1] and getattr(judge, "gd", None) is not None else None)
-        visual = judge.quest_of(f.kind, s.area, name) if quest and name and f.kind != "normal" else None
         ctx.log.event("opening_quest_shadow", area=s.area, col=s.col, battle=f.kind, game_quest=shadow[1],
                       simulator_quest=quest, visual_quest=visual, match=quest == visual if quest and visual else None)
         counts = ctx.services.setdefault("opening_shadow_counts", {}).setdefault(
@@ -134,7 +140,6 @@ def _read_enemy(ctx: Ctx, seen: Seen, f: Fight) -> bool:
         ctx.log.event("enemy", battle=f.kind, name=name, quest=None)
         return True
     snapshot = s.opening_bosses.get(s.area) if f.kind == "boss" else None
-    visual = ctx.judge.quest_of(f.kind, s.area, name) if name else None
     if snapshot:
         revision, _ = ctx.services.get("opening_boss_handoff", (None, None))
         account_ok = openingmap.current_account(revision)
@@ -170,7 +175,7 @@ def _read_enemy(ctx: Ctx, seen: Seen, f: Fight) -> bool:
         ctx.log.say(f"      这一场（{BATTLE_CN[f.kind]}）认不出是哪个敌人（{read}）：问这一层的通用队。画面已记录到截图日志缓存。")
     ctx.log.event("enemy", battle=f.kind, name=name, quest=f.quest, how=got.get("how"), text=got.get("text"), bar=got.get("bar"),
                   source="snapshot" if snapshot else "visual")
-    return True
+    return may_act
 
 
 # ---------------------------------------------------------------- 战斗中
@@ -467,16 +472,25 @@ def _record(ctx: Ctx, f: Fight, won: bool, real: float | None, game: int | None)
 
 # ---------------------------------------------------------------- 打赢了
 def on_win(ctx: Ctx, seen: Seen) -> None:
-    """WIN!：「下一步」要过一会儿才出来，等几轮再点。"""
-    t = ctx.state.tmp
+    """WIN 证明胜利，不证明能点。右下角按钮在点击前的最新一眼也要存在。"""
     _late_result(ctx, True)
-    if seen.page == "win" and t.win_wait < WIN_WAITS:
-        t.win_wait += 1
-        ctx.keep_going()
-        ctx.r.pause(0.6)
-        return
-    if tap_key(ctx, seen, "win.next", "下一步") != "changed":
-        t.win_wait = 0
+    if seen.page == "win":
+        if not ctx.r.wait_leave("win", WIN_BUTTON_TIMEOUT):
+            latest = ctx.r.look()
+            if latest.page != "win":
+                return
+            halt(ctx, latest, "win_next_missing", "已看到胜利，但一直没有确认到右下角「下一步」。没有尝试盲点。")
+        return            # 下一眼重新分派，可能已经被玩家点到了另一张结算页。
+
+    # 两种真正的「下一步」有不同位置。即使仍叫 win_next，版式变了也要重新分派。
+    for anchor, key in (("win_next_btn", "win.next"), ("win_next_boss_btn", "win.next_boss")):
+        def ready(frame):
+            return (frame.page == "win_next" and not frame.res.wait and not frame.res.busy
+                    and anchor in frame.res.hits)
+
+        if ready(seen):
+            tap_key(ctx, seen, key, "下一步", same_content=ready)
+            return
 
 
 def _late_result(ctx: Ctx, won: bool, waived: bool = False) -> None:

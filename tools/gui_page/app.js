@@ -61,7 +61,7 @@ function perfNote(){
   if (custom && meta){
     custom.disabled = lv !== '自定义';
     if (lv === '自定义'){
-      el.textContent = '可用范围 1–' + meta.hi + ' 个逻辑处理器。不是固定 worker 数，Windows 自行调度。自定义档未实测等效耗时。';
+      el.textContent = '可用：1–' + meta.hi + ' 个逻辑处理器。线程由 Windows 调度；暂无等效耗时。';
       return;
     }
   }
@@ -76,7 +76,7 @@ function drawQueue(){
     '<div class="qrow"><span>' + (i + 1) + '.</span><select onchange="queueSet(' + i + ',0,this.value)">' + opts(g) + '</select>' +
     '<span>打</span><input type="number" min="1" max="50" value="' + n + '" oninput="queueSet(' + i + ',1,this.value,false)" onchange="queueSet(' + i + ',1,this.value)"><span>局</span>' +
     '<button title="去掉这一行" onclick="queueDrop(' + i + ')"' + (queue.length < 2 ? ' disabled' : '') + '>×</button></div>').join('') +
-    '<button class="qadd" onclick="queueAdd()">＋ 再排一个公会</button><span class="qsum">一共 ' + queue.reduce((a, r) => a + r[1], 0) + ' 局</span>';
+    '<button class="qadd" onclick="queueAdd()">＋ 添加公会</button><span class="qsum">共 ' + queue.reduce((a, r) => a + r[1], 0) + ' 局</span>';
 }
 function queueSet(i, col, v, redraw = true){
   if (col && !redraw && (v === '' || !Number.isFinite(Number(v)))) return;
@@ -213,13 +213,13 @@ function drawOpening(){
       <p id="opening-account-status" class="note" role="status"></p>
     </div>
     <div class="training-grid">${pick('opening_area2')}${pick('opening_area35')}
-    <label>单独刷开局尝试上限<input id="opening_tries" type="number" min="${tries.lo}" max="${tries.hi}" value="${o.settings.opening_tries}" required></label></div>
+    <label>刷开局次数上限<input id="opening_tries" type="number" min="${tries.lo}" max="${tries.hi}" value="${o.settings.opening_tries}" required></label></div>
     <label class="opening-check"><input id="opening_perfect" type="checkbox" ${o.settings.opening_perfect ? 'checked' : ''}>完美开局</label>
     <p class="note">要求各区域都能走通目标路线。区域 1 双角色，区域 4 双角色和双极难，区域 2、3、5 按所选格子筛选。</p>
-    <label class="opening-check"><input id="opening_dual" type="checkbox" ${o.settings.opening_dual ? 'checked' : ''}>首层能走到双角色格</label>
+    <label class="opening-check"><input id="opening_dual" type="checkbox" ${o.settings.opening_dual ? 'checked' : ''}>首层双角色格</label>
     <div class="training-grid">${bosses('opening_boss3', '区域 3 首领')}${bosses('opening_boss5', '区域 5 首领')}</div>
     <p class="note">每个区域可多选，命中其中一个即可。全空为任意。</p>
-    <label class="opening-check"><input id="opening_replace" type="checkbox" ${o.settings.opening_replace ? 'checked' : ''}>允许放弃开始前已存在的一局</label>
+    <label class="opening-check"><input id="opening_replace" type="checkbox" ${o.settings.opening_replace ? 'checked' : ''}>允许放弃已有进度</label>
     <button type="button" class="primary" data-key="opening" onclick="runOpening()">开始刷开局</button>`;
   $('opening-panel').hidden = false;
   controls.onchange = controls.oninput = e => {
@@ -327,10 +327,10 @@ let firstRun = false;
 function drawFirst(){
   const el = $('first');
   if (!firstRun){ el.style.display = 'none'; el.innerHTML = ''; return; }
-  el.innerHTML = '<h2>首次设置 <small>只在第一次用的时候做一遍</small></h2>' +
-    '<div class="note">看运行环境、MuMu、挂机要用的几样行不行（不点游戏，约一分钟），提醒你改游戏内设置。角色与练度可以直接填写。</div>' +
-    '<div class="gorow"><button class="primary" data-key="first_run" onclick="run(\'first_run\')">开始首次设置</button>' +
-    '<button class="ghost" onclick="skipFirst()">不用了</button></div>';
+  el.innerHTML = '<h2>首次设置</h2>' +
+    '<div class="note">检查运行环境、MuMu 和游戏设置（约1分钟，不操作游戏）。</div>' +
+    '<div class="gorow"><button class="primary" data-key="first_run" onclick="run(\'first_run\')">开始检查</button>' +
+    '<button class="ghost" onclick="skipFirst()">跳过</button></div>';
   el.style.display = '';
   setButtons();
 }
@@ -344,11 +344,11 @@ async function skipFirst(){
 async function equipChanged(e){
   const box = e.target;
   if (!box.checked || (menu.flags || {}).ex_ok) return;
-  const ok = await askBox('勾了「编完队自动装备特别装备」：工具编好队以后用游戏里的一键装备给这队装特别装备（EX 装备）。\n\n' +
-    '开打之前，工具会先去游戏的「设定 → 角色」看「特别装备一键装备时的排除设定」。它开着的话，一键装备不会拿 3 队战斗里其他角色、' +
-    '竞技场防卫角色、支援角色已经装着的特别装备，所以工具会把它改成「关闭」——这样那些角色身上的特别装备也可能被换走。\n\n' +
-    '「自动特别装备设定」里的优先属性和是否选择其他角色身上的装备，按你在游戏里的选择确认。\n\n' +
-    '同意工具去改这一项吗？不同意的话，这个勾会取消。');
+  const ok = await askBox('开启「自动穿戴 EX 装备」后，编队完成时使用游戏的一键装备功能。\n\n' +
+    '开打前会检查游戏「设定 → 角色 → 特别装备一键装备时的排除设定」。' +
+    '如果已开启，将改为关闭。其他队伍、竞技场防卫和支援角色的装备可能被换走。\n\n' +
+    '其他自动装备选项沿用游戏内设置。\n\n' +
+    '同意修改吗？取消则关闭本选项。');
   if (ok){ await api('/api/flag', {name: 'ex_ok'}); menu.flags.ex_ok = true; }
   else box.checked = false;
 }
@@ -375,8 +375,8 @@ function drawDiagnostics(){
   const d = menu.diagnostics || {};
   const item = (name, label, note, checked) => '<label title="' + esc(note) + '"><input type="checkbox" id="d_' + name + '"' +
     (checked ? ' checked' : '') + ' onchange="setDiagnostic(\'' + name + '\',this)"> ' + esc(label) + '</label>';
-  el.innerHTML = item('notify_end', '结束时弹出通知', '只管运行结束通知，不关闭人工协助提醒。', d.notify_end !== false) +
-    item('full_shots', '完整截图诊断', '默认只在内存缓存最近截图，异常退出时导出；勾选后保存每步截图，供排查未报错的误识别。下次运行生效。', !!d.full_shots);
+  el.innerHTML = item('notify_end', '结束通知', '关闭后仍保留人工协助提醒。', d.notify_end !== false) +
+    item('full_shots', '保存完整截图', '默认仅异常时导出截图。开启后保存每步截图，便于排查误识别。下次运行生效。', !!d.full_shots);
 }
 function setDiagnostic(name, box){
   const value = box.checked;
@@ -473,14 +473,14 @@ function simWhy(key){
 function simStatus(b){            // 没有在跑的功能、模拟程序又没好的时候，最上面那一栏写什么
   if (!b || !b.blocked) return null;
   if (b.job === 'download' || b.job === 'sync') return {cls: 'run', what: '正在下载模拟程序', doing: b.text + '，下完才能操作'};
-  if (b.missing) return {cls: 'ask', what: '还没有模拟程序', doing: '点下方「模拟」，填入已有的 PCRCalculator 路径或下载安装'};
+  if (b.missing) return {cls: 'ask', what: '未安装模拟程序', doing: '在「模拟」中选择本地路径或下载安装'};
   if (b.job === 'start' || b.state === '模拟正在准备')
-    return {cls: 'run', what: '模拟正在准备', doing: 'PCRCalculator 在加载数据（' + (b.waited || 0) + ' 秒），好了以后热身，热完才能操作'};
+    return {cls: 'run', what: '模拟正在准备', doing: 'PCRCalculator 在加载数据（' + (b.waited || 0) + ' 秒），加载后自动热身'};
   if (b.job === 'warm'){
     const w = b.warm || [0, 0];
-    return {cls: 'run', what: '正在热身', doing: '模拟程序在读角色和关卡的资源' + (w[1] ? '（' + w[0] + '/' + w[1] + ' 场）' : '') + '，可扫描账号数据'};
+    return {cls: 'run', what: '正在热身', doing: '正在加载角色和关卡资源' + (w[1] ? '（' + w[0] + '/' + w[1] + ' 场）' : '') + '，可扫描账号数据'};
   }
-  return {cls: 'bad', what: '没接模拟', doing: (b.reason || '模拟程序没接上') + '——点下面「模拟」那一行重新启动'};
+  return {cls: 'bad', what: '没接模拟', doing: (b.reason || '模拟程序没接上') + '，点击「模拟」重启'};
 }
 function detail(set){
   const on = set === undefined ? !document.body.classList.contains('detail') : set;
@@ -542,8 +542,8 @@ function drawChips(f){
   if (f.wins || f.losses) c.push('<span class="chip">战斗 赢 <b>' + (f.wins || 0) + '</b> · 输 <b>' + (f.losses || 0) + '</b></span>');
   if (f.restarts) c.push('<span class="chip">重开 <b>' + esc(f.restarts) + '</b> 次</span>');
   if (f.recovers) c.push('<span class="chip">走回迷宫 <b>' + esc(f.recovers) + '</b> 次</span>');
-  if (f.hand) c.push('<span class="chip gold"><b>有个画面认不出来：请到模拟器里手动点过去</b></span>');
-  if (f.score) c.push('<span class="chip gold">打掉最终首领能得 <b>' + esc(f.score) + '</b> 分</span>');
+  if (f.hand) c.push('<span class="chip gold"><b>画面未识别，请手动操作</b></span>');
+  if (f.score) c.push('<span class="chip gold">预计通关分数 <b>' + esc(f.score) + '</b> 分</span>');
   $('chips').innerHTML = c.join(''); $('chips').className = c.length ? 'on' : '';
 }
 
@@ -679,7 +679,7 @@ function drawSimUpgrade(notice){
   const text = '国服数据已更新：' + cnDate(notice.previous) + ' → ' + cnDate(notice.version);
   if (title.textContent !== text) title.textContent = text;
   const progress = $('sim-upgrade-progress');
-  const line = notice.remaining == null ? '暂不能核对当前角色库，请确认已加载最新国服资料并登记持有角色。'
+  const line = notice.remaining == null ? '暂无法核对角色库，请加载最新国服数据并登记角色。'
     : '当前档案：' + notice.remaining + ' 名未满练，' + notice.unopened + ' 名有专武未开'
       + (notice.unknown ? '，另有 ' + notice.unknown + ' 名资料未确认。' : '。');
   if (progress.textContent !== line) progress.textContent = line;
@@ -704,7 +704,7 @@ function drawSimLine(b){
   $('simline').className = cls + ' act';
   $('simline').title = '配置 PCRCalculator 路径、下载或重启';
   $('simtxt').textContent = b.missing && !b.job ? '模拟：点此选择本地路径或下载安装' : '模拟：' + b.text;
-  $('cn').textContent = b.cn ? '当前版本：国服 ' + b.cn : '';
+  $('cn').textContent = b.cn ? '国服数据：' + b.cn : '';
   $('simsum').textContent = b.newer ? '有新版' : '';
   updateSimControls();
   drawSimUpgrade(b.upgrade_notice);
@@ -742,7 +742,7 @@ async function restartNow(){         // 新龙娘pcr 换上了新版本：这个
     const result = await api('/api/restart', prefsPending ? {prefs: prefsPending} : {});
     if (!result.ok){ gone = false; prefsNotice(result.msg || '重启前没能保存设置。'); return; }
   } catch (e) { gone = false; prefsNotice('重启前没能保存设置。'); return; }
-  document.body.innerHTML = '<div style="padding:28px;font-size:14px">更新好了，新的界面窗口马上打开；这个窗口可以关了。</div>';
+  document.body.innerHTML = '<div style="padding:28px;font-size:14px">更新完成，正在打开新窗口。</div>';
   setTimeout(() => { try { window.close(); } catch (e) {} }, 400);
 }
 function simClick(){
@@ -1183,16 +1183,19 @@ async function saveEnhancements(event){
   finally { d.busy = $('enhancement-save').disabled = false; }
 }
 
+// 只替换界面展示，不改原始日志、结构化 method 或历史数据。
+function displayLog(text){ return text.replaceAll('快速模式', '高效模式').replaceAll('按期望分数购买（V1.05）', '按预期得分购买'); }
+
 // ---- 每隔一会儿问后台一次 ----
 async function poll(){
   if (gone || !menu) return;
   let s;
   try { s = await api('/api/state?since=' + next); miss = 0; }
-  catch (e) { if (++miss >= 4){ $('status').className = 'bad'; $('what').textContent = '后台不在了'; $('doing').textContent = '关掉这个窗口，重新双击启动。'; } return; }
+  catch (e) { if (++miss >= 4){ $('status').className = 'bad'; $('what').textContent = '后台连接中断'; $('doing').textContent = '请关闭窗口并重新启动。'; } return; }
   const log = $('log'), stick = log.scrollTop + log.clientHeight >= log.scrollHeight - 30;
   const old = log.querySelector('.tail'); if (old) old.remove();
-  if (s.lines.length) log.insertAdjacentText('beforeend', s.lines.join('\n') + '\n');
-  if (s.tail){ const sp = document.createElement('span'); sp.className = 'tail'; sp.textContent = s.tail; log.appendChild(sp); }
+  if (s.lines.length) log.insertAdjacentText('beforeend', displayLog(s.lines.join('\n')) + '\n');
+  if (s.tail){ const sp = document.createElement('span'); sp.className = 'tail'; sp.textContent = displayLog(s.tail); log.appendChild(sp); }
   next = s.next;
   if (stick) log.scrollTop = log.scrollHeight;
   running = s.running;
@@ -1204,8 +1207,8 @@ async function poll(){
   $('bverify').onclick = verifying ? () => window.open(verificationUrl, '_blank', 'noopener,noreferrer') : null;
   const sst = running ? null : simStatus(s.sim);      // 模拟程序没好：最上面写明（正在热身之类），功能都点不了
   $('status').className = running ? ((s.asking || hand || verifying) ? 'ask' : 'run') : sst ? sst.cls : (bad ? 'bad' : '');
-  $('what').textContent = running ? (verifying ? '等待 B 服验证' : s.asking ? '在问你' : hand ? '等你动手' : '正在运行') + '：' + s.name + '（' + fmt(s.seconds) + '）' : sst ? sst.what : (s.last ? '上一项' : '空闲');
-  $('doing').textContent = running ? (s.asking ? '等你回答——在下面选一个' : hand ? '有个画面认不出来——请到模拟器里手动点过去，我会接着跑' : (s.doing || '……')) : sst ? sst.doing : (s.last ? (s.why ? s.why + '　' : '') + s.last : '点「开始」');
+  $('what').textContent = running ? (verifying ? '等待 B 服验证' : s.asking ? '等待确认' : hand ? '等待操作' : '正在运行') + '：' + s.name + '（' + fmt(s.seconds) + '）' : sst ? sst.what : (s.last ? '上一项' : '空闲');
+  $('doing').textContent = running ? (s.asking ? '请在下方回答' : hand ? '画面未识别，请在模拟器中手动操作' : (s.doing || '……')) : sst ? sst.doing : (s.last ? (s.why ? s.why + '　' : '') + s.last : '点「开始」');
   $('doing').title = $('doing').textContent;
   $('bstop').style.display = running ? '' : 'none';
   $('bforce').style.display = running && s.stop_asked ? '' : 'none';

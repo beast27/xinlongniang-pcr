@@ -21,6 +21,7 @@ from longniang_pcr.ops.names import NameBook
 from longniang_pcr.ops.vision import cards as CD
 from longniang_pcr.ops.vision import battle as VB
 from longniang_pcr.ops.vision import enemy as EN
+from longniang_pcr.ops.vision import extreme as EX
 from longniang_pcr.ops.vision import hud as HUD
 from longniang_pcr.ops.vision import shop as SH
 from longniang_pcr.ops.vision import team as TM
@@ -227,6 +228,20 @@ class Eyes:
             box = cells[c.index].tap_box if c.index in cells else c.tap_box
             out.append(Seat(c.index, unit, box, c.role, c.attr))
         return out
+
+    def join_view(self, img: np.ndarray):
+        """不跑 OCR，只看名单内完整行的头像、是否还可向下滚。"""
+        rows = CD.join_rows(img)
+        return (tuple(row["fp"] for row in rows), *CD.join_scroll_bounds(img)) if rows else None
+
+    def extreme_scene(self, img: np.ndarray):
+        return EX.inspect_scene(self.book, img)
+
+    def can_read_detail(self):
+        return ocr.available()
+
+    def extreme_detail(self, img: np.ndarray):
+        return EX.read_detail(img)
 
     def joined(self, img: np.ndarray) -> list[Joined]:
         """「角色加入」对话框上的每一行是谁：先读名字，读不出来再认头像；名字读出来了就把小头像记进头像库。"""

@@ -4,16 +4,16 @@
 <link rel="stylesheet" id="css">
 <link rel="icon" href="/favicon.ico?t=__ICON_TOKEN__" type="image/x-icon">
 </head><body>
-<header><img id="logo" alt="" onerror="this.style.display='none'"><div class="ttl"><b>新龙娘pcr</b> <small style="color:var(--ink2);font-size:10px">V__VERSION__</small></div><div id="cn" title="PCRCalculator 现在用的国服数据，更新到的时间"></div></header>
+<header><img id="logo" alt="" onerror="this.style.display='none'"><div class="ttl"><b>新龙娘pcr</b> <small style="color:var(--ink2);font-size:10px">V__VERSION__</small></div><div id="cn" title="PCRCalculator 国服数据版本"></div></header>
 <div id="status"><span id="dot"></span><span id="what">空闲</span><span id="doing">点「开始」</span>
  <button id="bverify" type="button" hidden>打开验证页</button>
  <button id="bstop" class="stop" style="display:none" onclick="stop(false)">停止</button>
  <button id="bforce" class="force" style="display:none" onclick="stop(true)">强制结束</button>
- <button id="bdetail" onclick="detail()" title="看这一项一步一步干了什么；再点一下回来">输出 ▸</button></div>
+ <button id="bdetail" onclick="detail()" title="查看运行日志">输出 ▸</button></div>
 <button id="simline" type="button" onclick="simClick()" aria-controls="simcard"><span id="simdot"></span><span id="simtxt">模拟：……</span></button>
 <div id="chips"></div>
 <div id="ask"><div id="askq"></div><div id="askrow"><span id="askbtns"></span>
- <input id="inp" placeholder="在这里填你的回答，按回车" onkeydown="if(event.key==='Enter')send()"><button id="asksend" onclick="send()">确定</button></div></div>
+ <input id="inp" placeholder="输入回答，按回车" onkeydown="if(event.key==='Enter')send()"><button id="asksend" onclick="send()">确定</button></div></div>
 <main><div id="left">
  <div id="first" class="card" style="display:none"></div>
  <details id="simcard" class="card" ontoggle="if(this.open)loadSim()">
@@ -33,7 +33,7 @@
  <details id="opening-panel" class="card" hidden><summary>刷开局</summary><div id="opening-controls"></div></details>
  <details id="more" class="card" open><summary>账号和工具<small id="sim-upgrade-badge" hidden>国服数据已更新</small></summary>
   <section id="sim-upgrade-notice" hidden aria-label="国服数据更新提醒">
-   <p class="note"><b id="sim-upgrade-title" role="status"></b><br>核对新角色和新开放的专一、专二。黎明界里，没开新专武的角色可能按 NPC 练度出战。</p>
+   <p class="note"><b id="sim-upgrade-title" role="status"></b><br>请核对新角色与专武。未开新专武可能按 NPC 练度出战。</p>
    <p id="sim-upgrade-progress" class="note"></p>
    <div class="account-actions"><button type="button" onclick="openAccount()">角色与练度</button><button id="sim-upgrade-dismiss" type="button" onclick="dismissSimUpgrade()">关闭提醒</button></div>
   </section>
@@ -41,9 +41,9 @@
   <div class="optrow" id="diagnostics"></div><p class="note" id="diagnostics-note" role="status"></p>
  </details>
  <details id="stats" class="card"><summary>统计</summary><div id="statsbody" class="note"></div></details>
- <details id="tests" class="card" style="display:none"><summary>测试<small>只在开发时有，正式版没有这一栏</small></summary><div id="testgrid" class="btns"></div></details>
+ <details id="tests" class="card" style="display:none"><summary>测试<small>仅开发版</small></summary><div id="testgrid" class="btns"></div></details>
 </div><div id="right"><div id="log"></div></div></main>
-<footer id="foot"><span id="qq" title="出了问题把 logs 文件夹里最近一局的记录发到这个 QQ 群里，再说一下当时在做什么、哪里不对">QQ群 __QQ__</span></footer>
+<footer id="foot"><span id="qq" title="反馈问题时请附最近一局日志和问题描述">QQ群 __QQ__</span></footer>
 <div id="dlg" hidden><div id="dlgbox" role="dialog" aria-modal="true" aria-labelledby="dlgttl"><div id="dlgttl">新龙娘pcr</div><div id="dlgmsg"></div>
  <div id="dlgbtn"><button id="dlgno" class="ghost" onclick="dlgClose(false)">取消</button><button id="dlgok" class="primary" onclick="dlgClose(true)">确定</button></div></div></div>
 <dialog id="account-editor" aria-labelledby="account-title">
@@ -69,7 +69,7 @@
  <form id="enhancement-form" onsubmit="saveEnhancements(event)"></form>
  <p id="enhancement-message" role="status"></p>
 </dialog>
-<div class="hint">关掉这个窗口工具就退出（正在跑的功能会先停下）。</div>
+<div class="hint">关闭窗口会停止任务并退出。</div>
 <script>
 (() => { const t = encodeURIComponent(new URLSearchParams(location.search).get('t') || '');
   document.getElementById('css').href = '/style.css?t=' + t;

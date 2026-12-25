@@ -80,7 +80,6 @@ class Scratch:
     guild_nudges: int = 0
     guild_blank: int = 0
     guild_view: dict[str, float] | None = None
-    win_wait: int = 0                            # WIN! 上「下一步」还没出来，等了几轮
     fresh_relics: list[dict[str, Any]] = field(default_factory=list)     # 刚得到、名字没读出来的遗物（回到地图就不再等名字了）
     items_read: bool = False                     # 这一个「获得道具」对话框上的字读过了
     score_said: bool = False                     # 「算不了分数」说过了

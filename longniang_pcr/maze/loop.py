@@ -158,6 +158,8 @@ class Loop:
             observe_reward_flow(ctx, seen)
             if seen.page != "dlg_join":
                 ctx.state.tmp.join_done, ctx.state.tmp.join_tries = False, 0
+                ctx.services.pop("join_receipt", None)
+                ctx.services.pop("join_recheck", None)
             if seen.page != "dlg_items":
                 ctx.state.tmp.items_read = False
             if seen.page in ("result", "dlg_chest_result"):

@@ -45,8 +45,8 @@ class HumanParams:
     react_sigma: float = 0.38
     react_min_s: float = 0.18
     react_max_s: float = 1.2
-    think_min_s: float = 1.5                     # 需要判断的地方（选遗物、选路）
-    think_max_s: float = 6.0
+    think_min_s: float = 0.1                     # 选路、选遗物等决定完成后固定等待 100 毫秒（默认）
+    think_max_s: float = 0.1
     between_min_s: float = 0.2                   # 同一画面连续两次操作之间
     between_max_s: float = 0.7
     idle_prob: float = 0.02                      # 偶尔发呆
@@ -169,6 +169,8 @@ class Human:
 
     def react_delay(self, think: bool = False) -> float:
         if think:
+            if self.p.think_min_s == self.p.think_max_s:
+                return self.p.think_min_s  # 固定等待不随运行时长增加
             base = self.rng.uniform(self.p.think_min_s, self.p.think_max_s)
         else:
             base = self._lognorm(self.p.react_median_s, self.p.react_sigma, self.p.react_min_s, self.p.react_max_s)
