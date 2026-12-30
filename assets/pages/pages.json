@@ -564,6 +564,12 @@
       ]
      }
     ]
+   ],
+   "alternate_anchors": [
+    [
+     [{"key": "ready_fight", "rect": [1080, 592, 80, 40]}],
+     [{"key": "ready_map_round", "rect": [689, 585, 54, 52]}]
+    ]
    ]
   },
   {

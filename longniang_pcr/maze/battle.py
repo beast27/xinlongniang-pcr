@@ -55,18 +55,47 @@ def _named(seen: Seen, name: str) -> Seen:
     except (TypeError, AttributeError):        # 不是那种「一眼」（测试里的替身）：原样用
         return seen
 
+
+def _tap_ready(ctx: Ctx, seen: Seen, button: str, label: str) -> None:
+    """只点本帧确实匹配的地图或挑战。新版中间的「跳过」不是回地图。"""
+    def target(frame):
+        if frame.page != "battle_ready" or frame.res.wait or frame.res.busy:
+            return None
+        hits = frame.res.hits
+        maps = [k for k in ("ready_map", "ready_map_round") if k in hits]
+        if len(maps) != 1 or "ready_fight" not in hits:
+            return None
+        key = {"map": maps[0], "fight": "ready_fight"}[button]
+        x, y = hits[key][1]                 # PageBook 返回归一化的模板左上角
+        h, w = ctx.r.book.tmpl[key].shape[:2]
+        return maps[0], (x + w / 4, y + h / 4, w / 2, h / 2)
+
+    hit = target(seen)
+    if hit is None:
+        ctx.log.event("ready_target_missing", button=button)
+        return
+    layout, box = hit
+
+    def same_button(again):
+        fresh = target(again)
+        return (fresh is not None and fresh[0] == layout
+                and all(abs(a - b) <= 4 for a, b in zip(fresh[1][:2], box[:2])))
+
+    tap_wait(ctx, seen, box, label, same_content=same_button)
+
+
 def on_ready(ctx: Ctx, seen: Seen) -> None:
     s = ctx.state
     if s.stage < INSIDE:                         # 一开始游戏就停在一局的战斗准备上：先回地图，从地图接手
         if not ctx.opts.resume:
             halt(ctx, seen, "running_lap", "游戏停在一局进行中的「战斗准备」上，这一次没勾「接着打进行中的一局」，停下")
-        tap_key(ctx, seen, "ready.map", "查看地图（接着打进行中的一局：先回地图）")
+        _tap_ready(ctx, seen, "map", "查看地图（接着打进行中的一局：先回地图）")
         return
     if s.retreat:                                # 已经决定撤退：不打这一场，回地图撤
-        tap_key(ctx, seen, "ready.map", "查看地图（不打这一场，回地图撤退）")
+        _tap_ready(ctx, seen, "map", "查看地图（不打这一场，回地图撤退）")
         return
     if s.took_over and not ctx.services.get("resume_checked") and s.fight is None:
-        tap_key(ctx, seen, "ready.map", "查看地图（核对本局续打记录）")
+        _tap_ready(ctx, seen, "map", "查看地图（核对本局续打记录）")
         return
     f = s.fight
     if f is None or f.result is True:            # 不是从地图上走过来的（事件里打起来的那种）：从画面上的敌人看是哪种战斗
@@ -80,7 +109,7 @@ def on_ready(ctx: Ctx, seen: Seen) -> None:
     team.pre_route(ctx, enemy_quest=f.quest if f.kind == "extreme" and f.quest and not f.attempt else None)
     reopening = "team_reopen" in ctx.services
     team.reset(ctx, preserve_reopens=reopening or bool(ctx.services.get("team_reopens")))
-    tap_key(ctx, seen, "ready.fight", "挑战（重新编队）" if reopening else "挑战")
+    _tap_ready(ctx, seen, "fight", "挑战（重新编队）" if reopening else "挑战")
 
 
 def _guess_fight(ctx: Ctx, seen: Seen) -> Fight:

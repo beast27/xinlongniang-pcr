@@ -192,10 +192,13 @@ class PageBook:
                 self.title_need[t["id"]] = str(t["need"])
         self.pages: list[PageDef] = []
         for p in spec["pages"]:
-            groups = [[Anchor(a["key"], tuple(a["rect"]), a.get("mode", "gray"),
-                              float(a.get("thr", 0.8)), int(a.get("search", 6))) for a in g]
-                      for g in p["anchors"]]
-            self.pages.append(PageDef(p["id"], p["name"], groups, bool(p.get("dark", False)), bool(p.get("black", False)), bool(p.get("wait", False))))
+            # 同一页的不同布局分开匹配整套标志，不能把新版的地图和旧版的挑战拼成一套。
+            for layout in (p["anchors"], *p.get("alternate_anchors", ())):
+                groups = [[Anchor(a["key"], tuple(a["rect"]), a.get("mode", "gray"),
+                                  float(a.get("thr", 0.8)), int(a.get("search", 6))) for a in g]
+                          for g in layout]
+                self.pages.append(PageDef(p["id"], p["name"], groups, bool(p.get("dark", False)),
+                                          bool(p.get("black", False)), bool(p.get("wait", False))))
         b = spec.get("busy")
         self.busy: Anchor | None = (Anchor(b["key"], tuple(b["rect"]), b.get("mode", "white"),
                                            float(b.get("thr", 0.6)), int(b.get("search", 6))) if b else None)
