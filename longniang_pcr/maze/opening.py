@@ -18,7 +18,7 @@ from longniang_pcr.maze.options import RunOptions, opening_bosses
 from longniang_pcr.ops.stop import StopFlag
 from longniang_pcr.ui import console
 
-REVISION = "da44af773c03064f22b56c06288e9f9a93dea695"
+REVISION = "4380cfae77151f3dc2ef0f9813767b48f347b5f1"
 DIFFICULTY = 5
 CAPTCHA_WAIT_SECONDS = 120
 ACCOUNT_ENV = "LNPCR_OPENING_ACCOUNT_ID"
