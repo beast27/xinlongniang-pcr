@@ -26,7 +26,7 @@ from longniang_pcr.maze.common import halt, names, tap_key, tap_wait
 from longniang_pcr.maze.loop import Ctx, Page
 
 WIN_PAGES = ("win_crown", "win", "win_next")
-LOSE_PAGES = ("defeat", "defeat_next")
+LOSE_PAGES = ("defeat", "defeat_next", "defeat_relic")
 SET_TAPS = 2                # 「立即发动」是个开关：点一次没亮再补一次，还不亮就不再点
 SPEED_TAPS = 3              # 倍速点一下换一档，三档转一圈
 OFF_LOOKS = 2               # 连着这么多次看到「没开」才点（放大招的一瞬间按钮会被盖住）
@@ -546,14 +546,59 @@ def retries_left(ctx: Ctx, f: Fight) -> int:
     return max(0, int(ctx.cfg["maze"]["defeat_retries"]) - f.attempt + 1)
 
 
+def _tap_defeat(ctx: Ctx, seen: Seen, which: str, label: str, *, dialog: bool = False) -> None:
+    """与战前点击同样，目标缺失或刚刚变了不发触摸。"""
+    def target(frame):
+        if frame.page != seen.page or frame.res.wait or frame.res.busy:
+            return None
+        if dialog:
+            return ctx.eyes.relic_retry_box(frame.img, which)
+        # 页面锚本身也应证实相应按钮。避免在无按钮的过场上只靠一个杂散匹配。
+        if ("defeat_relic" if which == "relic" else f"defeat_{which}") not in frame.res.hits:
+            return None
+        box = ctx.eyes.defeat_box(frame.img, which)
+        if box is None:
+            return None
+        x, y = frame.res.hits["defeat_relic" if which == "relic" else f"defeat_{which}"][1]
+        # PageBook 的分类锚与同帧按钮定位必须相符。
+        return box if x <= box[0] <= x + 50 and y <= box[1] <= y + 14 else None
+
+    box = target(seen)
+    if box is None:
+        ctx.log.event("defeat_target_missing", page=seen.page, button=which)
+        return
+
+    def same_button(again):
+        fresh = target(again)
+        return fresh is not None and all(abs(a-b) <= 4 for a,b in zip(fresh, box))
+
+    tap_wait(ctx, seen, box, label, same_content=same_button)
+
+
+def _again(ctx: Ctx, seen: Seen, why: str) -> None:
+    if seen.page == "defeat_relic":
+        _tap_defeat(ctx, seen, "relic", f"使用迷宫遗物（只打开选择框，{why}）")
+    else:
+        _tap_defeat(ctx, seen, "retry", f"重新挑战（{why}）")
+
+
+def on_use_relic(ctx: Ctx, seen: Seen) -> None:
+    """星辉吐息：不消耗这件遗物，选择原有的重打；已经决定撤退则先取消弹框。"""
+    if ctx.state.stage < INSIDE and not ctx.opts.resume:
+        halt(ctx, seen, "running_lap", "游戏停在「发动迷宫遗物」上，没有勾选接着打，不动它")
+    if ctx.state.retreat:
+        _tap_defeat(ctx, seen, "cancel", "取消（不消耗遗物，回到战斗失败页）", dialog=True)
+    else:
+        _tap_defeat(ctx, seen, "retry", "重新挑战（不发动迷宫遗物）", dialog=True)
+
+
 def on_defeat(ctx: Ctx, seen: Seen) -> None:
     """战斗失败：还有重打次数就「重新挑战」（回到编队，问判断模块排除输过的队以后派谁）；用完了就「结束」，回地图撤退重开。"""
     s = ctx.state
     if s.stage < INSIDE:                         # 一开始游戏就停在一场打输了的「战斗失败」上：点「重新挑战」进编队，编队那边会退回地图接手
         if not ctx.opts.resume:
             halt(ctx, seen, "running_lap", "游戏停在一局进行中的「战斗失败」上，这一次没点「接着打」，不动它，停下")
-        box = ctx.eyes.defeat_box(seen.img, "retry") or BOX["defeat.retry"]
-        tap_wait(ctx, seen, box, "重新挑战（接着打进行中的一局：先进编队，再退回地图接手）")
+        _again(ctx, seen, "接着打进行中的一局：先进编队，再退回地图接手")
         return
     _late_result(ctx, False)
     f = s.fight
@@ -575,8 +620,7 @@ def on_defeat(ctx: Ctx, seen: Seen) -> None:
         ctx.log.say(f"      这一场（{kind}）输了，已经打了 {f.attempt} 次，还能再打 {left} 次。问判断模块换哪一队：")
         no_team = not team.decide(ctx)
     if left > 0 and not no_team:
-        box = ctx.eyes.defeat_box(seen.img, "retry") or BOX["defeat.retry"]
-        tap_wait(ctx, seen, box, "重新挑战（换一队）")
+        _again(ctx, seen, "换一队")
         return
     one_shot = team.is_single(ctx)
     if no_team:                                   # fail-fast：判断模块没给出能上场的队就撤退，不补算、不硬打
@@ -590,8 +634,7 @@ def on_defeat(ctx: Ctx, seen: Seen) -> None:
     s.tmp.arriving = False
     ctx.log.say(f"      {why}：不打了，撤退重开。")
     ctx.log.event("gave_up_battle", battle=f.kind, attempts=f.attempt)
-    box = ctx.eyes.defeat_box(seen.img, "end") or BOX["defeat.end"]
-    tap_wait(ctx, seen, box, "结束（不再打这一场）")
+    _tap_defeat(ctx, seen, "end", "结束（不再打这一场）")
 
 
 def on_defeat_next(ctx: Ctx, seen: Seen) -> None:
@@ -613,4 +656,6 @@ PAGES = {
     "win_next": Page(on_win, stage=INSIDE, same_limit=5),
     "defeat": Page(on_defeat, same_limit=6),      # 没进到局里（刚启动）也认：接着打的时候可能就停在这一页
     "defeat_next": Page(on_defeat_next, stage=INSIDE),
+    "defeat_relic": Page(on_defeat, same_limit=6),
+    "dlg_use_relic": Page(on_use_relic, same_limit=6),
 }

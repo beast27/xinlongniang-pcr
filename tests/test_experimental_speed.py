@@ -160,7 +160,9 @@ class ExperimentalSpeedTest(unittest.TestCase):
         self.assertFalse(self.judge.prepare_retry(self.state))
         with patch.object(battle, "_record"), patch.object(battle.console, "progress"), patch.object(battle, "tap_wait") as retry:
             battle._finish(self.ctx, self.state.fight, False, 15, None)
-            battle.on_defeat(self.ctx, SimpleNamespace(img=object()))
+            self.ctx.eyes.defeat_box.return_value = (1040, 650, 60, 16)
+            battle.on_defeat(self.ctx, SimpleNamespace(img=object(), page="defeat",
+                res=SimpleNamespace(wait=False, busy=False, hits={"defeat_retry": (1., (1020, 642))})))
         retry.assert_called_once()
         self.assertEqual(self.state.fight.teams, answer.teams)
         self.assertFalse(self.state.fight.reserve)

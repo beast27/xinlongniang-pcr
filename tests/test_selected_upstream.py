@@ -91,15 +91,15 @@ class ChoiceAndScanTests(unittest.TestCase):
         overlay = [ocr("特别装备筛选", 550, 60), ocr("取消", 470, 630),
                    ocr("确认", 730, 630), ocr("★5", 1110, 270)]
         pages = object.__new__(scanpages.Pages)
-        pages.look = Mock(side_effect=[(None, None, items) for items in (overlay, shelf, overlay, overlay, filtered, filtered)])
+        pages.look = Mock(side_effect=[(None, None, items) for items in (overlay, shelf, overlay, overlay, filtered, filtered, filtered)])
         pages.tap, pages.tap_text, pages.sleep, pages.log = Mock(), Mock(), Mock(), Mock()
         with (patch.object(scanpages.EXS, "star5_names", return_value={"装备": 1}),
               patch.object(scanpages.EXS, "cell_filled", return_value=False) as scan):
-            self.assertEqual(pages.ex5(None), {"items": [], "why": "", "rows": 0})
+            self.assertEqual(pages.ex5(None), {"items": [], "why": "", "rows": 0, "end": "empty"})
         self.assertIn("取消", pages.tap.call_args_list[0].args[1])
         self.assertIn("全部", pages.tap_text.call_args.args[1])
         self.assertIn("确认", pages.tap.call_args_list[-1].args[1])
-        scan.assert_called_once()
+        self.assertGreaterEqual(scan.call_count, 2)  # 二次确认空位，并检查后面没有装备。
 
 
 class WalkTests(unittest.TestCase):

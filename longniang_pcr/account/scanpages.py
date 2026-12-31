@@ -194,16 +194,24 @@ class Pages:
             cur = got
             out["属性技能"] = R.knight_tree(cur[2])
             out["属性技能树"], cur = self._tree(cur)
+        masters = None
         got = self._goto("master", cur, KNIGHT_TABS["master"], y1=118)
         if got is not None:
             cur = got
+            masters = R.knight_masters(cur[2])
             cur = self._details(cur, out["强化详情"])
+            if masters is None and R.knight_page(cur[2]) == "master":
+                masters = R.knight_masters(cur[2])
         got = self._goto("role", cur, KNIGHT_TABS["role"], y1=118)
         if got is not None:
             cur = got
             out["职能精通"] = R.knight_role(cur[2])
             out["职能精通各槽"], cur = self._roles(cur)
-        out["大师技能个数"], cur = self._missions(cur)
+        if masters is not None:
+            out["大师技能个数"] = masters[0]
+            self.log.event("scan_masters", done=masters[0], total=masters[1])
+        else:
+            out["大师技能个数"], cur = self._missions(cur)
         back = None
         for _ in range(LOOKS):                            # 刚从「强化任务」返回时画面还在换：多看几眼再找底下的「角色」
             back = R.find_text(cur[2], "角色", y0=660)
@@ -422,24 +430,52 @@ class Pages:
             while True:                                # 现在完整看得见的、还没读的行
                 cy = EXS.ROW0 + row * EXS.ROW_PITCH - offset
                 if cy - EXS.CELL / 2 < y0 - 4:
-                    row += 1
-                    continue
+                    out["why"] = "翻页跨过了尚未读取的装备行，停止扫描"
+                    return out
                 if cy + EXS.CELL / 2 > y1 + 4:
                     break
                 for c, cx in enumerate(EXS.COLS):
                     box = (cx - EXS.CELL / 4, cy - EXS.CELL / 4, EXS.CELL / 2, EXS.CELL / 2)
                     if not EXS.cell_filled(cur[1], box):
-                        out["rows"] = row + (1 if c else 0)
-                        self.log.event("scan_ex5_end", row=row, col=c, read=len(out["items"]))
+                        # 不让动画或偶发画面缺失被当作最后一个空格。
+                        self.sleep(0.5)
+                        check = self.look()
+                        if not self._ex_list_ready(check):
+                            out["why"] = "确认空格时不在已筛选的特别装备页"
+                            return out
+                        cur = check
+                        if not EXS.cell_filled(cur[1], box):
+                            # 后面还有装备时，这个空格不是列表末尾。
+                            tail = [(cx2 - EXS.CELL / 4, cy - EXS.CELL / 4, EXS.CELL / 2, EXS.CELL / 2)
+                                    for cx2 in EXS.COLS[c + 1:]]
+                            later_y = cy + EXS.ROW_PITCH
+                            while later_y + EXS.CELL / 2 <= y1 + 4:
+                                tail.extend((cx2 - EXS.CELL / 4, later_y - EXS.CELL / 4,
+                                             EXS.CELL / 2, EXS.CELL / 2) for cx2 in EXS.COLS)
+                                later_y += EXS.ROW_PITCH
+                            if any(EXS.cell_filled(cur[1], b) for b in tail):
+                                out["why"] = "特别装备列表出现中间空格，不能确认到底"
+                                return out
+                            out["rows"] = row + (1 if c else 0)
+                            out["end"] = "empty"
+                            self.log.event("scan_ex5_end", row=row, col=c, read=len(out["items"]))
+                            return out
+                    label = f"★5 特别装备第 {row + 1} 行第 {c + 1} 个"
+                    cur = self._ex_tap_cell(cur, box, label)
+                    if cur is None:
+                        out["why"] = "道具详情未关闭或特别装备列表已改变，停止扫描"
                         return out
-                    self.tap(box, f"★5 特别装备第 {row + 1} 行第 {c + 1} 个")
-                    self.sleep(0.6)
-                    cur = self.look()
                     got = EXS.parse_panel(cur[2], gd, names)
-                    if got.id is None:                     # 名字对不上 ★5（还没刷新出来，或者读字错了）：再看一次
+                    if got.id is None:
                         self.sleep(0.5)
                         cur = self.look()
+                        if not self._ex_list_ready(cur):
+                            out["why"] = "未能确认装备详情面板"
+                            return out
                         got = EXS.parse_panel(cur[2], gd, names)
+                    if got.id is None:
+                        out["why"] = "特别装备有未认出的条目，停止扫描"
+                        return out
                     out["items"].append(got)
                     self.log.event("scan_ex5_item", row=row, col=c, id=got.id, name=got.name, subs=got.subs, main=got.main, why=got.why)
                     if len(out["items"]) >= EX_MAX:
@@ -447,24 +483,103 @@ class Pages:
                         return out
                 row += 1
                 done_rows = row
-            before = cur[1]
-            a, b = EXS.DRAG
-            self.swipe(a, b, "★5 特别装备列表往下翻", steady=True)
-            self.sleep(0.8)
-            cur = self.look()
-            moved = _shift(before, cur[1])
-            self.log.event("scan_ex5_drag", moved=moved, offset=offset, done_rows=done_rows)
-            if moved is None:
-                self.log.shot(before, "ex5_drag_before", png=True)
-                self.log.shot(cur[1], "ex5_drag_after", png=True)
-                out["why"] = "往下拖了以后对不上挪了多少，停下"
+            cur, moved, why = self._ex_scroll(cur)
+            self.log.event("scan_ex5_drag", moved=moved, offset=offset, done_rows=done_rows, why=why)
+            if why or cur is None or moved is None:
+                out["why"] = why or "往下拖了以后对不上挪了多少，停下"
                 return out
-            if moved < 20:
+            if moved == 0:
                 out["rows"] = done_rows
+                out["end"] = "stationary"
                 return out
             offset += moved
         out["why"] = "读的行数到上限了"
         return out
+
+    @staticmethod
+    def _item_detail(cur: tuple) -> bool:
+        # 与列表右侧也叫「道具详情」的面板区别。
+        return any(t == "道具详情" and 540 <= b[0] <= 700 and b[1] <= 90 for t, b, _s in cur[2])
+
+    def _ex_list_ready(self, cur: tuple) -> bool:
+        btn = self._filter_button(cur[2])
+        return (not self._item_detail(cur) and not self._ex_filter_open(cur[2])
+                and R.find_text(cur[2], "特别装备", y1=90) is not None
+                and btn is not None and self._filter_label(btn[0]) != "全部")
+
+    def _close_item_detail(self, cur: tuple) -> tuple | None:
+        for _ in range(3):
+            if not self._item_detail(cur):
+                return cur
+            btn = R.find_text(cur[2], "关闭", x0=540, x1=740, y0=590, y1=690)
+            if btn is None:
+                return None
+            self.log.event("scan_item_detail")
+            self.tap_text(btn, "关闭（特别装备误长按出现道具详情）")
+            self.sleep(0.8)
+            cur = self.look()
+        return None if self._item_detail(cur) else cur
+
+    def _ex_tap_cell(self, cur: tuple, box: tuple, label: str) -> tuple | None:
+        for _ in range(3):
+            if not self._ex_list_ready(cur):
+                return None
+            before = cur[1]
+            self.tap(box, label)
+            self.sleep(0.6)
+            cur = self.look()
+            if not self._item_detail(cur):
+                return cur if self._ex_list_ready(cur) else None
+            cur = self._close_item_detail(cur)
+            # 窗口确实关闭且列表仍在同一位置，才能重按同一格。
+            # ★5 闪光时同一格的亮度会变，允许相对匹配明确得到 0，
+            # 但不把实际位移或者无法测量当成原地不动。
+            if cur is None or not self._ex_list_ready(cur):
+                return None
+            if not EXS.list_same(before, cur[1]) and _shift(before, cur[1]) != 0.0:
+                return None
+        return None
+
+    def _ex_scroll(self, cur: tuple) -> tuple[tuple | None, float | None, str]:
+        """重试误长按、未移动或画面未稳定。微小实际位移也要累计，不当作到底。"""
+        a, b = EXS.DRAG
+        still = 0
+        for _ in range(3):
+            if not self._ex_list_ready(cur):
+                return None, None, "不在已筛选的特别装备页"
+            before = cur[1]
+            self.swipe(a, b, "★5 特别装备列表往下翻", steady=True)
+            self.sleep(0.8)
+            cur = self.look()
+            popup = self._item_detail(cur)
+            if popup:
+                cur = self._close_item_detail(cur)
+            if cur is None or not self._ex_list_ready(cur):
+                return None, None, "翻页时道具详情未关闭或列表已改变"
+            # 先比较实际列表区域，避免重复纹理把原地不动误认成约两行。
+            if EXS.list_same(before, cur[1]):
+                still = still + 1 if not popup else 0
+                if still >= 2:
+                    return cur, 0.0, ""
+                continue
+            moved = _shift(before, cur[1])
+            if moved is None or moved == 0:
+                self.sleep(0.6)
+                cur = self.look()
+                if not self._ex_list_ready(cur):
+                    return None, None, "复核翻页时页面已改变"
+                moved = _shift(before, cur[1])
+            if moved is not None and moved > 0:
+                return cur, moved, ""
+            if moved == 0:
+                # ★5 闪光会令同一位置的截图有亮度差。相对匹配明确得到 0
+                # 也算一次未移动，但必须另一次独立滑动确认；未关闭弹窗不算。
+                still = still + 1 if not popup else 0
+                if still >= 2:
+                    return cur, 0.0, ""
+                continue
+            return cur, None, "往下拖了以后对不上挪了多少，停下"
+        return cur, None, "多次翻页未确认到底，停止扫描"
 
     def _tap_until(self, cur: tuple, find: Any, label: str, done: Any, tries: int = 3) -> tuple:
         """点 find 找到的那几个字，等到 done 看得见；画面还在换、这一下没点上，就再点（最多 tries 次）。返回最后看到的画面。"""

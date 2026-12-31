@@ -137,7 +137,7 @@ def build(battle: Battle, account: Account, gd: GameData, hits: bool = False, sk
     quest: Quest = gd.quests[battle.quest]
     players = []
     for u in battle.team:
-        b = npc_build(gd, u) if u in battle.borrowed and u in gd.npc else unit_build(account, gd, u)
+        b = npc_build(gd, u) if u in battle.borrowed else unit_build(account, gd, u)
         players.append(b.request_dict(love_dic(account, gd, u)))
     req: dict[str, Any] = {
         "PlayerList": players,

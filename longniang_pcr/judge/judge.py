@@ -121,6 +121,7 @@ class Judge:
         self.gd = None
         self.priors: Priors | None = None
         self.units: dict[int, str] = {}
+        self._missing_build_reported: set[int] = set()
         self.relics: dict[int, dict[str, Any]] = {}
         self.hello: dict[str, Any] = {}
         self.evs: dict[tuple, Evaluator] = {}
@@ -215,6 +216,15 @@ class Judge:
         return [] if g is None else [g.start_relic] + ([g.add_relic] if extra else [])
 
     # ---------------------------------------------------------------- 状态
+    def can_simulate(self, u: int, lent=()) -> bool:
+        if self.units and u not in self.units:
+            return False
+        # Some controlled search harnesses supply a backend rather than a full GameData.
+        if not hasattr(self.gd, "npc"):
+            return True
+        # An actually borrowed card needs the NPC build; never substitute the player's.
+        return u in self.gd.npc or (u not in lent and u in (getattr(self.account, "units", {}) or {}))
+
     def situation(self, s: Any, roster: Iterable[int] | None = None, *, fast_check: bool = True) -> Situation:
         relics = [r for r in s.relics if isinstance(r, int)]
         coins = s.hud.coins if getattr(s.hud, "coins", None) is not None else self.start_coins
@@ -229,7 +239,17 @@ class Judge:
             verify = getattr(s, "fast_inputs_trusted", None)
             trusted = bool(callable(verify) and verify(hands) and
                            (roster is None or set(roster) == set(s.roster)))
-        return Situation.of(s.roster if roster is None else roster, relics, coins, self.difficulty, lent, fast_trusted=trusted)
+        actual = set(s.roster if roster is None else roster)
+        usable = {u for u in actual if self.can_simulate(u, lent)}
+        # Keep recognized IDs in owned input, but never fabricate a PlayerList build.
+        known = {u for u in actual if not self.units or u in self.units}
+        missing = known - usable - self._missing_build_reported
+        if missing and self.log is not None:
+            self.log.event("sim_build_unavailable", units=sorted(missing))
+            self.log.say("      角色已识别，但缺少可用模拟练度，暂不派上场：" + "、".join(self.units.get(u, str(u)) for u in sorted(missing)))
+            self._missing_build_reported.update(missing)
+        return Situation.of(usable, relics, coins, self.difficulty, lent, fast_trusted=trusted and usable == actual,
+                            actual_owned=known if known != usable else ())
 
     def _quest_info(self, ids: Iterable[int]) -> dict[int, QuestInfo]:
         return {q: QuestInfo(q, self.gd.quests[q].kind == "boss", sum(e.hp for e in self.gd.quests[q].enemies)) for q in ids}
@@ -396,7 +416,7 @@ class Judge:
         self._ready()
         t0 = time.time()
         fes = O.fes_of(self.gd)
-        cands = sorted({int(u) for u in (only or []) if int(u) in self.units and int(u) not in fes})
+        cands = sorted({int(u) for u in (only or []) if self.can_simulate(int(u)) and int(u) not in fes})
         if len(cands) < 3:
             raise JudgeDown(f"名单上认得出来、能开局的只有 {len(cands)} 个人，保留选人现场")
         g = self.guild(guild) or _NoGuild()
@@ -483,6 +503,8 @@ class Judge:
             return TeamAnswer([], reason=f"第 {s.area} 层、难度 {self.difficulty} 的{what}在游戏资料里一关都没有", seconds=0.0)
         lost = [norm(t) for t in (f.lost or []) if t]
         sit = self.situation(s, fast_check=kind != "boss")
+        if not sit.roster:
+            return TeamAnswer([], reason="名单中的角色均缺少可用模拟练度", seconds=0.0)
         if kind == "boss" and s.area == 5:
             if generic:
                 return TeamAnswer([], reason="最终首领的关卡尚未确认，保留当前局", generic=True)
@@ -864,6 +886,8 @@ class Judge:
         lost = tuple(sorted({norm(t) for t in list(f.lost or []) + list(f.teams or []) if t}))
         boss = kind == "boss" and not generic and not single and self.boss_teams > 1
         spec = ("full_final" if final else "full_boss" if boss else "full_one", self.situation(s, fast_check=kind != "boss"), tuple(quests), generic, lost)
+        if not spec[1].roster:
+            return False
         with self._queue_lock:                   # 同一场又打了一次（输过的队多了一支）：上一次的那道作废，算过的都在记账里，接着用
             self._remove_locked([j for j in self._queue if j[0].startswith("full") and j[1:4] == spec[1:4] and j != spec],
                                 "retry_refresh")
@@ -1036,12 +1060,12 @@ class Judge:
     def pick_unit(self, s: Any, candidates: list[Any]) -> Choice:
         self._ready()
         t0 = time.time()
-        valid = [(i, u) for i, u in enumerate(candidates) if isinstance(u, int) and u in self.units and u not in s.roster]
+        valid = [(i, u) for i, u in enumerate(candidates) if isinstance(u, int) and self.can_simulate(u) and u not in s.roster]
         labels = [self.units.get(u, "没认出来的那个") if isinstance(u, int) else "没认出来的那个" for u in candidates]
         if not valid:
-            return Choice(0, by="默认", reason="几个人都没认出来（或者都已经在队里），选第 1 个", seconds=0.0)
+            return Choice(0, by="默认", reason="几个人都没认出来、缺少可用模拟练度或已在队里，选第 1 个", seconds=0.0)
         if len(valid) == 1:
-            return Choice(valid[0][0], reason="只认出了这一个", seconds=0.0)
+            return Choice(valid[0][0], reason="只有这一人可供模拟选择", seconds=0.0)
         if any(not isinstance(r, int) for r in s.relics):
             return Choice(valid[0][0], by="默认", reason="手里的遗物有没读出编号的，没法模拟，选第一个认出来的", seconds=0.0)
         budget = self._budget("选人", t0)
@@ -1066,7 +1090,7 @@ class Judge:
         if len(valid) == 1 or any(not isinstance(r, int) for r in s.relics):
             return Choice(valid[0][0], by="默认", reason=f"只认出一个{what}选项，或者手里的遗物有没读出编号的，没法模拟", seconds=0.0)
         owned = list(getattr(self.account, "units", {}) or {})
-        specs = [C.MarkSpec(o.pick, o.count, tuple(P.pool(self.gd, owned, o, s.roster)), o.describe()) for _i, o in valid]
+        specs = [C.MarkSpec(o.pick, o.count, tuple(u for u in P.pool(self.gd, owned, o, s.roster) if self.can_simulate(u)), o.describe()) for _i, o in valid]
         budget = self._budget(limit, t0)
         try:
             with self._live(budget, limit):
@@ -1110,6 +1134,8 @@ class Judge:
         if any(not isinstance(r, int) for r in s.relics):
             return ""
         spec = self._mark_spec(s)
+        if not spec[1].roster:
+            return ""
         with self._queue_lock:
             st = self._marks.get(spec)
             if st is not None and not st.cancel:
@@ -1130,7 +1156,7 @@ class Judge:
                     self._queue.remove(k)
             self._marks.clear()
         owned = list(getattr(self.account, "units", {}) or {})
-        specs = [C.MarkSpec(o.pick, o.count, tuple(P.pool(self.gd, owned, o, s.roster)), o.describe()) for o in MARK_TILE]
+        specs = [C.MarkSpec(o.pick, o.count, tuple(u for u in P.pool(self.gd, owned, o, s.roster) if self.can_simulate(u)), o.describe()) for o in MARK_TILE]
         run = C.MarkRun(self._ctx(s), specs, rng_seed=_stable("base", tuple(s.roster)), starts=starts)
         st = _MarkPre(spec, run, tuple(f"{P.ELEMENTS[o.value - 1]}属性的随机印记×3" for o in MARK_TILE), urgent=urgent)
         with self._queue_lock:
@@ -1597,6 +1623,8 @@ class Judge:
         if not s.roster or s.unknown_joins or any(not isinstance(r, int) for r in s.relics):
             quests = []
         sit = self.situation(s)
+        if not sit.roster:
+            quests = []
         build = self._final_stamp() if self.fast_mode and quests else ()
         if self.fast_mode:
             quests=[q for q in quests if not self._fast_cached_pair(sit,(q,),build)]
@@ -1629,6 +1657,9 @@ class Judge:
         if any(not isinstance(r, int) for r in s.relics):
             return
         sit = self.situation(s)
+        if not sit.roster:
+            self._submit([], front=False, replace=True)
+            return
         area = max(1, min(5, int(s.area or 1)))
         single = single and area <= 3            # 「第三层首领一队过不了就重开」只管区域 3 首领；区域 4、5 接下来的是最终首领，照旧几队接力
         jobs = []
@@ -1681,6 +1712,8 @@ class Judge:
             return f"{which}是谁开局没看到，不提前算（打它的时候照常快速判断）。"
         quest = int(bq[0])
         sit = self.situation(s, fast_check=False)
+        if not sit.roster:
+            return ""
         relay = not single and self.boss_teams > 1
         final = s.area == 5
         spec = ("pre_final" if final else "pre_boss" if relay else "pre_one", sit, (quest,), False, ())

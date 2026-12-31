@@ -173,6 +173,13 @@
    "keys": [
     "title_dlg_unit_info_0"
    ]
+  },
+  {
+   "id": "dlg_use_relic",
+   "name": "发动迷宫遗物",
+   "keys": [
+    "title_dlg_use_relic_0"
+   ]
   }
  ],
  "pages": [
@@ -455,6 +462,41 @@
    ]
   },
   {
+   "id": "defeat_relic",
+   "name": "战斗失败（使用迷宫遗物）",
+   "dark": false,
+   "black": false,
+   "wait": false,
+   "anchors": [
+    [
+     {
+      "key": "defeat_relic",
+      "rect": [
+       996,
+       643,
+       166,
+       32
+      ],
+      "thr": 0.8,
+      "search": 26
+     }
+    ],
+    [
+     {
+      "key": "defeat_end",
+      "rect": [
+       572,
+       642,
+       70,
+       32
+      ],
+      "thr": 0.6,
+      "search": 26
+     }
+    ]
+   ]
+  },
+  {
    "id": "defeat",
    "name": "战斗失败",
    "dark": false,
@@ -479,6 +521,17 @@
       "key": "defeat_end",
       "rect": [
        735,
+       642,
+       70,
+       32
+      ],
+      "thr": 0.6,
+      "search": 26
+     },
+     {
+      "key": "defeat_end",
+      "rect": [
+       572,
        642,
        70,
        32
@@ -567,8 +620,28 @@
    ],
    "alternate_anchors": [
     [
-     [{"key": "ready_fight", "rect": [1080, 592, 80, 40]}],
-     [{"key": "ready_map_round", "rect": [689, 585, 54, 52]}]
+     [
+      {
+       "key": "ready_fight",
+       "rect": [
+        1080,
+        592,
+        80,
+        40
+       ]
+      }
+     ],
+     [
+      {
+       "key": "ready_map_round",
+       "rect": [
+        689,
+        585,
+        54,
+        52
+       ]
+      }
+     ]
     ]
    ]
   },
@@ -2116,9 +2189,9 @@
     32
    ],
    "region": [
-    640,
+    540,
     620,
-    260,
+    360,
     90
    ],
    "thr": 0.6
@@ -3203,6 +3276,23 @@
     100
    ],
    "thr": 0.91
+  },
+  {
+   "key": "btn_defeat_relic",
+   "name": "使用迷宫遗物",
+   "rect": [
+    996,
+    643,
+    166,
+    32
+   ],
+   "region": [
+    940,
+    620,
+    280,
+    90
+   ],
+   "thr": 0.8
   }
  ],
  "regions": {

@@ -41,10 +41,35 @@ class FaceBook:
         self.path = Path(path) if path else None
         self.faces: dict[int, dict[str, Any]] = {}      # 编号 → {"seen": [指纹], "icon": [指纹], "role": …, "attr": …}
         self.dirty = False
+        self._allowed: set[int] | None = None
+        self._official = None
         if self.path is not None and self.path.is_file():
             self._load(self.path)
-        elif seed is not None and Path(seed).is_file():
-            self._load(Path(seed))
+        if seed is not None and Path(seed).is_file():
+            shipped = FaceBook()
+            shipped._load(Path(seed))
+            self._refresh(shipped.faces)
+
+    def _refresh(self, shipped: dict[int, dict[str, Any]]) -> None:
+        # shipped icons are authoritative; keep all local observations (distinct seed
+        # observations fill only missing entries). Merge in memory each startup.
+        for unit, new in shipped.items():
+            e = self.faces.setdefault(unit, {"seen": [], "icon": [], "role": None, "attr": None})
+            e["seen"] = e["seen"] or list(new["seen"])
+            e["icon"] = list(new["icon"]) or e["icon"]
+            for k in ("role", "attr"):
+                e[k] = new.get(k) or e.get(k)
+
+    def limit(self, units) -> None:
+        """Future official icons compete, but cannot be recognized until the CN DB includes them."""
+        self._allowed = {int(u) for u in units}
+
+    @property
+    def hidden(self) -> set[int]:
+        return set() if self._allowed is None else set(self.faces) - self._allowed
+
+    def allowed(self, unit: int) -> bool:
+        return self._allowed is None or int(unit) in self._allowed
 
     def _load(self, path: Path) -> None:
         try:
@@ -67,7 +92,7 @@ class FaceBook:
         tmp.replace(self.path)
         self.dirty = False
 
-    def best(self, fp: np.ndarray | None) -> tuple[int | None, float, float]:
+    def _best(self, fp: np.ndarray | None) -> tuple[int | None, float, float]:
         """最像的是谁：(编号, 相似度, 第二像的另一个角色的相似度)。"""
         top: tuple[int | None, float] = (None, 0.0)
         second = 0.0
@@ -81,6 +106,28 @@ class FaceBook:
                 second = s
         return top[0], top[1], second
 
+    def best(self, fp: np.ndarray | None) -> tuple[int | None, float, float]:
+        unit, score, second = self._best(fp)
+        if unit is not None and self.conflicts(unit, fp):
+            return None, score, second
+        return (unit if unit is None or self.allowed(unit) else None), score, second
+
+    def conflicts(self, unit: int, fp: np.ndarray | None) -> bool:
+        """A confident incompatible official icon vetoes OCR learning, without deleting learned samples."""
+        if fp is None or not self.allowed(unit):
+            return not self.allowed(unit)
+        if self._official is None:
+            pairs = [(u, f.ravel()) for u, e in self.faces.items() for f in e["icon"]]
+            self._official = (np.array([u for u, _ in pairs]), np.stack([f for _, f in pairs])) if pairs else (None, None)
+        owners, matrix = self._official
+        if owners is None:
+            return False
+        values = np.einsum("ij,j->i", matrix, fp.ravel())
+        index = int(values.argmax())
+        top, uid = float(values[index]), int(owners[index])
+        second = float(np.where(owners != uid, values, -1.0).max())
+        return uid != unit and top >= SAME and top - second >= 0.03
+
     def identify(self, fp: np.ndarray | None, role: str | None = None, attr: str | None = None, *, min_gap: float = 0.0) -> tuple[int | None, float]:
         """这张头像是谁（角色编号）。给了卡片上认出的职能 / 属性时再核对一遍：和记的对不上就当不认识。"""
         unit, score, second = self.best(fp)
@@ -93,7 +140,7 @@ class FaceBook:
 
     def learn(self, unit: int, fp: np.ndarray | None, role: str | None = None, attr: str | None = None) -> None:
         """游戏里见到这张头像、并且对上了名字（比如「角色加入」上读到的）：记下来。已经有很像的就不重复记。"""
-        if fp is None:
+        if fp is None or not self.allowed(unit) or self.conflicts(unit, fp):
             return
         e = self.faces.setdefault(int(unit), {"seen": [], "icon": [], "role": None, "attr": None})
         if role and not e.get("role"):
@@ -110,8 +157,9 @@ class FaceBook:
         """从头像原图算出来的指纹（整套换掉）。"""
         e = self.faces.setdefault(int(unit), {"seen": [], "icon": [], "role": role, "attr": attr})
         e["icon"] = [f for f in fps if f is not None]
+        self._official = None
         e["role"], e["attr"] = e.get("role") or role, e.get("attr") or attr
         self.dirty = True
 
     def known(self) -> set[int]:
-        return set(self.faces)
+        return set(self.faces) - self.hidden
