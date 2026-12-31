@@ -198,6 +198,59 @@ class IdleLifecycleTest(TestCase):
     def wait_idle(self):
         self.until(lambda:self.keeper.state==GS.IDLE and not self.launcher.running())
 
+    def test_gui_disk_cache_handoff_to_launched_child_and_rewarm(self):
+        from longniang_pcr.sim.cache import ResultCache, clear_cache, generation_limit_bytes
+        path = self.rt / "cache.sqlite"
+        self.warm_allowed.clear()
+        self.assertTrue(self.keeper.start_async(check_update=False))
+        self.until(lambda: bool(self.warms))
+        sim = self.keeper.sim
+        memo = sim._memo
+        sim.cache.put_many({"warm": {"ok": True}})
+        self.assertFalse(clear_cache(path)["ok"])
+        self.warm_allowed.set()
+        self.until(lambda: self.keeper.task_prepared()[0])
+        self.assertIsNone(sim.cache._owner)
+        self.assertIs(sim._memo, memo)
+        self.assertTrue(sim.ready)
+
+        # An idle GUI warms again with the current global setting, then hands
+        # disk ownership back without changing its server or memory cache.
+        self.cfg["sim_cache_limit_mib"] = 512
+        self.warm_allowed.clear()
+        self.keeper.warm_async()
+        self.until(lambda: len(self.warms) == 2)
+        self.assertEqual(sim.cache.generation_bytes, generation_limit_bytes(512))
+        self.assertFalse(clear_cache(path)["ok"])
+        self.warm_allowed.set()
+        self.until(lambda: self.keeper.task_prepared()[0])
+        self.assertIsNone(sim.cache._owner)
+        self.assertIs(sim._memo, memo)
+
+        source = str(Path(__file__).resolve().parents[1])
+        prefix = f"""
+import atexit,sys
+from pathlib import Path
+sys.path.insert(0,{source!r})
+from longniang_pcr.sim.cache import ResultCache
+cache=ResultCache(Path.cwd()/'runtime'/'cache.sqlite')
+atexit.register(cache.close)
+assert cache.get_many(['warm']) == {{'warm':{{'ok':True}}}}, 'GUI did not release usable disk cache'
+cache.put_many({{'battle':{{'ok':True}}}})
+assert cache.get_many(['battle']) == {{'battle':{{'ok':True}}}}
+"""
+        (self.root/'tools/maze.py').write_text(prefix+FAKE_TASK, encoding='utf8')
+        self.run_maze()
+        self.assertEqual(self.round(1,1), sim.status.pid)
+        self.assertFalse(clear_cache(path)["ok"])
+        self.go(1,1)
+        self.wait_idle()
+        c = ResultCache(path)
+        try:
+            self.assertEqual(c.get_many(["battle"]), {"battle":{"ok":True}})
+        finally:
+            c.close()
+
     def test_two_laps_keep_owned_server_then_release_and_next_start_warms(self):
         self.boot();proc=self.processes[-1]
         self.run_maze(2);self.assertEqual(self.round(1,1),proc.pid)

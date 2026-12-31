@@ -1,5 +1,6 @@
 {
   "stop_key": "F12",
+  "sim_cache_limit_mib": 2048,
   "keep_awake": true,
   "notify": true,
   "notify_end": null,

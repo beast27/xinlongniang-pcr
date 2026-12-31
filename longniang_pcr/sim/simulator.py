@@ -28,7 +28,8 @@ from longniang_pcr import paths
 from longniang_pcr.account.store import Account
 from longniang_pcr.sim import install, lifecycle
 from longniang_pcr.sim import request as R
-from longniang_pcr.sim.cache import ResultCache
+from longniang_pcr.sim.cache import ResultCache, generation_limit_bytes
+from longniang_pcr.config import sim_cache_limit_mib
 from longniang_pcr.sim.resource import ResourceLedger
 from longniang_pcr.sim.gamedata import KIND_CN, MODE_CHANGE, SUMMON, GameData, read_db
 from longniang_pcr.sim.netwatch import QUIET_LIMIT, NetWatch, explain_stall
@@ -306,7 +307,8 @@ class Simulator:
         self.status = SimStatus()
         self.server: Server | None = None
         self._client_lease = None
-        self.cache = ResultCache(cache_path or paths.runtime_dir() / "sim_cache.sqlite")
+        self.cache = ResultCache(cache_path or paths.runtime_dir() / "sim_cache.sqlite",
+                                 generation_bytes=generation_limit_bytes(sim_cache_limit_mib(cfg)))
         self.gamedata: GameData | None = None
         self._lock = threading.Lock()
         self._reply_slot = threading.Lock()
@@ -620,6 +622,16 @@ class Simulator:
         self.server = None
         if self.status.state != OFF:
             self.status = SimStatus(OFF, "已关闭")
+
+    def release_disk_cache(self) -> None:
+        """Release only disk-cache ownership; keep live service, leases and memo."""
+        self.cache.close()
+
+    def reopen_disk_cache(self, cfg: dict[str, Any]) -> None:
+        """Called by a GUI worker before warm-up, never on the UI thread."""
+        path = self.cache.path
+        self.release_disk_cache()
+        self.cache = ResultCache(path, generation_bytes=generation_limit_bytes(sim_cache_limit_mib(cfg)))
 
     def close(self) -> None:
         # 正常退出也不要拔掉仍被其它本项目任务共享的服务器。

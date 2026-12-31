@@ -1186,6 +1186,156 @@ async function saveEnhancements(event){
 // 只替换界面展示，不改原始日志、结构化 method 或历史数据。
 function displayLog(text){ return text.replaceAll('快速模式', '高效模式').replaceAll('按期望分数购买（V1.05）', '按预期得分购买'); }
 
+// ---- 存储与缓存：查询只读快照，不在浏览器内遍历文件 ----
+let storageInfo = null, storagePending = false, storageLimitEdited = false, storageTimer = 0, storageReading = false, storageReadDone = null, storageRefreshRequested = false;
+function storageSize(bytes){
+  if (bytes == null || !Number.isFinite(Number(bytes)) || Number(bytes) < 0) return '未知';
+  const n = Number(bytes);
+  return n >= 1073741824 ? (n / 1073741824).toFixed(2) + ' GiB' :
+    n >= 1048576 ? (n / 1048576).toFixed(1) + ' MiB' :
+    n >= 1024 ? (n / 1024).toFixed(1) + ' KiB' : n + ' B';
+}
+function storageControls(){
+  const busy = running || !!storageInfo?.busy;
+  $('storage-refresh').disabled = storagePending || storageReading || !!storageInfo?.scanning;
+  $('storage-mib').disabled = storagePending || busy || !storageInfo;
+  $('storage-save').disabled = storagePending || storageReading || busy || !storageInfo;
+  $('storage-clear').disabled = storagePending || storageReading || busy || !storageInfo || !!storageInfo.scanning;
+  $('storage-state').textContent = storageInfo?.scanning ? '正在统计磁盘占用…' :
+    busy ? (storageInfo?.busy_reason || '任务正在运行或缓存被占用，暂不能修改或清理') : storageInfo?.error ? '统计失败，请刷新重试' : storageInfo?.usage ? '占用已统计' : '尚未统计';
+}
+function storageDraw(info){
+  const oldError = storageInfo?.error;
+  storageInfo = info;
+  if (!storageLimitEdited && Number.isInteger(info.limit_mib))
+    $('storage-mib').value = String(info.limit_mib);
+  const generation = Number(info.generation_mib);
+  if (Number.isInteger(info.limit_mib) && Number.isFinite(generation) && generation > 0) {
+    $('storage-limit-note').textContent = '已保存总预算 ' + info.limit_mib + ' MiB；每代约 ' + generation +
+      ' MiB，两代合计约 ' + (generation * 2) + ' MiB。其余预留 SQLite 事务峰值；旧库或清理失败留存可能超额。下次启动模拟任务时生效。';
+  }
+  const usage = info.usage;
+  $('storage-summary').textContent = usage ? storageSize(usage.total_bytes) + (usage.incomplete ? '（部分）' : '') : '';
+  const measured = info.usage_at ? new Date(info.usage_at) : null;
+  $('storage-updated').textContent = usage && measured && Number.isFinite(measured.getTime()) ?
+    '上次统计：' + measured.toLocaleString('zh-CN', {hour12:false}) + (usage.incomplete ? '（部分）' : '（完整）') : '';
+  $('storage-rows').innerHTML = usage ? (usage.rows || []).map(row => {
+    const detail = row.detail ? '<small>' + esc(row.detail) + '</small>' : '';
+    return '<div class="storage-row"><div><b>' + esc(row.label || row.key) + '</b>' + detail +
+      '</div><span>' + esc(storageSize(row.bytes)) + '</span></div>';
+  }).join('') : '';
+  $('storage-total').textContent = usage ? '合计：' + storageSize(usage.total_bytes) +
+    (usage.incomplete ? '（部分路径无法统计，实际占用可能更大）' : '') : '';
+  if (info.error) $('storage-message').textContent = String(info.error);
+  else if (oldError && $('storage-message').textContent === oldError) $('storage-message').textContent = '';
+  storageControls();
+}
+function storageSchedule(){
+  clearTimeout(storageTimer);
+  if (!$('storage').open || gone) return;
+  if (storageRefreshRequested) storageTimer = setTimeout(() => storageRead(), 0);
+  else if (storageInfo?.scanning || storageInfo?.busy)
+    storageTimer = setTimeout(() => storageRead(), storageInfo?.scanning ? 1000 : 2500);
+}
+async function storageRead(refresh=false){
+  if (!$('storage').open || gone) return;
+  if (refresh) storageRefreshRequested = true;
+  if (storageReading || storagePending) return;
+  storageReading = true;
+  const refreshOnRead = storageRefreshRequested;
+  storageRefreshRequested = false;
+  let finish;
+  storageReadDone = new Promise(resolve => { finish = resolve; });
+  storageControls();
+  try {
+    const info = await api('/api/storage');
+    storageDraw(info);
+    const requested = refreshOnRead || storageRefreshRequested;
+    storageRefreshRequested = false;
+    // An open or completed-task event refreshes the snapshot once. The
+    // backend coalesces overlapping scans; ordinary status polls only read.
+    if (requested && $('storage').open && !gone && !info.scanning) {
+      const result = await api('/api/storage/refresh', {});
+      if (!result.ok) $('storage-message').textContent = result.why || '无法开始统计。';
+      else storageDraw(await api('/api/storage'));
+    }
+  } catch(e){
+    storageInfo = null;
+    storageControls();
+    $('storage-message').textContent = '读取存储信息失败，请刷新重试。';
+  } finally {
+    storageReading = false;
+    storageReadDone = null;
+    finish();
+    storageControls();
+    storageSchedule();
+  }
+}
+function storageToggle(){
+  if ($('storage').open) storageRead(true);
+  else { storageRefreshRequested = false; clearTimeout(storageTimer); }
+}
+async function storageAction(path, data, success, save=false){
+  if (storagePending) return;
+  if (storageReadDone) await storageReadDone;
+  if (storagePending) return;
+  if (path !== "/api/storage/refresh" && (running || storageInfo?.busy)) {
+    $("storage-message").textContent = storageInfo?.busy_reason || "任务正在运行或缓存被占用。";
+    return;
+  }
+  storagePending = true;
+  clearTimeout(storageTimer);
+  storageControls();
+  $('storage-message').textContent = '正在处理…';
+  try {
+    const result = await api(path, data);
+    if (!result.ok) {
+      // 后台可能因其他进程刚开始任务拒绝操作；核对最新占用状态。
+      try { storageDraw(await api('/api/storage')); } catch {}
+      $('storage-message').textContent = result.why || '操作失败，请重试。';
+      return;
+    }
+    if (save) storageLimitEdited = false;
+    const info = await api('/api/storage');
+    storageDraw(info);
+    $('storage-message').textContent = info.error ? String(info.error) :
+      save ? '已保存总预算：' + info.limit_mib + ' MiB，下次启动模拟任务时生效。' :
+      path === '/api/storage/clear' && Number.isFinite(result.freed_bytes) ? '已清理 ' + storageSize(result.freed_bytes) + '。请查看刷新后的占用统计。' : (result.why || success);
+  } catch(e){
+    $('storage-message').textContent = '无法确认操作结果，请刷新后核对。';
+  } finally {
+    storagePending = false;
+    storageControls();
+    storageSchedule();
+  }
+}
+async function storageRefresh(){
+  await storageAction('/api/storage/refresh', {}, '已开始重新统计。');
+}
+async function storageSave(){
+  const raw = $('storage-mib').value.trim(), n = Number(raw);
+  if (!raw || !Number.isInteger(n) || n < 256 || n > 16384){
+    $('storage-message').textContent = '请输入 256–16384 之间的整数（MiB）。';
+    return;
+  }
+  await storageAction('/api/storage/limit', {mib:n}, '已保存。', true);
+}
+async function storageClear(){
+  if ($('storage-clear').disabled || storagePending || storageReading) return;
+  const yes = await askBox('确定清理全部模拟结果磁盘缓存？\n清理不影响账号、头像、游戏资源和日志，但之后可能需要重新模拟。');
+  if (!yes) return;
+  // 确认期间任务可能开始，后台仍须再次检查是否被占用。
+  if (running || storageInfo?.busy){
+    $('storage-message').textContent = storageInfo?.busy_reason || '任务正在运行或缓存被占用，暂不能清理。';
+    return;
+  }
+  await storageAction('/api/storage/clear', {confirm:true}, '已清理模拟结果缓存，正在重新统计。');
+}
+function storageTaskState(){
+  if (!$("storage").open) return;
+  storageControls();
+  if (running !== wasRunning) storageRead(wasRunning && !running);
+}
 // ---- 每隔一会儿问后台一次 ----
 async function poll(){
   if (gone || !menu) return;
@@ -1199,6 +1349,7 @@ async function poll(){
   next = s.next;
   if (stick) log.scrollTop = log.scrollHeight;
   running = s.running;
+  storageTaskState();
   const bad = !running && s.last && (s.why || s.last.indexOf('正常') < 0);
   const hand = running && !!(s.facts || {}).hand;
   const verificationUrl = running && (s.facts || {}).verification_url;

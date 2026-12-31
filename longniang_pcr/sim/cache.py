@@ -7,16 +7,27 @@ import logging
 import os
 import shutil
 import sqlite3
+import stat
 import threading
 import time
 from pathlib import Path
 from typing import Any
+
+from longniang_pcr.config import SIM_CACHE_DEFAULT_MIB, validate_sim_cache_limit_mib
 
 # Two generations, plus room for SQLite's rollback journal. Stable size <= 1360 MiB;
 # even a transaction touching a whole generation stays near/below 2 GiB.
 GENERATION_BYTES = 680 * 1024 * 1024
 BATCH = 256
 LOG = logging.getLogger(__name__)
+
+
+def generation_limit_bytes(limit_mib: int = SIM_CACHE_DEFAULT_MIB) -> int:
+    limit = validate_sim_cache_limit_mib(limit_mib)
+    # Allow two generations plus one full rollback journal, with extra room
+    # for journal record headers. Default: (2048 - 8) / 3 = 680 MiB.
+    reserve_mib = max(8, (limit + 1023) // 1024)
+    return ((limit - reserve_mib) // 3) * 1024 * 1024
 
 
 def request_key(request: dict[str, Any], program: str, data: str) -> str:
@@ -32,16 +43,53 @@ def cache_files(path: Path) -> list[Path]:
             for sidecar in ("", "-journal", "-wal", "-shm")]
 
 
-def disk_usage(path: Path) -> dict[str, Any]:
+def _is_reparse(p: Path) -> bool:
+    try:
+        meta = p.lstat()
+    except FileNotFoundError:
+        return False
+    return (stat.S_ISLNK(meta.st_mode)
+            or bool(getattr(meta, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)))
+
+
+def _linked_cache_file(p: Path) -> bool:
+    if _is_reparse(p):
+        return True
+    try:
+        meta = p.lstat()
+    except FileNotFoundError:
+        return False
+    # A hard link shares the underlying file with another path. Do not open it
+    # as a mutable cache or count removing that path as freed disk space.
+    return stat.S_ISREG(meta.st_mode) and meta.st_nlink > 1
+
+
+def _unsafe_cache_path(path: Path) -> bool:
+    """Do not follow reparse points or use shared hard-linked cache files."""
+    path = Path(path).absolute()
+    try:
+        if path.parent.resolve() != path.parent:
+            return True
+        if any(_is_reparse(p) for p in (path.parent, *path.parent.parents)):
+            return True
+        return any(_linked_cache_file(p) for p in (*cache_files(path), path.with_name(path.name + ".lock")))
+    except OSError:
+        return True
+
+
+def disk_usage(path: Path, *, limit_mib: int = SIM_CACHE_DEFAULT_MIB) -> dict[str, Any]:
     """Safe even during active simulations: stat known files, never open SQLite."""
     files = {}
-    for p in cache_files(path):
+    unsafe = _unsafe_cache_path(path)
+    for p in (() if unsafe else cache_files(path)):
         try:
-            if not p.is_symlink() and p.is_file():
+            if not _is_reparse(p) and p.is_file():
                 files[p.name] = p.stat().st_size
         except OSError:
             pass
-    return {"bytes": sum(files.values()), "generation_limit": GENERATION_BYTES, "files": files}
+    return {"bytes": sum(files.values()), "generation_limit": generation_limit_bytes(limit_mib),
+            "limit_mib": limit_mib, "limit_bytes": limit_mib * 1024 * 1024, "files": files,
+            "ok": not unsafe, "why": "模拟缓存路径包含链接或重解析点" if unsafe else ""}
 
 
 def acquire_owner(path: Path):
@@ -50,6 +98,8 @@ def acquire_owner(path: Path):
     The stable lock file itself is deliberately never deleted.
     """
     path = Path(path)
+    if _unsafe_cache_path(path):
+        raise OSError("模拟缓存路径包含链接或重解析点")
     path.parent.mkdir(parents=True, exist_ok=True)
     lock_path = path.with_name(path.name + ".lock")
     f = lock_path.open("a+b")
@@ -75,7 +125,9 @@ def clear_owned_cache(path: Path) -> list[Path]:
     An old version may not use our owner lock: request SQLite exclusive access
     first, and never use the reset tool's generic fallback of truncating files.
     """
-    files = [p for p in cache_files(path) if not p.is_symlink() and p.is_file()]
+    if _unsafe_cache_path(path):
+        return [path]
+    files = [p for p in cache_files(path) if p.is_file()]
     main = [p for p in files if not p.name.endswith(("-journal", "-wal", "-shm"))]
     for p in main:
         db = None
@@ -106,6 +158,33 @@ def clear_owned_cache(path: Path) -> list[Path]:
         except OSError:
             left.append(p)
     return left
+
+
+def clear_cache(path: Path) -> dict[str, Any]:
+    """Manual global disk-cache maintenance. Never bypass active ownership."""
+    owner = None
+    before = disk_usage(path)["bytes"]
+    why = ""
+    try:
+        owner = acquire_owner(path)
+        if owner is None:
+            why = "模拟缓存正在使用，请停止正在运行的程序后重试"
+        else:
+            before = disk_usage(path)["bytes"]
+            left = clear_owned_cache(path)
+            if left:
+                why = "部分缓存无法安全清理（可能仍被使用）：" + "、".join(p.name for p in left)
+    except (OSError, sqlite3.Error) as exc:
+        why = f"无法安全清理模拟缓存：{exc}"
+    finally:
+        # Measure while the owner is held so our report reflects this operation.
+        after = disk_usage(path)["bytes"]
+        if owner is not None:
+            owner.close()
+    if after and not why:
+        why = "仍有模拟缓存文件存在，请稍后重试"
+    return {"ok": not why, "why": why, "before_bytes": before,
+            "remaining_bytes": after, "freed_bytes": max(0, before - after) if owner is not None else 0}
 
 
 class ResultCache:

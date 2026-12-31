@@ -277,3 +277,18 @@ details.adv>summary small{color:var(--ink2);font-weight:normal}
 
 #sim-upgrade-badge{color:var(--warn);font-weight:600}
 #sim-upgrade-notice .note{margin-bottom:4px}
+
+/* Storage is a compact card, not a new window. */
+#storagebody p{margin:5px 0;overflow-wrap:anywhere}
+.storage-actions{display:flex;align-items:center;gap:5px;flex-wrap:wrap;margin:4px 0}
+.storage-actions input{width:85px;padding:3px 5px;border:1px solid var(--line);border-radius:6px;font-size:11px}
+.storage-actions button{padding:3px 7px;border:1px solid var(--line);border-radius:6px;background:#fff;color:var(--ink);font-size:11px;cursor:pointer}
+.storage-actions button:disabled{opacity:.5;cursor:default}
+.storage-row{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:7px;align-items:start;border-bottom:1px solid var(--line);padding:4px 0}
+.storage-row b{font-weight:600;color:var(--ink)}
+.storage-row small{display:block;overflow-wrap:anywhere;font-size:10px}
+.storage-row span{font-variant-numeric:tabular-nums;white-space:nowrap}
+.storage-total{font-weight:600;color:var(--ink)}
+.storage-limit{margin-top:8px}
+#storage-state{flex:1;min-width:115px}
+#storage-message{color:var(--ink);white-space:pre-line}

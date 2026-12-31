@@ -31,6 +31,7 @@ if str(TOOLS) not in sys.path:
 
 import features as FT  # noqa: E402
 from gui_sim import SimKeeper, IDLE  # noqa: E402
+from gui_storage import StoragePanel  # noqa: E402
 from longniang_pcr.sim.server import open_local  # noqa: E402
 from longniang_pcr.sim.simulator import OFF, latest_snapshot  # noqa: E402
 from longniang_pcr import __version__, config, paths, profiles  # noqa: E402
@@ -217,6 +218,7 @@ class Launcher:
         self.prefs_path = prefs_path or (state_dir() / "gui_prefs.json")
         self._prefs_received: dict[tuple[str, str], int] = {}
         self.sim = SimKeeper(self.root, note=self.note, busy=self.running, account_path=lambda: self.profile().account)
+        self.storage = StoragePanel(self.root, self.action_lock, self.sim.lock, self.storage_busy)
         self.restart = 0.0                  # 新龙娘pcr 换上了新版本的时刻（0 = 没有）：界面该重新打开了
         self.first = first_needed(self.root)  # 还没做过首次设置：界面最上面出一栏
 
@@ -355,6 +357,15 @@ class Launcher:
     # ---- 启动 / 输入 / 停止 ----
     def running(self) -> bool:
         return self._launching or self.pending is not None or self.job is not None
+
+    def storage_busy(self) -> str:
+        if self.closing:
+            return "界面正在关闭"
+        if self.running():
+            return "当前任务正在运行"
+        if self.sim.job:
+            return "模拟程序正在准备或处理任务"
+        return ""
 
     def sim_blocked(self, feature: FT.Feature) -> str:
         """模拟程序还没好时不开功能：没有模拟程序、在下载、在准备、在热身——一律不开（2026-12-02 用户定）；
@@ -913,6 +924,8 @@ class Server:
                     self._json(la.menu())
                 elif path == "/api/stats":
                     self._json(la.stats())
+                elif path == "/api/storage":
+                    self._json(la.storage.status())
                 elif path == "/api/ping":
                     self._json({"ok": True, "app": APP_ID})
                 elif path == "/api/sim":
@@ -983,6 +996,15 @@ class Server:
                     return
                 elif path == "/api/stats/clear":
                     ok, msg = la.clear_stats(body.get("profile"))
+                elif path == "/api/storage/refresh":
+                    self._json(la.storage.refresh())
+                    return
+                elif path == "/api/storage/limit":
+                    self._json(la.storage.save_limit(body.get("mib")))
+                    return
+                elif path == "/api/storage/clear":
+                    self._json(la.storage.clear(body.get("confirm")))
+                    return
                 elif path == "/api/enhancements":
                     ok, msg = la.save_enhancements(body)
                 elif path == "/api/sim/download":

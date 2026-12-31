@@ -132,3 +132,92 @@ def test_reset_busy_legacy_database_preserves_generations(tmp_path):
     finally:
         owner.close()
         db.close()
+def test_limit_configuration_is_global_and_strict(tmp_path):
+    import json
+    from unittest.mock import patch
+    from longniang_pcr import config, paths, profiles
+    from longniang_pcr.sim.cache import generation_limit_bytes
+    p = tmp_path / "config" / "settings.json"
+    p.parent.mkdir()
+    local = tmp_path / "profile"
+    (local / "config").mkdir(parents=True)
+    (local / "config/settings.json").write_text('{"sim_cache_limit_mib":8192}')
+    legacy = profiles.Profile(profiles.LEGACY, tmp_path)
+    named = profiles.Profile("a"*32, local)
+    with patch.object(paths, "PROJECT_ROOT", tmp_path):
+        assert config.load(legacy)["sim_cache_limit_mib"] == 2048
+        config.save_patch({"sim_cache_limit_mib": 512}, root=tmp_path)
+        assert config.load(legacy)["sim_cache_limit_mib"] == 512
+        assert config.load(named)["sim_cache_limit_mib"] == 512
+        original = p.read_bytes()
+        for bad in (True, False, 256.0, "256", 255, 16385, None, [], {}):
+            try:
+                config.save_patch({"sim_cache_limit_mib": bad}, root=tmp_path)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError(f"accepted {bad!r}")
+            assert p.read_bytes() == original
+        p.write_text(json.dumps({"sim_cache_limit_mib": -1}))
+        assert config.load(named)["sim_cache_limit_mib"] == 2048
+    assert generation_limit_bytes(2048) == 680*1024*1024
+    for limit in (256, 512, 2048, 16384):
+        assert generation_limit_bytes(limit)*3 < limit*1024*1024
+
+
+def test_manual_clear_reports_busy_and_real_bytes(tmp_path):
+    from longniang_pcr.sim.cache import clear_cache, disk_usage
+    p = tmp_path / "sim_cache.sqlite"
+    c = ResultCache(p, generation_bytes=65536)
+    for i in range(35):
+        c.put_many({str(i): {"n": i, "payload":"x"*4200}})
+    total = disk_usage(p, limit_mib=512)["bytes"]
+    busy = clear_cache(p)
+    assert not busy["ok"] and busy["why"] and busy["freed_bytes"] == 0
+    assert busy["remaining_bytes"] == total
+    assert c.get_many(["34"])["34"]["n"] == 34
+    c.close()
+    result = clear_cache(p)
+    assert result["ok"] and result["freed_bytes"] == total and result["remaining_bytes"] == 0
+    assert clear_cache(p)["ok"]
+def test_manual_cleanup_refuses_reparse_parent_and_files(tmp_path):
+    from unittest.mock import patch
+    from longniang_pcr.sim import cache
+    target = tmp_path / "sim_cache.sqlite"
+    c = ResultCache(target)
+    c.put_many({"x":{"ok": True}})
+    c.close()
+    original = target.read_bytes()
+    for bad in (target.parent, target, target.with_name(target.name+".previous"),
+                target.with_name(target.name+".lock")):
+        # Inject the Windows filesystem reparse observation without requiring
+        # elevated privileges to create a junction in the test sandbox.
+        with patch.object(cache, "_is_reparse", side_effect=lambda p: p == bad):
+            assert not cache.clear_cache(target)["ok"]
+            assert not cache.disk_usage(target)["ok"]
+        assert target.read_bytes() == original
+
+
+
+def test_manual_clear_refuses_shared_hardlink(tmp_path):
+    # Controlled NTFS metadata: this sandbox may not allow creating hard links.
+    # No external file or real user's data is involved.
+    from types import SimpleNamespace
+    from unittest.mock import patch
+    from longniang_pcr.sim.cache import clear_cache
+    import stat
+    p = tmp_path / "cache.sqlite"
+    p.write_bytes(b"keep shared file")
+    real = Path.lstat
+
+    def metadata(path, *args, **kwargs):
+        if path == p:
+            return SimpleNamespace(st_mode=stat.S_IFREG, st_nlink=2, st_file_attributes=0)
+        return real(path, *args, **kwargs)
+
+    with patch.object(Path, "lstat", metadata):
+        assert not clear_cache(p)["ok"]
+        c = ResultCache(p)
+        assert c._owner is None
+        c.close()
+    assert p.read_bytes() == b"keep shared file"
