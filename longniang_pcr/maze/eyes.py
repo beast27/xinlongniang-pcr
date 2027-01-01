@@ -249,6 +249,8 @@ class Eyes:
         for row in CD.join_rows(img):
             got = self.names.read(img, row["name_box"], ink="dark") if ocr.available() else {"unit": None, "guess": ""}
             unit, learned = got["unit"], False
+            if unit is not None and self.faces.conflicts(unit, row["fp"]):
+                unit = None
             if unit is not None:
                 known = unit in self.faces.known()
                 self.faces.learn(unit, row["fp"])
@@ -410,14 +412,26 @@ class Eyes:
         return out
 
     def defeat_box(self, img: np.ndarray, which: str) -> NBox | None:
-        """失败页面上「重新挑战」（retry）/「结束」（end）在哪。首领战的失败页面按钮比普通战低一截，所以现找；找不到返回 None。"""
+        """只返回当前识别到的按钮内区；旧版结束位置在新版恰好是跳过，不再盲点。
+        旧/新版和首领战的按钮位置可能不同。使用真实锚点的中心，不按预设横坐标扩大点击范围。"""
         key = f"btn_defeat_{which}"
         if key not in self.book.marks:
             return None
-        score, (x, y, _w, _h) = self.book.find_mark(img, key)
-        if score < float(self.book.marks[key].get("thr", 0.8)):
+        score, (x, y, w, h) = self.book.find_mark(img, key)
+        # 上游 0.6 供页面分类；真正发出触摸要求更可靠的文字匹配。
+        if score < max(0.75, float(self.book.marks[key].get("thr", 0.8))):
             return None
-        return (x - (60.0 if which == "retry" else 80.0), y - 6.0, 230.0, 40.0)
+        return (x + w / 4.0, y + h / 4.0, w / 2.0, h / 2.0)
+
+    def relic_retry_box(self, img: np.ndarray, which: str = "retry") -> NBox | None:
+        """发动迷宫遗物弹框里的三按钮。只点实际读到的指定按钮，尤其不点右边的「发动」。"""
+        word, x0, x1 = ("重新挑战", 552, 727) if which == "retry" else ("取消", 345, 540)
+        found = []
+        for text, (x, y, w, h), score in ocr.read_items(to_norm(img)):
+            if (score >= 0.5 and re.sub(r"\s+", "", text) == word
+                    and x0 <= x < x + w <= x1 and 462 <= y < y + h <= 525):
+                found.append((x + w / 4.0, y + h / 4.0, w / 2.0, h / 2.0))
+        return found[0] if len(found) == 1 else None
 
     # ---------------------------------------------------------------- 三选一：招募、印记、遗物
     def choose_buttons(self, img: np.ndarray) -> list[NBox]:
@@ -438,6 +452,8 @@ class Eyes:
         out = []
         for i, c in enumerate(CD.recruit_cards(self.book, img)):
             unit = self.names.read(img, CD.recruit_name_box(i), ink="dark", lines=2)["unit"] if ocr.available() else None
+            if unit is not None and self.faces.conflicts(unit, c.fp):
+                unit = None
             if unit is not None and c.fp is not None:
                 self.faces.learn(unit, c.fp, c.role, c.attr)
             elif unit is None:

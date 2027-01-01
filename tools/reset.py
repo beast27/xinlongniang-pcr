@@ -24,12 +24,15 @@ from typing import Callable
 
 TOOLS = Path(__file__).resolve().parent
 ROOT = TOOLS.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+from longniang_pcr.sim import cache as result_cache
 # 项目文件夹里要清的：（相对路径, 说明）
 IN_ROOT = (("logs", "运行记录和截图、每场战斗的记录"), ("data/learned", "边打边学的东西（头像、各公会的成绩）"),
            ("data/account.json", "「扫描角色和练度」写的账号数据"), ("data/account.上一份.json", "账号数据的上一份"),
            ("排查包", "导出过的排查包"))
 # 运行环境那个文件夹里要清的
-IN_RT = (("gui_prefs.json", "界面记住的选择"), ("tmp", "临时文件"), ("sim_cache.sqlite", "模拟结果的缓存"))
+IN_RT = (("gui_prefs.json", "界面记住的选择"), ("tmp", "临时文件"))
 SETTINGS = "config/settings.json"
 
 
@@ -70,6 +73,10 @@ def plan(root: Path, rt: Path) -> list[tuple[Path, str, int, int]]:
             n, size = measure(p)
             if p.is_file() or n or any(p.iterdir()):
                 out.append((p, what, n, size))
+    for p in result_cache.cache_files(rt / "sim_cache.sqlite"):
+        if p.is_file() and not p.is_symlink():
+            n, size = measure(p)
+            out.append((p, "模拟结果缓存", n, size))
     return out
 
 
@@ -165,8 +172,26 @@ def run(args: list[str], root: Path = ROOT, rt: Path | None = None, ask: Callabl
         say("  没有恢复，什么都没动。")
         return 0
     left: list[Path] = []
-    for p, _what, _n, _size in todo:
-        left += wipe(p)
+    disk_cache = rt / "sim_cache.sqlite"
+    try:
+        owner = result_cache.acquire_owner(disk_cache)
+    except OSError as exc:
+        say(f"  ! 无法锁定模拟缓存，未恢复初始状态：{exc}")
+        return 1
+    if owner is None:
+        say("  ! 模拟缓存正在被另一进程使用。停止正在运行的程序后再恢复，未删除任何内容。")
+        return 1
+    try:
+        left = result_cache.clear_owned_cache(disk_cache)
+        if left:
+            say("  ! 模拟缓存无法安全删除。可能仍在使用，请停止其他程序后再恢复。")
+            return 1
+        cache_files = set(result_cache.cache_files(disk_cache))
+        for p, _what, _n, _size in todo:
+            if p not in cache_files:
+                left += wipe(p)
+    finally:
+        owner.close()
     if reset_settings:
         f = profile_root / SETTINGS
         try:

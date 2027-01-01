@@ -392,11 +392,13 @@ def _main(opts, rest, soak, cfg, log) -> int:
     try:
         if judge is not None:
             judge.start()
+            faces.limit(judge.units)
             log.say(f"  判断模块准备好了：账号 {len(account.units)} 个角色（{account.source}，{account.updated}），游戏资料认识 {len(judge.units)} 个角色、"
                     f"{len(judge.relics)} 件遗物，难度 {judge.difficulty}。"
                     f"头像库认识 {len(faces.known())} 个角色；读字的组件：{'可用' if ocr.available() else '没装好（名字读不了，只靠头像认）'}。")
             units = judge.units
             pages = table.build(*FLOWS)
+        faces.limit(units)
         eyes = Eyes(book, faces, NameBook(units), enemies, load_buttons(paths.PROJECT_ROOT / "assets"))
         if judge is not None:
             eyes.relic_table = judge.relics

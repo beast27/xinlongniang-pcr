@@ -234,9 +234,23 @@ def knight_page(items: list[Item]) -> str | None:
         return "role"
     if re.search(r"\d+/1000", text) or "属性攻击力" in text:
         return "level"
-    if re.search(r"\d/\d", text):
+    if knight_masters(items) is not None or "强化数" in text:
+        return "master"
+    if re.search(r"(?<!\d)\d/\d(?!\d)", text):
         return "tree"
     return "master"
+
+
+def knight_masters(items: list[Item]) -> tuple[int, int] | None:
+    """新版大师技能页右上角的强化数（已强化/总数）。兼容 OCR 将标签与数字分开。"""
+    found = set()
+    for t, (x, y, _w, _h), _s in items:
+        m = re.search(r"(?<!\d)(\d{1,3})[/／](\d{2,3})$", t.replace(" ", ""))
+        if m and x >= 800 and 130 <= y <= 250:
+            done, total = map(int, m.groups())
+            if 0 <= done <= total:
+                found.add((done, total))
+    return next(iter(found)) if len(found) == 1 else None
 
 
 def knight_levels(items: list[Item]) -> dict[str, int] | None:

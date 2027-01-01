@@ -272,6 +272,10 @@ class SimKeeper:
             except OSError:
                 pass
         finally:
+            # Before publishing READY/no-job, return exclusive disk ownership to
+            # the next CLI child. This does not close the service or its lease.
+            if sim is not None:
+                sim.release_disk_cache()
             with self.lock:
                 if cancelled or not ok:
                     if sim is not None:
@@ -404,7 +408,9 @@ class SimKeeper:
         self.warm_error, self.warm_net = "", ""
         logged = [time.time(), 0]
         try:
-            difficulty = int((self.cfg_loader().get("maze") or {}).get("difficulty", 5) or 5)
+            cfg = self.cfg_loader()
+            sim.reopen_disk_cache(cfg)
+            difficulty = int((cfg.get("maze") or {}).get("difficulty", 5) or 5)
             t0 = time.time()
 
             def prog(done: int, total: int) -> None:
@@ -432,6 +438,8 @@ class SimKeeper:
             self.last_error = f"热身出错：{type(e).__name__}: {e}"
             self.note("  ! " + self.last_error)
         finally:
+            # All warm_up work has returned; release before observers can launch.
+            sim.release_disk_cache()
             with self.lock:
                 if self.job == "warm":
                     self.job = ""

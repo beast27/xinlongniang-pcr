@@ -112,6 +112,13 @@ def env_info(root: Path) -> dict[str, Any]:
                         "newest_time": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(newest.stat().st_mtime))}
     except Exception:  # noqa: BLE001
         pass
+    try:
+        from longniang_pcr.sim import cache as result_cache
+
+        rt = paths.runtime_dir() if root == paths.PROJECT_ROOT else root / "runtime"
+        info["sim_cache"] = result_cache.disk_usage(rt / "sim_cache.sqlite", limit_mib=config.sim_cache_limit_mib(config.load()))
+    except (OSError, ValueError):
+        pass
     return info
 
 

@@ -151,6 +151,17 @@ def _inside(box: NBox, bounds: tuple[float, float, float, float]) -> bool:
     return left <= x and top <= y and x + w <= right and y + h <= bottom
 
 
+def _combat_skip(texts: list[tuple[str, tuple[int, int, int, int]]], box: tuple[int,int,int,int]) -> bool:
+    """新版战前/战败底边的战斗跳过；保留演出右上角的跳过。"""
+    x,y,w,h = box
+    cx,cy=x+w/2,y+h/2
+    # 实测国服普通/极难战前 x782..995、y约588..630；战败 x738..945、y约636..680。
+    # 即使 OCR 没读到旁边按钮，也不能把这两个区域的「跳过」当系统弹窗关闭。
+    return (738 <= cx <= 995 and 575 <= cy <= 690
+            or any("战斗失败" in word for word, _ in texts)
+            or any("挑战" in word and abs(cy-(b[1]+b[3]/2)) <= 40 for word,b in texts))
+
+
 def decide(items: list[tuple[str, tuple[int, int, int, int], float]], dialog: bool, recovering: bool,
            poke_ok: bool, generic_ok: bool = False, bar_y: float | None = None,
            img: np.ndarray | None = None) -> Act | Block | None:
@@ -179,6 +190,13 @@ def decide(items: list[tuple[str, tuple[int, int, int, int], float]], dialog: bo
     texts = [(_clean(t), b) for t, b, s in items if s >= 0.5 and _clean(t)]          # 找按钮、找“这是什么弹窗”的线索：只信读得有把握的
     joined = "".join(t for t, _ in texts)
     if dialog:
+        # 不认识的战斗跳过确认也绝不确认；必须读到明确的取消按钮。
+        if "战斗" in faint and "跳过" in faint:
+            b = _find(texts, ("取消", "返回", "否"), exact=True)
+            return Act("cancel", "取消（战斗跳过无奖励，不跳过）", _pad(b)) if b is not None else None
+        # 识别失败的星辉吐息选择框不走通用确认/取消；交回已知页识别或人工。
+        if "发动迷宫遗物" in joined or ("迷宫遗物" in faint and "重新挑战" in joined and "发动" in joined):
+            return None
         if any(w in faint for w in MAINT_WORDS) and _find(texts, ("关闭",)) is None:
             return Block("游戏在维护（对话框里写着维护）")
         if ("下载" in faint or "更新客户端" in faint or "版本更新" in faint) and not any(w in faint for w in PAY_WORDS if w != "消耗"):
@@ -241,7 +259,7 @@ def decide(items: list[tuple[str, tuple[int, int, int, int], float]], dialog: bo
                 return Act("close", "关闭（不认识的弹窗，只关不点）", _pad(b))
             b = _find(texts, ("跳过",))
             if b is not None:
-                return Act("skip", "跳过", _pad(b))
+                return None if _combat_skip(texts, b) else Act("skip", "跳过", _pad(b))
             b = _find(texts, OKAY)
             if b is not None and _find(texts, ("取消", "否", "不了", "返回")) is None:
                 return Act("info", "确认（只有这一个按钮的提示框）", _pad(b))
@@ -254,7 +272,7 @@ def decide(items: list[tuple[str, tuple[int, int, int, int], float]], dialog: bo
         return Act("wait", "正在下载数据，等它下完", CENTER)       # 不点，只是告诉外面“这不是卡住了”
     b = _find(texts, ("跳过", "SKIP"))
     if b is not None:
-        return Act("skip", "跳过", _pad(b))
+        return None if _combat_skip(texts, b) else Act("skip", "跳过", _pad(b))
     b = _find(texts, ("关闭",))
     if b is not None:                                # 先关弹窗再点导航：主页 / 冒险页自己没有「关闭」，看得见它就说明上面盖着东西，导航点了也没用
         return Act("close", "关闭（回迷宫路上的公告）", _pad(b))

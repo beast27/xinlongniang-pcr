@@ -120,6 +120,8 @@ def find_bases(ctx: Ctx, quick: Budget | None, rng_seed: int = 0) -> None:
 def find_base(ctx: Ctx, i: int, quick: Budget | None, rng_seed: int = 0, openings: Sequence[tuple] = ()) -> None:
     """第 i 个要看的关找基准队（find_bases 里的一关；道中提前算印记时一关一关找，被打断了能接着找）。quick = 这一关能用的时间。"""
     roster = list(ctx.sit.roster)
+    if not roster:
+        return
     size = min(5, len(roster))
     t = ctx.targets[i]
     ev = ctx.ev(ctx.sit, t)

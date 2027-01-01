@@ -44,7 +44,9 @@ class ScopeTest(unittest.TestCase):
         self.qs = {(kind, area): NS(id=100*area + i, kind=kind, enemies=[NS(hp=100)])
                    for area in range(1, 6) for i, kind in enumerate(("normal", "extreme", "boss"), 1)}
         sim = NS(ready=True, run=Mock(return_value=[]))
-        self.j = Judge(sim, NS(units={}), {"judge": {"experimental_speed": True}}, Mock())
+        # Scheduler harness assumes these six units have usable builds.
+        from longniang_pcr.account.store import UnitBuild
+        self.j = Judge(sim, NS(units={u: UnitBuild(u, 100, 5, 20, [0]*6, [100]*4) for u in range(1,7)}), {"judge": {"experimental_speed": True}}, Mock())
         self.j.gd = NS(quests={q.id: q for q in self.qs.values()}, npc={}, units={},
                        quests_for=lambda k, a, d: [self.qs[k, a]])
         self.s = RunState(area=4, roster=list(range(1,7)), hud=Hud(coins=5000))

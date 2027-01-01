@@ -40,6 +40,23 @@
   <div id="grid" class="btns"></div>
   <div class="optrow" id="diagnostics"></div><p class="note" id="diagnostics-note" role="status"></p>
  </details>
+ <details id="storage" class="card" ontoggle="storageToggle()">
+  <summary>存储与缓存<small id="storage-summary"></small></summary>
+  <div id="storagebody" class="note">
+   <div class="storage-actions"><button id="storage-refresh" type="button" onclick="storageRefresh()">刷新占用</button><span id="storage-state" role="status">尚未统计</span></div>
+   <p id="storage-updated"></p>
+   <div id="storage-rows" aria-label="各项磁盘占用"></div>
+   <p class="storage-total" id="storage-total"></p>
+   <form class="storage-limit" onsubmit="storageSave();return false;">
+    <label for="storage-mib">模拟结果缓存总预算</label>
+    <div class="storage-actions"><input id="storage-mib" type="number" min="256" max="16384" step="1" aria-label="模拟结果缓存总预算（MiB）" disabled oninput="storageLimitEdited=true"><span>MiB</span><button id="storage-save" type="submit" disabled>保存</button></div>
+   </form>
+   <p id="storage-limit-note">默认 2048 MiB，两代各约 680 MiB，其余预留 SQLite 事务峰值。不是每代 2 GiB；下次启动模拟任务时生效。</p>
+   <div class="storage-actions"><button id="storage-clear" type="button" onclick="storageClear()" disabled>清理模拟结果缓存</button></div>
+   <p>仅清除可重算的模拟结果；不会删除头像、账号设置、数据库、游戏资源或日志。</p>
+   <p id="storage-message" role="status"></p>
+  </div>
+ </details>
  <details id="stats" class="card"><summary>统计</summary><div id="statsbody" class="note"></div></details>
  <details id="tests" class="card" style="display:none"><summary>测试<small>仅开发版</small></summary><div id="testgrid" class="btns"></div></details>
 </div><div id="right"><div id="log"></div></div></main>

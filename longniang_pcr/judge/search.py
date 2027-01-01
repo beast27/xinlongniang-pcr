@@ -74,20 +74,28 @@ class Situation:
     borrowed: tuple[int, ...] = ()                  # 名单上只有借来的那一张的角色（按 NPC 版的练度算）
     fast_trusted: bool = field(default=True,repr=False)  # 只有快速模式用；关闭时保留原有局面与随机种子表示
 
+    actual_owned: tuple[int, ...] = field(default=(), repr=False)  # only populated when some recognized units cannot be simulated
+
+    @property
+    def owned(self) -> tuple[int, ...]:
+        return self.actual_owned or self.roster
+
     @classmethod
     def of(cls, roster: Iterable[int], relics: Iterable[int], coins: int, difficulty: int,
-           borrowed: Iterable[int] = (), *, fast_trusted: bool = True) -> "Situation":
+           borrowed: Iterable[int] = (), *, fast_trusted: bool = True, actual_owned: Iterable[int] = ()) -> "Situation":
         return cls(tuple(sorted(set(int(u) for u in roster))), tuple(sorted(int(r) for r in relics)), int(coins), int(difficulty),
-                   tuple(sorted(set(int(u) for u in borrowed))), bool(fast_trusted))
+                   tuple(sorted(set(int(u) for u in borrowed))), bool(fast_trusted), tuple(sorted(set(int(u) for u in actual_owned))))
 
     def plus_units(self, units: Iterable[int]) -> "Situation":
-        return Situation.of(set(self.roster) | set(units), self.relics, self.coins, self.difficulty, self.borrowed, fast_trusted=self.fast_trusted)
+        units = set(units)
+        return Situation.of(set(self.roster) | units, self.relics, self.coins, self.difficulty, self.borrowed, fast_trusted=self.fast_trusted,
+                            actual_owned=set(self.actual_owned) | units if self.actual_owned else ())
 
     def plus_relic(self, relic: int) -> "Situation":
-        return Situation.of(self.roster, self.relics + (int(relic),), self.coins, self.difficulty, self.borrowed, fast_trusted=self.fast_trusted)
+        return Situation.of(self.roster, self.relics + (int(relic),), self.coins, self.difficulty, self.borrowed, fast_trusted=self.fast_trusted, actual_owned=self.actual_owned)
 
     def battle(self, quest: int, team: Team, seed: int, owned: tuple[int, ...] | None = None) -> Battle:
-        return Battle(int(quest), self.difficulty, tuple(team), self.roster if owned is None else owned, self.relics, self.coins, int(seed),
+        return Battle(int(quest), self.difficulty, tuple(team), self.owned if owned is None else owned, self.relics, self.coins, int(seed),
                       self.borrowed)
 
 

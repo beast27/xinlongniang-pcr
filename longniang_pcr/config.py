@@ -13,9 +13,37 @@ from longniang_pcr import paths, profiles
 
 PROFILE_KEYS = {"maze", "judge", "account", "limits", "human", "detail_output"}
 _PATCH_LOCK = threading.RLock()
+SIM_CACHE_DEFAULT_MIB = 2048
+SIM_CACHE_MIN_MIB = 256
+SIM_CACHE_MAX_MIB = 16384
+
+
+def validate_sim_cache_limit_mib(value: Any) -> int:
+    """Strict JSON integer for explicit user changes; no coercion or clamping."""
+    if type(value) is not int or not SIM_CACHE_MIN_MIB <= value <= SIM_CACHE_MAX_MIB:
+        raise ValueError(f"模拟缓存容量必须是 {SIM_CACHE_MIN_MIB}～{SIM_CACHE_MAX_MIB} MiB 的整数")
+    return value
+
+
+def sim_cache_limit_mib(cfg: dict[str, Any]) -> int:
+    """Old and manually edited settings must not prevent startup."""
+    try:
+        return validate_sim_cache_limit_mib(cfg.get("sim_cache_limit_mib", SIM_CACHE_DEFAULT_MIB))
+    except ValueError:
+        return SIM_CACHE_DEFAULT_MIB
+
+
+def _validated(cfg: dict[str, Any]) -> dict[str, Any]:
+    valid = sim_cache_limit_mib(cfg)
+    raw = cfg.get("sim_cache_limit_mib", SIM_CACHE_DEFAULT_MIB)
+    if type(raw) is not int or raw != valid:
+        print(f"  ! 模拟缓存容量设置无效，使用默认 {valid} MiB")
+    return {**cfg, "sim_cache_limit_mib": valid}
+
 
 DEFAULTS: dict[str, Any] = {
     "stop_key": "F12",                 # 紧急停止键：F1～F12、PAUSE、END、HOME
+    "sim_cache_limit_mib": SIM_CACHE_DEFAULT_MIB,
     "keep_awake": True,                # 运行期间不让电脑自己睡眠
     "notify": True,                    # 等待人工协助的右下角通知（兼容旧设置）
     "notify_end": None,                # 结束通知：None 兼容已有 notify；界面修改后独立保存布尔值
@@ -85,10 +113,10 @@ def load(profile: profiles.Profile | None = None) -> dict[str, Any]:
     profile = profiles.current() if profile is None else profile
     shared = _read(paths.PROJECT_ROOT / "config" / "settings.json")
     if profile.key == profiles.LEGACY:
-        return _merge(DEFAULTS, shared)
+        return _validated(_merge(DEFAULTS, shared))
     common = {name: value for name, value in shared.items() if name not in PROFILE_KEYS}
     local = _read(profile.root / "config" / "settings.json")
-    return _merge(_merge(DEFAULTS, common), {name: value for name, value in local.items() if name in PROFILE_KEYS})
+    return _validated(_merge(_merge(DEFAULTS, common), {name: value for name, value in local.items() if name in PROFILE_KEYS}))
 
 
 def completion_notify(cfg: dict[str, Any]) -> bool:
@@ -102,6 +130,8 @@ def diagnostic_settings(cfg: dict[str, Any]) -> dict[str, bool]:
 
 def save_patch(patch: dict[str, Any], root=None, *, strict: bool = False) -> None:
     """把几项设置改掉（界面上换模拟程序的文件夹时用）：只改给的那几项，文件里别的不动。"""
+    if "sim_cache_limit_mib" in patch:
+        validate_sim_cache_limit_mib(patch["sim_cache_limit_mib"])
     with _PATCH_LOCK:
         f = (paths.PROJECT_ROOT if root is None else root) / "config" / "settings.json"
         try:

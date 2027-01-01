@@ -92,6 +92,7 @@ def _main(cfg, ex_only, enhancements, log) -> int:
     faces = FaceBook(paths.PROJECT_ROOT / "data" / "learned" / "faces.json", seed=paths.PROJECT_ROOT / "data" / "faces.json")
     try:
         units = scan.load_units(gd)
+        faces.limit(units)
         log.say(f"  国服数据（{gd.version}）里玩家能拥有的角色有 {len(units)} 个。")
         dev = Device.open(log)
         d = dev.describe()
@@ -143,6 +144,10 @@ def _main(cfg, ex_only, enhancements, log) -> int:
                 prev = Account.load(ACCOUNT)
             except FileNotFoundError:
                 prev = Account()
+            if res.ex5.get("end") != "empty" and len(items) < len(prev.ex5):
+                log.say("  ! 未见列表末尾空格且新记录少于原库存，保留原数据。")
+                log.dump_recent("scan_incomplete")
+                return 1
             write_ex5_fit(gd, items, log)
             old_n = len(prev.ex5)
             prev.ex5 = items
