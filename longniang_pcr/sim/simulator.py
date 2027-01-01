@@ -282,6 +282,16 @@ def cn_time_text(version: str) -> str:
     return f"{v[0:4]}-{v[4:6]}-{v[6:8]} {v[8:10]}:{v[10:12]}" if CN_VERSION.match(v) else v
 
 
+def data_key_of(versions: list[str]) -> str:
+    """采用上游 V1.19 的固定顺序：日服版本从大到小在前，国服版本从大到小在后。
+    日志按并行加载完成的先后记录，顺序不代表数据变化；保持旧规范键可复用。
+    模拟结果、热身标记和局内判断共用此身份。"""
+    vs = [str(v) for v in versions]
+    jp = sorted((v for v in vs if not CN_VERSION.match(v)), key=lambda v: (len(v), v), reverse=True)
+    cn = sorted((v for v in vs if CN_VERSION.match(v)), key=lambda v: (len(v), v), reverse=True)
+    return ",".join(jp + cn)
+
+
 def default_cache_dir() -> Path:
     """模拟程序的数据缓存（它自己下载的游戏数据和资源）默认放在新龙娘pcr 自己的运行目录里，不和桌面版的混。"""
     return paths.runtime_dir() / "pcrcalc_data"
@@ -712,7 +722,7 @@ class Simulator:
 
     # ---------------------------------------------------------------- 模拟
     def data_key(self) -> str:
-        return ",".join(self.status.data_versions)
+        return data_key_of(self.status.data_versions)
 
     def account_fp(self, account: Account) -> str:
         """账号数据的指纹（训练数据记着它：账号变了，训练数据算过期）。"""
